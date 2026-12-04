@@ -11,10 +11,12 @@ import { Storage } from "../../src/backend/storage.mjs";
 import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SnapshotSchema, HealthReportSchema, LocalSessionDetailSchema,
   ReverseCallRecordSchema } from "../../src/shared/schemas.mjs";
 
-const agents = ["open_bridge_monitor","codex_dispatch","codex_whip","codex_status","codex_trace","codex_abort","codex_worktree_cleanup",
+const agents = ["open_bridge_monitor","codex_dispatch","codex_list_work_orders","codex_update_work_order","codex_export_work_orders",
+  "codex_whip","codex_status","codex_trace","codex_abort","codex_worktree_cleanup",
   "codex_list_local_sessions","codex_read_local_session","codex_queue_message","bridge_health","board_read","board_post","board_pin","board_clear"];
 const apps = ["app_get_snapshot","app_update_settings","app_control_engine","app_abort_job","app_delete_job","app_clear_history",
-  "app_board_post","app_board_pin","app_board_unpin","app_board_clear","app_list_local_sessions","app_read_local_session","app_list_reverse_logs","app_run_health_check"];
+  "app_board_post","app_board_pin","app_board_unpin","app_board_clear","app_list_local_sessions","app_read_local_session",
+  "app_list_reverse_logs","app_run_health_check","app_update_work_order","app_approve_work_order","app_export_work_orders"];
 async function connection(t, factory = createCodexServer) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-test-"));
   const store = new Storage(dir);
@@ -51,9 +53,9 @@ test("schema-validated snapshots reflect dispatch, whips, session isolation, boa
   };
   let s = await snap("open_bridge_monitor", { tab: "board", session_id: "one" });
   assert.equal(s.requestedTab,"board"); assert.equal(s.board.seq,0); assert.equal(s.settings.sandbox,"read-only");
-  s = await snap("app_update_settings", { engineMode: "exec", maxWaitSeconds: 10 }); assert.equal(s.settings.revision,1);
+  s = await snap("app_update_settings", { engineMode: "exec", maxWaitSeconds: 10, workOrderMode: "auto" }); assert.equal(s.settings.revision,1);
   const job = await call("codex_dispatch", { prompt: "review", session_id: "one", sandbox: "workspace-write", resume_local_thread_id: "tracked" });
-  assert.equal(job.status,"completed"); assert.equal(job.critiqueExcerpt,"verify diff");
+  assert.equal(job.status,"completed"); assert.equal(job.critiqueExcerpt,"verify diff"); assert.equal(job.workOrderId,"WO-001");
   assert.equal((await call("codex_whip",{ job_id: job.jobId, prompt:"again", session_id: "one" })).whipCount,1);
   assert.equal((await call("codex_status",{ job_id:job.jobId })).eventCount,2);
   assert.equal((await call("codex_trace",{ job_id:job.jobId, types:["cmd"] })).total,2);

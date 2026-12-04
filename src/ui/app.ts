@@ -20,6 +20,8 @@ import type {
   Snapshot,
   TabId,
   ToolCapability,
+  WorkOrder,
+  WorkOrderMode,
 } from "./types.js";
 
 interface ToolCallEnvelope<T = unknown> {
@@ -28,15 +30,19 @@ interface ToolCallEnvelope<T = unknown> {
   content?: Array<{ type: string; text?: string }>;
 }
 
-const app = new App({ name: "agy-codex-bridge-monitor", version: "0.1.0" }, {});
+const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.0" }, {});
 
 let standalonePreview = false;
 let canSendMessage = false;
-let activeTab: TabId = "tasks";
+let activeTab: TabId = "orders";
 let activeJobSubtab: "overview" | "trace" | "prompts" | "diff" = "overview";
 let activeSessionId: string | undefined;
 let scope: ScopeMode = "session";
 let selectedJobId: string | null = null;
+let selectedOrderId: string | null = null;
+let dirtyOrderId: string | null = null;
+let renderedOrderKey: string | null = null;
+const checkedOrderIds = new Set<string>();
 let selectedLocalThreadId: string | null = null;
 
 let currentSnapshot: Snapshot | null = null;
@@ -287,6 +293,48 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
     currentSnapshot = snap;
     return snap;
   }
+  if (name === "app_update_work_order") {
+    const wo = snap.workOrders.find((o) => o.id === args.work_order_id);
+    if (wo) {
+      const { work_order_id: _id, session_id: _sid, scope: _sc, selected_job_id: _sj, ...changes } = args;
+      Object.assign(wo, changes, { updatedAt: new Date().toISOString() });
+      snap.counts.draftWorkOrders = snap.workOrders.filter((o) => o.status === "draft").length;
+    }
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_approve_work_order") {
+    const wo = snap.workOrders.find((o) => o.id === args.work_order_id);
+    if (wo) {
+      const { work_order_id: _id, session_id: _sid, scope: _sc, selected_job_id: _sj, raiseCeilingIfNeeded, ...edits } = args;
+      Object.assign(wo, edits, {
+        status: "dispatched",
+        dispatchedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        jobId: `cx_mock_${Date.now().toString().slice(-4)}`,
+      });
+      if (raiseCeilingIfNeeded && wo.sandbox === "workspace-write") {
+        snap.settings.sandbox = "workspace-write";
+      }
+      snap.counts.draftWorkOrders = snap.workOrders.filter((o) => o.status === "draft").length;
+    }
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_export_work_orders") {
+    const wanted = Array.isArray(args.work_order_ids) && args.work_order_ids.length
+      ? new Set(args.work_order_ids as string[])
+      : null;
+    const picked = wanted ? snap.workOrders.filter((o) => wanted.has(o.id)) : snap.workOrders;
+    const md = [
+      `# Codex Bridge Work Orders (${picked.length})`,
+      ...picked.map(
+        (o) =>
+          `\n## ${o.id} · ${o.title}\n- Status: ${o.status}\n- Sandbox: ${o.sandbox} (worktree=${o.worktree})\n\n### Goal\n${o.goal}\n\n### Task Brief\n\`\`\`text\n${o.prompt}\n\`\`\``
+      ),
+    ].join("\n");
+    return { markdown: md, count: picked.length, workOrderIds: picked.map((o) => o.id) };
+  }
   return snap;
 }
 
@@ -349,6 +397,14 @@ function renderTopbar(snap: Snapshot): void {
   healthEl.className =
     hs.status === "ok" ? "badge badge-emerald" : hs.status === "degraded" ? "badge badge-amber" : "badge badge-rose";
 
+  const draftEl = $("pill-drafts");
+  if ((snap.counts.draftWorkOrders || 0) > 0) {
+    draftEl.style.display = "inline-flex";
+    draftEl.textContent = `${snap.counts.draftWorkOrders} 待审工单`;
+  } else {
+    draftEl.style.display = "none";
+  }
+
   const runEl = $("pill-running");
   if (snap.engine.runningJobs > 0) {
     runEl.style.display = "inline-flex";
@@ -357,6 +413,7 @@ function renderTopbar(snap: Snapshot): void {
     runEl.style.display = "none";
   }
 
+  $("cnt-orders").textContent = String(snap.counts.workOrders || snap.workOrders?.length || 0);
   $("cnt-tasks").textContent = String(snap.scope === "all" ? snap.counts.all : snap.counts.session);
   $("cnt-board").textContent = String(snap.board ? snap.board.messages.length : 0);
   $("cnt-reverse").textContent = String(snap.counts.reverseCalls || 0);
@@ -366,6 +423,9 @@ function renderSettings(snap: Snapshot): void {
   ($("sel-sandbox") as HTMLSelectElement).value = snap.settings.sandbox;
   ($("sel-engine-mode") as HTMLSelectElement).value = snap.settings.engineMode;
   ($("sel-effort") as HTMLSelectElement).value = snap.settings.reasoningEffort;
+  const woMode = snap.settings.workOrderMode || "write-confirm";
+  ($("sel-wo-mode") as HTMLSelectElement).value = woMode;
+  ($("sel-wo-mode-inline") as HTMLSelectElement).value = woMode;
 
   const modelSel = $("sel-model") as HTMLSelectElement;
   const models = snap.models || [];
@@ -414,6 +474,396 @@ function renderDiffHtml(diffText: string): string {
       return `<span class="${cls}">${esc(line)}</span>`;
     })
     .join("");
+}
+
+function woStatusLabel(status: string): string {
+  const map: Record<string, string> = {
+    draft: "待审草稿",
+    dispatched: "执行中",
+    reviewing: "待验收",
+    rework: "返工中",
+    approved: "已验收",
+    cancelled: "已取消",
+  };
+  return map[status] || status;
+}
+
+function woStatusBadge(status: string): string {
+  if (status === "approved") return "badge-emerald";
+  if (status === "dispatched") return "badge-sky";
+  if (status === "draft" || status === "rework") return "badge-amber";
+  if (status === "reviewing") return "badge-sky";
+  return "badge-outline";
+}
+
+function parseLinesInput(val: string): string[] {
+  return val.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+}
+
+async function exportWorkOrders(ids?: string[]): Promise<void> {
+  try {
+    const res = await callServer<{ markdown: string; count: number; workOrderIds: string[] }>(
+      "app_export_work_orders",
+      {
+        session_id: activeSessionId,
+        scope,
+        ...(ids && ids.length ? { work_order_ids: ids } : {}),
+      }
+    );
+    if (!res.count || !res.markdown) {
+      showToast("没有可导出的工单", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(res.markdown);
+      showToast(`已复制 ${res.count} 份工单 Markdown 到剪贴板`);
+    } catch {
+      const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.workOrderIds.length === 1 ? `${res.workOrderIds[0]}.md` : `work-orders-${res.count}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`已下载 ${res.count} 份工单 Markdown`);
+    }
+  } catch (err) {
+    showToast(`导出失败: ${String(err)}`, true);
+  }
+}
+
+function renderWorkOrders(snap: Snapshot, preserveDetail = false): void {
+  const orders = snap.workOrders || [];
+  const listEl = $("orders-list");
+  const detailEl = $("order-detail-container");
+
+  // Keep checked set restricted to currently visible IDs
+  const validIds = new Set(orders.map((o) => o.id));
+  for (const id of [...checkedOrderIds]) {
+    if (!validIds.has(id)) checkedOrderIds.delete(id);
+  }
+
+  $("wo-selection-info").textContent = checkedOrderIds.size
+    ? `已勾选 ${checkedOrderIds.size} / ${orders.length} 份工单`
+    : `共 ${orders.length} 份工单 · 勾选可自选导出 Markdown`;
+  $("btn-wo-select-all").textContent =
+    orders.length && checkedOrderIds.size === orders.length ? "取消全选" : "全选";
+
+  if (!orders.length) {
+    listEl.innerHTML = `<div class="empty-state">暂无工单记录。<br/>派活后将自动生成结构化工单；写任务默认先出草稿工单等你自选确认。</div>`;
+    detailEl.innerHTML = "";
+    return;
+  }
+
+  if (!selectedOrderId || !orders.some((o) => o.id === selectedOrderId)) {
+    selectedOrderId = orders.find((o) => o.status === "draft")?.id || orders[0].id;
+  }
+
+  listEl.innerHTML = orders
+    .map((wo) => {
+      const sel = wo.id === selectedOrderId ? " selected" : "";
+      const checked = checkedOrderIds.has(wo.id) ? " checked" : "";
+      return `
+        <div class="item-row${sel}" data-wo-id="${esc(wo.id)}">
+          <div class="item-row-top">
+            <label class="row grow" style="min-width:0; cursor:pointer">
+              <input type="checkbox" data-wo-check="${esc(wo.id)}"${checked} style="width:15px;height:15px;flex:0 0 auto;accent-color:var(--primary)" />
+              <span class="badge badge-mono">${esc(wo.id)}</span>
+              <span class="item-title" title="${esc(wo.title)}">${esc(wo.title)}</span>
+            </label>
+            <span class="badge ${woStatusBadge(wo.status)}">${esc(woStatusLabel(wo.status))}</span>
+          </div>
+          <div class="item-meta">
+            <span class="badge badge-outline">${esc(wo.sandbox)}</span>
+            ${wo.worktree ? `<span class="badge badge-sky">worktree</span>` : ""}
+            ${wo.requireCritique ? `<span class="badge badge-outline">含质疑</span>` : ""}
+            ${wo.jobId ? `<span class="badge badge-outline badge-mono">job:${esc(wo.jobId.slice(0, 8))}</span>` : ""}
+            <span class="grow truncate">${esc(wo.agentName)}</span>
+            <span>${fmtRelTime(wo.updatedAt)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll<HTMLInputElement>("[data-wo-check]").forEach((cb) => {
+    cb.addEventListener("click", (e) => e.stopPropagation());
+    cb.addEventListener("change", () => {
+      const id = cb.dataset.woCheck;
+      if (!id) return;
+      if (cb.checked) checkedOrderIds.add(id);
+      else checkedOrderIds.delete(id);
+      $("wo-selection-info").textContent = checkedOrderIds.size
+        ? `已勾选 ${checkedOrderIds.size} / ${orders.length} 份工单`
+        : `共 ${orders.length} 份工单 · 勾选可自选导出 Markdown`;
+      $("btn-wo-select-all").textContent =
+        orders.length && checkedOrderIds.size === orders.length ? "取消全选" : "全选";
+    });
+  });
+
+  listEl.querySelectorAll<HTMLElement>("[data-wo-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const nextId = el.dataset.woId || null;
+      if (nextId !== selectedOrderId) {
+        dirtyOrderId = null;
+        renderedOrderKey = null;
+      }
+      selectedOrderId = nextId;
+      renderWorkOrders(snap, false);
+    });
+  });
+
+  const active = orders.find((o) => o.id === selectedOrderId) || null;
+  renderWorkOrderDetail(active, snap, preserveDetail);
+}
+
+function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDetail = false): void {
+  const host = $("order-detail-container");
+  if (!wo) {
+    renderedOrderKey = null;
+    host.innerHTML = "";
+    return;
+  }
+
+  const nextKey = `${wo.id}:${wo.status}:${wo.updatedAt}`;
+  const editingInside = Boolean(document.activeElement && host.contains(document.activeElement));
+  if (preserveDetail && renderedOrderKey?.startsWith(`${wo.id}:${wo.status}:`) && (dirtyOrderId === wo.id || editingInside)) {
+    return;
+  }
+  renderedOrderKey = nextKey;
+
+  if (wo.status === "draft") {
+    const needsRaise = wo.sandbox !== "read-only" && snap.settings.sandbox === "read-only";
+    host.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div class="row">
+            <span class="badge badge-amber">待审草稿</span>
+            <span class="card-title mono">${esc(wo.id)}</span>
+          </div>
+          <button id="btn-wo-cancel" class="btn btn-xs btn-destructive">取消工单</button>
+        </div>
+        <div class="card-body">
+          <div class="alert alert-amber">
+            <div class="alert-title">派发前自选确认</div>
+            <div>你可以修改下面的任务内容、文件范围与权限选项，点「确认并派发给 Codex」后才会真正执行。</div>
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-title">工单标题</label>
+            <input id="wo-edit-title" class="input" value="${esc(wo.title)}" />
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-goal">任务目标 (Goal)</label>
+            <textarea id="wo-edit-goal" class="textarea" style="min-height:56px">${esc(wo.goal)}</textarea>
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-scope">允许改动的文件/目录范围（每行一条）</label>
+            <textarea id="wo-edit-scope" class="textarea mono" style="min-height:54px">${esc(wo.scopeFiles.join("\n"))}</textarea>
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-constraints">硬约束 / 禁止触碰项（每行一条）</label>
+            <textarea id="wo-edit-constraints" class="textarea" style="min-height:54px">${esc(wo.constraints.join("\n"))}</textarea>
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-verify">验收命令 / 检查项（每行一条）</label>
+            <textarea id="wo-edit-verify" class="textarea mono" style="min-height:48px">${esc(wo.verification.join("\n"))}</textarea>
+          </div>
+          <div>
+            <label class="field-label" for="wo-edit-prompt">发给 Codex 的完整任务指令</label>
+            <textarea id="wo-edit-prompt" class="textarea">${esc(wo.prompt)}</textarea>
+          </div>
+          <div class="row">
+            <div class="grow">
+              <label class="field-label" for="wo-edit-sandbox">本次执行沙箱</label>
+              <select id="wo-edit-sandbox" class="select">
+                <option value="read-only"${wo.sandbox === "read-only" ? " selected" : ""}>read-only (仅只读)</option>
+                <option value="workspace-write"${wo.sandbox === "workspace-write" ? " selected" : ""}>workspace-write (工作区可写)</option>
+                <option value="danger-full-access"${wo.sandbox === "danger-full-access" ? " selected" : ""}>danger-full-access (慎用)</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row"><input id="wo-edit-worktree" type="checkbox"${wo.worktree ? " checked" : ""} /> 启用独立 Git Worktree 隔离（可写任务推荐）</label>
+          <label class="check-row"><input id="wo-edit-critique" type="checkbox"${wo.requireCritique ? " checked" : ""} /> 要求 Codex 附带《方案质疑与风险》小节</label>
+          <label class="check-row"><input id="wo-edit-raise" type="checkbox"${needsRaise ? " checked" : ""} /> 若本次选择可写且沙箱上限为只读，自动放宽上限以放行</label>
+          <div class="row-between" style="padding-top:4px">
+            <button id="btn-wo-save-draft" class="btn btn-xs">保存草稿</button>
+            <button id="btn-wo-approve" class="btn btn-primary">确认并派发给 Codex</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const collectDraft = () => ({
+      work_order_id: wo.id,
+      session_id: wo.sessionId || activeSessionId,
+      scope,
+      selected_job_id: selectedJobId || undefined,
+      title: ($("wo-edit-title") as HTMLInputElement).value.trim() || wo.title,
+      goal: ($("wo-edit-goal") as HTMLTextAreaElement).value.trim(),
+      scopeFiles: parseLinesInput(($("wo-edit-scope") as HTMLTextAreaElement).value),
+      constraints: parseLinesInput(($("wo-edit-constraints") as HTMLTextAreaElement).value),
+      verification: parseLinesInput(($("wo-edit-verify") as HTMLTextAreaElement).value),
+      prompt: ($("wo-edit-prompt") as HTMLTextAreaElement).value.trim() || wo.prompt,
+      sandbox: ($("wo-edit-sandbox") as HTMLSelectElement).value as SandboxLevel,
+      worktree: ($("wo-edit-worktree") as HTMLInputElement).checked,
+      requireCritique: ($("wo-edit-critique") as HTMLInputElement).checked,
+    });
+
+    host.querySelectorAll("input, textarea, select").forEach((ctrl) => {
+      ctrl.addEventListener("input", () => { dirtyOrderId = wo.id; });
+      ctrl.addEventListener("change", () => { dirtyOrderId = wo.id; });
+    });
+
+    $("btn-wo-save-draft")?.addEventListener("click", async () => {
+      try {
+        const next = await callServer<Snapshot>("app_update_work_order", collectDraft());
+        dirtyOrderId = null;
+        renderedOrderKey = null;
+        applySnapshot(next);
+        showToast(`已保存工单草稿 ${wo.id}`);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    });
+
+    $("btn-wo-approve")?.addEventListener("click", async () => {
+      const btn = $("btn-wo-approve") as HTMLButtonElement | null;
+      if (btn) btn.disabled = true;
+      try {
+        const next = await callServer<Snapshot>("app_approve_work_order", {
+          ...collectDraft(),
+          raiseCeilingIfNeeded: ($("wo-edit-raise") as HTMLInputElement).checked,
+        });
+        dirtyOrderId = null;
+        renderedOrderKey = null;
+        applySnapshot(next);
+        showToast(`工单 ${wo.id} 已批准并派发给 Codex`);
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        showToast(String(err), true);
+      }
+    });
+
+    $("btn-wo-cancel")?.addEventListener("click", async () => {
+      try {
+        const next = await callServer<Snapshot>("app_update_work_order", {
+          work_order_id: wo.id,
+          session_id: wo.sessionId || activeSessionId,
+          scope,
+          status: "cancelled",
+        });
+        dirtyOrderId = null;
+        renderedOrderKey = null;
+        applySnapshot(next);
+        showToast(`已取消工单 ${wo.id}`);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    });
+    return;
+  }
+
+  host.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div class="row">
+          <span class="badge ${woStatusBadge(wo.status)}">${esc(woStatusLabel(wo.status))}</span>
+          <span class="card-title mono">${esc(wo.id)}</span>
+        </div>
+        <div class="row">
+          ${wo.jobId ? `<button id="btn-wo-goto-job" class="btn btn-xs">查看轨迹/Diff</button>` : ""}
+          <button id="btn-wo-export-one" class="btn btn-xs">导出 MD</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div style="font-weight:600;font-size:14px">${esc(wo.title)}</div>
+        <div class="muted mono truncate">${esc(wo.cwd)} · sandbox=${esc(wo.sandbox)} · worktree=${wo.worktree}</div>
+        ${wo.goal ? `<div><span class="field-label">目标</span><div class="turn-text">${esc(wo.goal)}</div></div>` : ""}
+        ${
+          wo.scopeFiles.length
+            ? `<div><span class="field-label">允许范围</span><ul class="wo-spec-list mono">${wo.scopeFiles
+                .map((f) => `<li>${esc(f)}</li>`)
+                .join("")}</ul></div>`
+            : ""
+        }
+        ${
+          wo.constraints.length
+            ? `<div><span class="field-label">约束条件</span><ul class="wo-spec-list">${wo.constraints
+                .map((c) => `<li>${esc(c)}</li>`)
+                .join("")}</ul></div>`
+            : ""
+        }
+        ${
+          wo.verification.length
+            ? `<div><span class="field-label">验收项</span><ul class="wo-spec-list mono">${wo.verification
+                .map((v) => `<li>${esc(v)}</li>`)
+                .join("")}</ul></div>`
+            : ""
+        }
+        <div>
+          <span class="field-label">原始任务指令</span>
+          <div class="prose-block">${esc(wo.prompt)}</div>
+        </div>
+        <div>
+          <label class="field-label" for="wo-decision-note">主控 / 用户验收备注</label>
+          <textarea id="wo-decision-note" class="textarea" style="min-height:54px" placeholder="记录核查结论、合并结果或返工意见...">${esc(wo.decisionNote || "")}</textarea>
+        </div>
+        <div class="row-between">
+          <button id="btn-wo-mark-rework" class="btn btn-xs">标为待返工</button>
+          <button id="btn-wo-mark-approved" class="btn btn-primary btn-xs">验收通过</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $("btn-wo-goto-job")?.addEventListener("click", () => {
+    if (!wo.jobId) return;
+    selectedJobId = wo.jobId;
+    switchTab("tasks");
+    void fetchSnapshot(false);
+  });
+
+  $("btn-wo-export-one")?.addEventListener("click", () => void exportWorkOrders([wo.id]));
+
+  $("wo-decision-note")?.addEventListener("input", () => { dirtyOrderId = wo.id; });
+
+  $("btn-wo-mark-approved")?.addEventListener("click", async () => {
+    try {
+      const note = ($("wo-decision-note") as HTMLTextAreaElement).value.trim();
+      const next = await callServer<Snapshot>("app_update_work_order", {
+        work_order_id: wo.id,
+        session_id: wo.sessionId || activeSessionId,
+        scope,
+        status: "approved",
+        decisionNote: note || undefined,
+      });
+      dirtyOrderId = null;
+      renderedOrderKey = null;
+      applySnapshot(next);
+      showToast(`工单 ${wo.id} 已标记验收通过`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  $("btn-wo-mark-rework")?.addEventListener("click", async () => {
+    try {
+      const note = ($("wo-decision-note") as HTMLTextAreaElement).value.trim();
+      const next = await callServer<Snapshot>("app_update_work_order", {
+        work_order_id: wo.id,
+        session_id: wo.sessionId || activeSessionId,
+        scope,
+        status: "rework",
+        decisionNote: note || undefined,
+      });
+      dirtyOrderId = null;
+      renderedOrderKey = null;
+      applySnapshot(next);
+      showToast(`工单 ${wo.id} 已标为待返工`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
 }
 
 function renderTasks(snap: Snapshot): void {
@@ -1025,7 +1475,7 @@ function renderHealth(): void {
   `;
 }
 
-function applySnapshot(snap: Snapshot): void {
+function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
   currentSnapshot = snap;
   if (snap.activeSessionId && !activeSessionId) {
     activeSessionId = snap.activeSessionId;
@@ -1035,6 +1485,7 @@ function applySnapshot(snap: Snapshot): void {
   }
   renderTopbar(snap);
   renderSettings(snap);
+  renderWorkOrders(snap, isSilentPoll);
   renderTasks(snap);
   renderBoard(snap);
 
@@ -1057,7 +1508,7 @@ async function fetchSnapshot(silent = false): Promise<void> {
       selected_job_id: selectedJobId || undefined,
       include_diff: activeJobSubtab === "diff" || activeJobSubtab === "overview",
     });
-    applySnapshot(snap);
+    applySnapshot(snap, silent);
   } catch (err) {
     if (!silent) showToast(`刷新失败: ${String(err)}`, true);
   }
@@ -1087,14 +1538,16 @@ function bindEvents(): void {
     if (activeTab === "health") void loadHealth(true);
   });
 
-  const saveSettings = async () => {
+  const saveSettings = async (overrideWoMode?: WorkOrderMode) => {
     try {
+      const woMode = overrideWoMode || (($("sel-wo-mode") as HTMLSelectElement).value as WorkOrderMode);
       const snap = await callServer<Snapshot>("app_update_settings", {
         session_id: activeSessionId,
         scope,
         selected_job_id: selectedJobId || undefined,
         sandbox: ($("sel-sandbox") as HTMLSelectElement).value as SandboxLevel,
         engineMode: ($("sel-engine-mode") as HTMLSelectElement).value as EngineMode,
+        workOrderMode: woMode,
         model: ($("sel-model") as HTMLSelectElement).value,
         reasoningEffort: ($("sel-effort") as HTMLSelectElement).value,
       });
@@ -1109,6 +1562,28 @@ function bindEvents(): void {
   $("sel-engine-mode").addEventListener("change", () => void saveSettings());
   $("sel-model").addEventListener("change", () => void saveSettings());
   $("sel-effort").addEventListener("change", () => void saveSettings());
+  $("sel-wo-mode").addEventListener("change", () => void saveSettings());
+  $("sel-wo-mode-inline").addEventListener("change", () =>
+    void saveSettings(($("sel-wo-mode-inline") as HTMLSelectElement).value as WorkOrderMode)
+  );
+
+  $("pill-drafts").addEventListener("click", () => switchTab("orders"));
+
+  $("btn-wo-select-all").addEventListener("click", () => {
+    const orders = currentSnapshot?.workOrders || [];
+    if (!orders.length) return;
+    if (checkedOrderIds.size === orders.length) {
+      checkedOrderIds.clear();
+    } else {
+      for (const o of orders) checkedOrderIds.add(o.id);
+    }
+    if (currentSnapshot) renderWorkOrders(currentSnapshot);
+  });
+
+  $("btn-wo-export-selected").addEventListener("click", () => {
+    const ids = checkedOrderIds.size ? [...checkedOrderIds] : undefined;
+    void exportWorkOrders(ids);
+  });
 
   $("sel-session").addEventListener("change", () => {
     activeSessionId = ($("sel-session") as HTMLSelectElement).value || undefined;

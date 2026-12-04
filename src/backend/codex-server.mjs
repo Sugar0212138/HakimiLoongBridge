@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SANDBOX_ENUM, ENGINE_MODE_ENUM, SCOPE_ENUM, TAB_ENUM,
+import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SANDBOX_ENUM, SANDBOX_RANK, ENGINE_MODE_ENUM, SCOPE_ENUM, TAB_ENUM,
+  WORK_ORDER_STATUS_ENUM, enforceSandbox,
   SettingsSchema, JobEventSchema, JobDetailSchema, JobSummarySchema, SnapshotSchema, LIMITS, EFFORT_SCHEMA, AGENT_NAME_SCHEMA,
   REQUIRED_SESSION_ID, OPTIONAL_SESSION_ID, BOARD_PIN_FIELDS, BOARD_POST_FIELDS } from "../shared/schemas.mjs";
 import { Storage, isMain, findJob } from "./storage.mjs";
@@ -14,6 +15,7 @@ import { EngineManager } from "./engine-manager.mjs";
 import { cleanupWorktree, worktreeDiff } from "./worktree.mjs";
 import { listLocalSessions, readLocalSession } from "./local-sessions.mjs";
 import { collect, healthReport } from "./capabilities.mjs";
+import { WorkOrderStore, composeDispatchedPrompt, formatWorkOrdersMarkdown } from "./work-orders.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const monitorMeta = { ui: { resourceUri: APP_URI }, "com.google.antigravity/ui": { entrypoints: [
@@ -40,8 +42,9 @@ function waitCommand(store, job, cursor) {
 
 export function createCodexServer(options = {}) {
   const store = options.store || new Storage(), boards = new BoardStore(store.dir);
-  const engine = options.engine || new EngineManager(store, options);
-  const server = new McpServer({ name: "codex-bridge", version: "0.1.1" });
+  const workOrders = options.workOrders || new WorkOrderStore(store.dir);
+  const engine = options.engine || new EngineManager(store, { ...options, workOrders });
+  const server = new McpServer({ name: "codex-bridge", version: "0.2.0" });
   const add = (name, fields, desc, fn, meta) => register(server, name, fields, desc, fn, meta);
   const app = (name, fields, desc, fn) => add(name, fields, desc, fn, APP_ONLY_META);
   const health = async (refresh = false) => {
@@ -49,17 +52,20 @@ export function createCodexServer(options = {}) {
     return healthReport(store, engine.info(settings.engineMode), { ...options, refresh });
   };
   async function snapshot(args = {}) {
-    const [all, settings, allBoards, report] = await Promise.all([store.jobs(), store.settings(), boards.sessions(), health()]);
+    const [all, settings, allBoards, allOrders, report] = await Promise.all([
+      store.jobs(), store.settings(), boards.sessions(), workOrders.list({ scope: "all" }), health(),
+    ]);
     const id = args.session_id ? resolveSession(args.session_id) : all.find(j => j.jobId === args.selected_job_id)?.sessionId;
     const view = args.scope || (id ? "session" : "all");
     const jobs = scoped(all, id, view);
+    const scopedOrders = view === "all" ? allOrders : allOrders.filter(o => o.sessionId === id);
     const selected = args.selected_job_id ? jobs.find(j => j.jobId === args.selected_job_id) : jobs[0];
     let selectedJob = selected && { ...selected };
     if (args.include_diff && selected?.worktreePath) {
       try { Object.assign(selectedJob, await worktreeDiff(selected)); }
       catch (e) { selectedJob.diffStat = "Diff unavailable: " + e.message; }
     }
-    const ids = new Set([id, ...all.map(j => j.sessionId), ...allBoards.map(b => b.sessionId)].filter(Boolean));
+    const ids = new Set([id, ...all.map(j => j.sessionId), ...allBoards.map(b => b.sessionId), ...allOrders.map(o => o.sessionId)].filter(Boolean));
     const sessions = [...ids].map(sessionId => {
       const b = allBoards.find(item => item.sessionId === sessionId);
       return { sessionId, label: sessionId, jobCount: all.filter(j => j.sessionId === sessionId).length,
@@ -70,8 +76,14 @@ export function createCodexServer(options = {}) {
     for (const m of board?.messages || []) { names.add(m.from); names.add(m.to); }
     return SnapshotSchema.parse({ settings, scope: view, activeSessionId: id, requestedTab: args.tab, models: engine.app.models,
       engine: engine.info(settings.engineMode, all.filter(j => j.status === "running").length),
-      counts: { session: all.filter(j => j.sessionId === id).length, all: all.length, reverseCalls: report.reverseBridge.logEntries },
-      jobs, selectedJob: selectedJob || null, sessions, board, boardAgentNames: [...names],
+      counts: {
+        session: all.filter(j => j.sessionId === id).length,
+        all: all.length,
+        reverseCalls: report.reverseBridge.logEntries,
+        workOrders: scopedOrders.length,
+        draftWorkOrders: allOrders.filter(o => o.status === "draft").length,
+      },
+      jobs, workOrders: scopedOrders, selectedJob: selectedJob || null, sessions, board, boardAgentNames: [...names],
       healthSummary: { status: report.status, codexVersion: report.codex.version, agyVersion: report.agy.version,
         warningCount: report.codex.warnings.length + report.agy.warnings.length + Number(!!report.localSessions.warning) } });
   }
@@ -100,9 +112,96 @@ export function createCodexServer(options = {}) {
   };
   add("codex_dispatch", { ...turn, ...session, title: optional, agent_name: AGENT_NAME_SCHEMA.optional(), cwd: optional,
     worktree: z.boolean().optional(), enable_board: z.boolean().optional(), engine: ENGINE_MODE_ENUM.optional(),
-    developer_instructions: optional, resume_local_thread_id: optional, require_critique: z.boolean().optional() },
-    "Start a tracked Codex turn or resume a local thread", a => runTurn(a, "dispatch"));
-  add("codex_whip", { ...turn, ...bound, job_id: str }, "Resume a tracked job for another turn", a => runTurn(a, "whip"));
+    developer_instructions: optional, resume_local_thread_id: optional, require_critique: z.boolean().optional(),
+    goal: optional, scope_files: z.array(z.string()).optional(), constraints: z.array(z.string()).optional(),
+    verification: z.array(z.string()).optional(), draft_only: z.boolean().optional() },
+    "Start a tracked Codex turn (or create a draft Work Order awaiting user approval for writable tasks)",
+    async a => {
+      const settings = await store.settings();
+      const requestedSandbox = a.sandbox || settings.sandbox;
+      const isWritable = requestedSandbox !== "read-only";
+      const needsApproval = Boolean(a.draft_only) ||
+        settings.workOrderMode === "always-confirm" ||
+        (settings.workOrderMode === "write-confirm" && isWritable);
+      const effectiveGrant = enforceSandbox(a.sandbox, settings.sandbox);
+      const wo = await workOrders.create({
+        sessionId: a.session_id ? resolveSession(a.session_id) : undefined,
+        title: a.title || a.goal || a.prompt.slice(0, 100),
+        goal: a.goal || a.title || a.prompt.slice(0, 400),
+        scopeFiles: a.scope_files || [],
+        constraints: a.constraints || [],
+        verification: a.verification || [],
+        prompt: a.prompt,
+        cwd: a.cwd,
+        agentName: a.agent_name || "codex",
+        sandbox: needsApproval ? requestedSandbox : effectiveGrant.sandbox,
+        worktree: a.worktree ?? isWritable,
+        engine: a.engine || settings.engineMode,
+        model: a.model ?? settings.model,
+        reasoningEffort: a.reasoning_effort || settings.reasoningEffort,
+        requireCritique: a.require_critique ?? true,
+        enableBoard: a.enable_board ?? true,
+        resumeLocalThreadId: a.resume_local_thread_id,
+        developerInstructions: a.developer_instructions,
+        status: needsApproval ? "draft" : "dispatched",
+      });
+      if (needsApproval) {
+        return {
+          status: "awaiting_user_approval",
+          workOrder: wo,
+          message: `Created draft Work Order ${wo.id} (sandbox=${wo.sandbox}, worktree=${wo.worktree}). Ask the user to review/edit options in the Codex Bridge sidebar (Work Orders tab) and click Approve & Dispatch.`,
+        };
+      }
+      try {
+        return await runTurn({
+          ...a,
+          sandbox: effectiveGrant.sandbox,
+          prompt: composeDispatchedPrompt(wo),
+          work_order_id: wo.id,
+        }, "dispatch");
+      } catch (err) {
+        const jobs = await store.jobs();
+        if (!jobs.some(j => j.workOrderId === wo.id)) {
+          await workOrders.revertUnlinkedDispatch(wo.id, "cancelled", `Dispatch failed: ${err.message}`);
+        }
+        throw err;
+      }
+    });
+  add("codex_list_work_orders", { ...scope, status: WORK_ORDER_STATUS_ENUM.optional() }, "List structured work orders", async a => {
+    const view = a.scope || (a.session_id ? "session" : "all");
+    const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
+    const orders = await workOrders.list({ sessionId: sid, scope: view, status: a.status });
+    return { workOrders: orders, count: orders.length };
+  });
+  add("codex_update_work_order", { work_order_id: str, ...session, status: WORK_ORDER_STATUS_ENUM.optional(), decision_note: optional },
+    "Record overseer review decision or cancel/close a work order (cannot dispatch drafts)", async a => {
+      const updated = await workOrders.update(a.work_order_id, {
+        ...(a.status !== undefined && { status: a.status }),
+        ...(a.decision_note !== undefined && { decisionNote: a.decision_note }),
+      }, { sessionId: a.session_id ? resolveSession(a.session_id) : undefined });
+      return { workOrder: updated };
+    });
+  add("codex_export_work_orders", { ...scope, work_order_ids: z.array(str).optional() }, "Export selected or scoped work orders as Markdown", async a => {
+    const view = a.scope || (a.session_id ? "session" : "all");
+    const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
+    let orders = await workOrders.list({ sessionId: sid, scope: view });
+    if (a.work_order_ids?.length) {
+      const wanted = new Set(a.work_order_ids);
+      orders = orders.filter(o => wanted.has(o.id));
+    }
+    const jobsById = new Map((await store.jobs()).map(j => [j.jobId, j]));
+    return { markdown: formatWorkOrdersMarkdown(orders, jobsById), count: orders.length, workOrderIds: orders.map(o => o.id) };
+  });
+  add("codex_whip", { ...turn, ...bound, job_id: str }, "Resume a tracked job for another turn", async a => {
+    const settings = await store.settings();
+    if (settings.workOrderMode !== "auto" && a.sandbox && a.sandbox !== "read-only") {
+      const existing = findJob(await store.jobs(), a.job_id, resolveSession(a.session_id));
+      if (existing.sandbox === "read-only") {
+        throw new Error("Escalating a read-only job to writable requires user Work Order approval; create a writable codex_dispatch instead");
+      }
+    }
+    return runTurn(a, "whip");
+  });
   add("codex_status", { ...scope, job_id: optional }, "Read job status and final response", async a => {
     const jobs = await store.jobs();
     if (a.job_id) return JobDetailSchema.parse(findJob(jobs, a.job_id, a.session_id));
@@ -139,7 +238,7 @@ export function createCodexServer(options = {}) {
   app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional() }, "Read monitor state", snapshot);
   const s = SettingsSchema.partial().shape;
   app("app_update_settings", { ...scope, selected_job_id: optional, model: s.model, reasoningEffort: s.reasoningEffort,
-    engineMode: s.engineMode, sandbox: s.sandbox, maxWaitSeconds: s.maxWaitSeconds }, "Save sidebar settings", async a => {
+    engineMode: s.engineMode, sandbox: s.sandbox, workOrderMode: s.workOrderMode, maxWaitSeconds: s.maxWaitSeconds }, "Save sidebar settings", async a => {
     const { session_id, scope: view, selected_job_id, ...changes } = a;
     await store.updateSettings(changes);
     return snapshot({ session_id, scope: view, selected_job_id });
@@ -178,13 +277,85 @@ export function createCodexServer(options = {}) {
   app("app_read_local_session", localDetail, "Inspect a local session", a => readLocalSession(a, options.home));
   app("app_list_reverse_logs", { limit: integer(1, LIMITS.maxReverseLogs) }, "Read reverse consultation history", a => store.reverseLogs(a.limit));
   app("app_run_health_check", { refresh: z.boolean().optional() }, "Inspect CLI capability details", async a => ({ health: await health(a.refresh) }));
+  const woEditFields = {
+    work_order_id: str,
+    title: optional,
+    goal: z.string().optional(),
+    scopeFiles: z.array(z.string()).optional(),
+    constraints: z.array(z.string()).optional(),
+    verification: z.array(z.string()).optional(),
+    prompt: z.string().optional(),
+    sandbox: SANDBOX_ENUM.optional(),
+    worktree: z.boolean().optional(),
+    engine: ENGINE_MODE_ENUM.optional(),
+    model: z.string().optional(),
+    reasoningEffort: EFFORT_SCHEMA.optional(),
+    requireCritique: z.boolean().optional(),
+  };
+  app("app_update_work_order", { ...scope, selected_job_id: optional, ...woEditFields, status: WORK_ORDER_STATUS_ENUM.optional(), decisionNote: z.string().optional() },
+    "Edit a draft work order or record a review decision from the sidebar", async a => {
+      const { session_id, scope: view, selected_job_id, work_order_id, ...changes } = a;
+      const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
+      await workOrders.update(work_order_id, changes, { sessionId: sid });
+      return snapshot({ session_id, scope: view, selected_job_id });
+    });
+  app("app_approve_work_order", { ...scope, selected_job_id: optional, ...woEditFields, raiseCeilingIfNeeded: z.boolean().optional() },
+    "Approve, optionally edit, and dispatch a draft work order from the sidebar", async a => {
+      const { session_id, scope: view, selected_job_id, work_order_id, raiseCeilingIfNeeded, ...edits } = a;
+      const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
+      const approved = await workOrders.claimDraft(work_order_id, edits, { sessionId: sid });
+      const settings = await store.settings();
+      if (raiseCeilingIfNeeded && SANDBOX_RANK[approved.sandbox] > SANDBOX_RANK[settings.sandbox]) {
+        await store.updateSettings({ sandbox: approved.sandbox });
+      }
+      try {
+        const job = await engine.dispatch({
+          work_order_id: approved.id,
+          session_id: approved.sessionId || session_id,
+          title: approved.title,
+          agent_name: approved.agentName,
+          cwd: approved.cwd,
+          prompt: composeDispatchedPrompt(approved),
+          sandbox: approved.sandbox,
+          worktree: approved.worktree,
+          enable_board: approved.enableBoard,
+          engine: approved.engine,
+          model: approved.model || undefined,
+          reasoning_effort: approved.reasoningEffort || undefined,
+          require_critique: approved.requireCritique,
+          resume_local_thread_id: approved.resumeLocalThreadId,
+          developer_instructions: approved.developerInstructions,
+          wait_seconds: 0,
+        });
+        return snapshot({ session_id: approved.sessionId || session_id, scope: view, selected_job_id: job.jobId || selected_job_id });
+      } catch (err) {
+        const jobs = await store.jobs();
+        if (!jobs.some(j => j.workOrderId === approved.id)) {
+          await workOrders.revertUnlinkedDispatch(approved.id, "draft", `Dispatch failed: ${err.message}`);
+        }
+        throw err;
+      }
+    });
+  app("app_export_work_orders", { ...scope, work_order_ids: z.array(str).optional() },
+    "Export selected work orders as Markdown", async a => {
+      const view = a.scope || (a.session_id ? "session" : "all");
+      const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
+      let orders = await workOrders.list({ sessionId: sid, scope: view });
+      if (a.work_order_ids?.length) {
+        const wanted = new Set(a.work_order_ids);
+        orders = orders.filter(o => wanted.has(o.id));
+      }
+      const jobsById = new Map((await store.jobs()).map(j => [j.jobId, j]));
+      return { markdown: formatWorkOrdersMarkdown(orders, jobsById), count: orders.length, workOrderIds: orders.map(o => o.id) };
+    });
   return server;
 }
 if (isMain(import.meta.url)) {
   const store = new Storage();
   await store.recoverInterrupted();
-  const engine = new EngineManager(store);
-  const server = createCodexServer({ store, engine });
+  const workOrders = new WorkOrderStore(store.dir);
+  const engine = new EngineManager(store, { workOrders });
+  const server = createCodexServer({ store, engine, workOrders });
   const shutdown = async () => {
     const entries = [...engine.live.values()];
     for (const entry of entries) entry.controller.abort(new Error("Bridge transport closed"));

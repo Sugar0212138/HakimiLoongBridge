@@ -5,7 +5,7 @@ Bidirectional **Antigravity (Overseer) ↔ OpenAI Codex (Executor & Critic)** pl
 ## Architecture Highlights
 
 - **Antigravity as Overseer (`rules/AGENTS.md`)**: Codex writes code, runs experiments, and surfaces explicit plan critiques (`## Plan Critique & Risks`), while Antigravity independently verifies `git diff` and tests before adopting or merging anything.
-- **Read-Only by Default**: Sidebar sandbox ceiling defaults to `read-only`. Writable Git tasks prefer detached worktree isolation (`worktree: true`) and explicit cleanup.
+- **Read-Only by Default & Work Orders (`WO-001`...)**: Sidebar sandbox ceiling defaults to `read-only` and `workOrderMode` defaults to `write-confirm` — read-only tasks auto-record a structured Work Order and run immediately, while writable tasks create an editable `draft` Work Order awaiting user confirmation in the sidebar (with 1-click mode toggle and multi-select Markdown export). Writable Git tasks prefer detached worktree isolation (`worktree: true`) and explicit cleanup.
 - **Dual-Engine Version-Drift Protection**:
   - Primary: `codex app-server --stdio` (streaming events, dynamic `model/list`, native `turn/interrupt`).
   - Safe Fallback: `codex exec --json` + `codex exec resume` when `app-server` fails before `turn/start` (never auto-replays after `turn/start` on a writable turn to avoid double mutations).

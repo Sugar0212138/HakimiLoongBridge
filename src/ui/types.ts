@@ -4,7 +4,9 @@ export type ActiveDriver = "app-server" | "exec" | "none";
 export type EngineState = "idle" | "starting" | "ready" | "degraded" | "error";
 export type JobStatus = "running" | "completed" | "failed" | "aborted";
 export type ScopeMode = "session" | "all";
-export type TabId = "tasks" | "history" | "board" | "reverse" | "health";
+export type TabId = "orders" | "tasks" | "history" | "board" | "reverse" | "health";
+export type WorkOrderMode = "write-confirm" | "always-confirm" | "auto";
+export type WorkOrderStatus = "draft" | "dispatched" | "reviewing" | "rework" | "approved" | "cancelled";
 export type BoardMessageType =
   | "note"
   | "contract"
@@ -19,6 +21,7 @@ export interface Settings {
   reasoningEffort: string;
   sandbox: SandboxLevel;
   engineMode: EngineMode;
+  workOrderMode: WorkOrderMode;
   approvalPolicy: "never";
   maxWaitSeconds: number;
   revision: number;
@@ -84,6 +87,7 @@ export interface ChangedFile {
 
 export interface JobSummary {
   jobId: string;
+  workOrderId?: string;
   sessionId?: string;
   agentName: string;
   driver: "app-server" | "exec";
@@ -207,6 +211,35 @@ export interface ReverseCallRecord {
   error?: string;
 }
 
+export interface WorkOrder {
+  id: string;
+  sessionId?: string;
+  jobId?: string;
+  title: string;
+  goal: string;
+  scopeFiles: string[];
+  constraints: string[];
+  verification: string[];
+  prompt: string;
+  cwd: string;
+  agentName: string;
+  sandbox: SandboxLevel;
+  worktree: boolean;
+  engine: EngineMode;
+  model?: string;
+  reasoningEffort?: string;
+  requireCritique: boolean;
+  enableBoard: boolean;
+  resumeLocalThreadId?: string;
+  developerInstructions?: string;
+  status: WorkOrderStatus;
+  decisionNote?: string;
+  createdAt: string;
+  updatedAt: string;
+  dispatchedAt?: string;
+  closedAt?: string;
+}
+
 export interface Snapshot {
   engine: {
     configuredMode: EngineMode;
@@ -224,10 +257,13 @@ export interface Snapshot {
     session: number;
     all: number;
     reverseCalls: number;
+    workOrders: number;
+    draftWorkOrders: number;
   };
   models: ModelPreset[];
   settings: Settings;
   jobs: JobSummary[];
+  workOrders: WorkOrder[];
   sessions: SessionSummary[];
   selectedJob: JobDetail | null;
   board: BoardData | null;

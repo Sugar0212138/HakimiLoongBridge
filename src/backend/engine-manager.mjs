@@ -56,7 +56,7 @@ export class EngineManager {
     const mode = args.engine || settings.engineMode;
     const grant = enforceSandbox(args.sandbox, settings.sandbox);
     const stamp = now(), threadId = args.resume_local_thread_id;
-    const job = { jobId: randomUUID(), sessionId: args.session_id && resolveSession(args.session_id), agentName: args.agent_name || "codex",
+    const job = { jobId: randomUUID(), ...(args.work_order_id && { workOrderId: args.work_order_id }), sessionId: args.session_id && resolveSession(args.session_id), agentName: args.agent_name || "codex",
       title: args.title || args.prompt.slice(0, 100), cwd: path.resolve(args.cwd || process.cwd()), mode,
       driver: mode === "exec" ? "exec" : "app-server", model: args.model ?? settings.model,
       sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded, reasoningEffort: args.reasoning_effort || settings.reasoningEffort,
@@ -74,6 +74,9 @@ export class EngineManager {
       for (let i = jobs.length - 1; i >= LIMITS.maxHistoryJobs; i--)
         if (jobs[i].status !== "running" && !jobs[i].worktreePath) jobs.splice(i, 1);
     });
+    if (job.workOrderId) {
+      try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
+    }
     return this.schedule(job, args.prompt, args.wait_seconds, settings);
   }
   async whip(args) {
@@ -95,6 +98,9 @@ export class EngineManager {
       for (const key of ["finishedAt","error","indeterminateMutation","critiqueExcerpt","lastResponse"]) delete j[key];
       this.addPrompt(j, args.prompt); return j;
     });
+    if (job.workOrderId) {
+      try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
+    }
     return this.schedule(job, args.prompt, args.wait_seconds, settings);
   }
   addPrompt(job, prompt) {
@@ -201,6 +207,9 @@ export class EngineManager {
     }
     clearTimeout(timer); flush(); await flushing;
     await this.store.finish(job, changes);
+    if (job.workOrderId) {
+      try { await this.options.workOrders?.syncFromJob({ ...job, ...changes }); } catch { /* non-fatal */ }
+    }
   }
 }
 

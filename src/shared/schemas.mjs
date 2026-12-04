@@ -35,7 +35,24 @@ export const JOB_STATUS_VALUES = /** @type {const} */ ([
 export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
 
 export const SCOPE_ENUM = z.enum(["session", "all"]);
-export const TAB_ENUM = z.enum(["tasks", "history", "board", "reverse", "health"]);
+export const TAB_ENUM = z.enum(["orders", "tasks", "history", "board", "reverse", "health"]);
+
+export const WORK_ORDER_MODE_VALUES = /** @type {const} */ ([
+  "write-confirm",
+  "always-confirm",
+  "auto",
+]);
+export const WORK_ORDER_MODE_ENUM = z.enum(WORK_ORDER_MODE_VALUES);
+
+export const WORK_ORDER_STATUS_VALUES = /** @type {const} */ ([
+  "draft",
+  "dispatched",
+  "reviewing",
+  "rework",
+  "approved",
+  "cancelled",
+]);
+export const WORK_ORDER_STATUS_ENUM = z.enum(WORK_ORDER_STATUS_VALUES);
 
 export const BOARD_MESSAGE_TYPES = /** @type {const} */ ([
   "note",
@@ -66,6 +83,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reasoningEffort: "high",
   sandbox: "read-only",
   engineMode: "auto",
+  workOrderMode: "write-confirm",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
   revision: 0,
@@ -142,6 +160,7 @@ export const SettingsSchema = z.object({
   reasoningEffort: EFFORT_SCHEMA,
   sandbox: SANDBOX_ENUM,
   engineMode: ENGINE_MODE_ENUM,
+  workOrderMode: WORK_ORDER_MODE_ENUM.default("write-confirm"),
   approvalPolicy: z.literal("never"),
   maxWaitSeconds: z.number().int().min(0).max(50),
   revision: z.number().int().min(0),
@@ -207,6 +226,7 @@ export const ChangedFileSchema = z.object({
 
 export const JobSummarySchema = z.object({
   jobId: z.string(),
+  workOrderId: z.string().optional(),
   sessionId: z.string().optional(),
   agentName: z.string(),
   driver: z.enum(["app-server", "exec"]),
@@ -322,6 +342,35 @@ export const ReverseCallRecordSchema = z.object({
   error: z.string().optional(),
 });
 
+export const WorkOrderSchema = z.object({
+  id: z.string().regex(/^WO-\d{3,}$/),
+  sessionId: z.string().optional(),
+  jobId: z.string().optional(),
+  title: z.string().min(1),
+  goal: z.string(),
+  scopeFiles: z.array(z.string()),
+  constraints: z.array(z.string()),
+  verification: z.array(z.string()),
+  prompt: z.string().min(1),
+  cwd: z.string(),
+  agentName: z.string(),
+  sandbox: SANDBOX_ENUM,
+  worktree: z.boolean(),
+  engine: ENGINE_MODE_ENUM,
+  model: z.string().optional(),
+  reasoningEffort: z.string().optional(),
+  requireCritique: z.boolean(),
+  enableBoard: z.boolean(),
+  resumeLocalThreadId: z.string().optional(),
+  developerInstructions: z.string().optional(),
+  status: WORK_ORDER_STATUS_ENUM,
+  decisionNote: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  dispatchedAt: z.string().optional(),
+  closedAt: z.string().optional(),
+});
+
 export const SessionSummarySchema = z.object({
   sessionId: z.string(),
   label: z.string(),
@@ -347,10 +396,13 @@ export const SnapshotSchema = z.object({
     session: z.number().int().min(0),
     all: z.number().int().min(0),
     reverseCalls: z.number().int().min(0),
+    workOrders: z.number().int().min(0).default(0),
+    draftWorkOrders: z.number().int().min(0).default(0),
   }),
   models: z.array(ModelPresetSchema),
   settings: SettingsSchema,
   jobs: z.array(JobSummarySchema),
+  workOrders: z.array(WorkOrderSchema).default([]),
   sessions: z.array(SessionSummarySchema),
   selectedJob: JobDetailSchema.nullable(),
   board: BoardDataSchema.nullable(),

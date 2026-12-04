@@ -1,0 +1,289 @@
+import path from "node:path";
+import { LIMITS, WorkOrderSchema, WORK_ORDER_STATUS_ENUM } from "../shared/schemas.mjs";
+import { atomicJSON, now, readJSON, withLock } from "./storage.mjs";
+
+const MAX_WORK_ORDERS = 120;
+
+const LEGAL_TRANSITIONS = Object.freeze({
+  draft: new Set(["draft", "cancelled"]),
+  dispatched: new Set(["dispatched", "reviewing", "rework", "approved", "cancelled"]),
+  reviewing: new Set(["reviewing", "rework", "approved", "cancelled"]),
+  rework: new Set(["rework", "reviewing", "approved", "cancelled"]),
+  approved: new Set(["approved", "rework"]),
+  cancelled: new Set(["cancelled"]),
+});
+
+function cleanList(items) {
+  if (!Array.isArray(items)) return [];
+  return items.map((s) => String(s ?? "").trim()).filter(Boolean).slice(0, 50);
+}
+
+export function composeDispatchedPrompt(wo) {
+  const base = (wo.prompt || "").trim();
+  const sections = [];
+  if (wo.goal && wo.goal.trim()) sections.push(`- Goal: ${wo.goal.trim()}`);
+  if (wo.scopeFiles.length) sections.push(`- Allowed Scope: ${wo.scopeFiles.join(", ")}`);
+  if (wo.constraints.length) sections.push(`- Constraints:\n${wo.constraints.map((c) => `  - ${c}`).join("\n")}`);
+  if (wo.verification.length) sections.push(`- Verification:\n${wo.verification.map((v) => `  - ${v}`).join("\n")}`);
+
+  if (!sections.length) {
+    return (base || `Work Order ${wo.id}: ${wo.title}`).slice(0, LIMITS.maxStoredPromptChars);
+  }
+  const specBlock = `## Approved Work Order (${wo.id})\n${sections.join("\n")}`;
+  if (!base) return specBlock.slice(0, LIMITS.maxStoredPromptChars);
+  if (base.includes(`## Approved Work Order (${wo.id})`)) return base.slice(0, LIMITS.maxStoredPromptChars);
+  return `${base}\n\n${specBlock}`.slice(0, LIMITS.maxStoredPromptChars);
+}
+
+export function formatWorkOrdersMarkdown(orders, jobsById = new Map()) {
+  const header = [
+    `# Codex Bridge Work Orders (${orders.length})`,
+    `Exported: ${now()}`,
+    "",
+  ];
+  const sections = orders.map((wo) => {
+    const job = wo.jobId ? jobsById.get(wo.jobId) : undefined;
+    const out = [
+      `## ${wo.id} · ${wo.title}`,
+      `- **Status**: \`${wo.status}\``,
+      `- **Working Dir**: \`${wo.cwd}\``,
+      `- **Policy**: sandbox=\`${wo.sandbox}\`, worktree=\`${wo.worktree}\`, engine=\`${wo.engine}\`, critique=\`${wo.requireCritique}\``,
+      `- **Created**: ${wo.createdAt}${wo.dispatchedAt ? ` · **Dispatched**: ${wo.dispatchedAt}` : ""}${wo.closedAt ? ` · **Closed**: ${wo.closedAt}` : ""}`,
+    ];
+    if (wo.jobId) out.push(`- **Linked Job**: \`${wo.jobId}\`${job ? ` (\`${job.status}\`, driver=\`${job.driver}\`, whip=\`${job.whipCount}\`)` : ""}`);
+    if (wo.goal) out.push("", "### Goal", wo.goal);
+    if (wo.scopeFiles.length) out.push("", "### Allowed Scope", ...wo.scopeFiles.map((s) => `- \`${s}\``));
+    if (wo.constraints.length) out.push("", "### Constraints", ...wo.constraints.map((c) => `- ${c}`));
+    if (wo.verification.length) out.push("", "### Verification", ...wo.verification.map((v) => `- \`${v}\``));
+    out.push("", "### Task Brief", "```text", wo.prompt, "```");
+    if (job?.critiqueExcerpt) {
+      out.push("", "### Codex Plan Critique & Risks", job.critiqueExcerpt);
+    }
+    if (job?.diffStat) {
+      out.push("", "### Git Diff Stat", "```text", job.diffStat, "```");
+    }
+    if (wo.decisionNote) {
+      out.push("", "### Overseer Decision Note", wo.decisionNote);
+    }
+    return out.join("\n");
+  });
+  return [...header, ...sections].join("\n\n---\n\n") + "\n";
+}
+
+function matchesSession(order, sessionId) {
+  if (sessionId === undefined) return true;
+  return order.sessionId === sessionId;
+}
+
+export class WorkOrderStore {
+  constructor(dir) {
+    this.dir = path.resolve(dir);
+    this.file = path.join(this.dir, "work-orders.json");
+  }
+
+  async readState() {
+    const raw = await readJSON(this.file, { nextSeq: 1, orders: [] });
+    return {
+      nextSeq: Number.isSafeInteger(raw?.nextSeq) && raw.nextSeq >= 1 ? raw.nextSeq : 1,
+      orders: Array.isArray(raw?.orders) ? raw.orders : [],
+    };
+  }
+
+  async list({ sessionId, scope = "all", status } = {}) {
+    if (scope === "session" && !sessionId) return [];
+    const { orders } = await this.readState();
+    return orders
+      .filter((o) => (scope === "all" ? true : o.sessionId === sessionId))
+      .filter((o) => (!status ? true : o.status === status))
+      .map((o) => WorkOrderSchema.parse(o));
+  }
+
+  async get(id, sessionId) {
+    const { orders } = await this.readState();
+    const hit = orders.find((o) => o.id === id && matchesSession(o, sessionId));
+    if (!hit) throw new Error(`Work order not found: ${id}`);
+    return WorkOrderSchema.parse(hit);
+  }
+
+  async create(input) {
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const seq = state.nextSeq;
+      state.nextSeq = seq + 1;
+      const id = `WO-${String(seq).padStart(3, "0")}`;
+      const stamp = now();
+      const order = WorkOrderSchema.parse({
+        id,
+        sessionId: input.sessionId,
+        jobId: input.jobId,
+        title: String(input.title || input.goal || input.prompt || id).split(/\r?\n/)[0].slice(0, 100),
+        goal: String(input.goal || input.title || input.prompt || "").slice(0, 4000),
+        scopeFiles: cleanList(input.scopeFiles),
+        constraints: cleanList(input.constraints),
+        verification: cleanList(input.verification),
+        prompt: String(input.prompt || "").slice(0, LIMITS.maxStoredPromptChars),
+        cwd: path.resolve(input.cwd || process.cwd()),
+        agentName: input.agentName || "codex",
+        sandbox: input.sandbox || "read-only",
+        worktree: Boolean(input.worktree),
+        engine: input.engine || "auto",
+        model: input.model || undefined,
+        reasoningEffort: input.reasoningEffort || undefined,
+        requireCritique: input.requireCritique ?? true,
+        enableBoard: input.enableBoard ?? true,
+        resumeLocalThreadId: input.resumeLocalThreadId || undefined,
+        developerInstructions: input.developerInstructions || undefined,
+        status: input.status || "draft",
+        decisionNote: input.decisionNote || undefined,
+        createdAt: stamp,
+        updatedAt: stamp,
+        dispatchedAt: input.status === "dispatched" ? stamp : undefined,
+      });
+      state.orders.unshift(order);
+      for (let i = state.orders.length - 1; i >= MAX_WORK_ORDERS; i--) {
+        if (["approved", "cancelled"].includes(state.orders[i].status)) {
+          state.orders.splice(i, 1);
+        }
+      }
+      await atomicJSON(this.file, state);
+      return order;
+    });
+  }
+
+  /**
+   * Atomically claim a draft Work Order (draft -> dispatched) under file lock
+   * so concurrent approvals cannot double-dispatch or revive a cancelled draft.
+   */
+  async claimDraft(id, edits = {}, { sessionId } = {}) {
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
+      if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
+      const current = state.orders[idx];
+      if (current.status !== "draft") {
+        throw new Error(`Work order ${id} cannot be approved because its status is '${current.status}'`);
+      }
+      const stamp = now();
+      const merged = {
+        ...current,
+        updatedAt: stamp,
+        dispatchedAt: stamp,
+        status: "dispatched",
+      };
+      const editable = [
+        "title", "goal", "prompt", "cwd", "agentName", "sandbox", "worktree",
+        "engine", "model", "reasoningEffort", "requireCritique", "enableBoard",
+        "resumeLocalThreadId", "developerInstructions",
+      ];
+      for (const k of editable) {
+        if (edits[k] !== undefined) merged[k] = edits[k];
+      }
+      if (edits.scopeFiles !== undefined) merged.scopeFiles = cleanList(edits.scopeFiles);
+      if (edits.constraints !== undefined) merged.constraints = cleanList(edits.constraints);
+      if (edits.verification !== undefined) merged.verification = cleanList(edits.verification);
+      if (!merged.prompt || !merged.prompt.trim()) merged.prompt = composeDispatchedPrompt(merged);
+
+      const parsed = WorkOrderSchema.parse(merged);
+      state.orders[idx] = parsed;
+      await atomicJSON(this.file, state);
+      return parsed;
+    });
+  }
+
+  /**
+   * Revert a claimed order back to a retryable state ONLY when no linked job was created.
+   */
+  async revertUnlinkedDispatch(id, targetStatus, note) {
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const idx = state.orders.findIndex((o) => o.id === id);
+      if (idx < 0) return null;
+      const cur = state.orders[idx];
+      if (cur.jobId || cur.status !== "dispatched") return cur;
+      const next = {
+        ...cur,
+        status: targetStatus,
+        decisionNote: note ? String(note).slice(0, 4000) : cur.decisionNote,
+        updatedAt: now(),
+      };
+      if (targetStatus === "draft") delete next.dispatchedAt;
+      if (targetStatus === "cancelled") next.closedAt = next.updatedAt;
+      const parsed = WorkOrderSchema.parse(next);
+      state.orders[idx] = parsed;
+      await atomicJSON(this.file, state);
+      return parsed;
+    });
+  }
+
+  async update(id, changes, { sessionId } = {}) {
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
+      if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
+      const current = state.orders[idx];
+
+      if (changes.status !== undefined) {
+        WORK_ORDER_STATUS_ENUM.parse(changes.status);
+        if (current.status === "draft" && changes.status === "dispatched") {
+          throw new Error("Draft work orders can only be dispatched via explicit user approval");
+        }
+        const allowed = LEGAL_TRANSITIONS[current.status];
+        if (!allowed || !allowed.has(changes.status)) {
+          throw new Error(`Illegal work order transition: ${current.status} -> ${changes.status}`);
+        }
+      }
+
+      const next = { ...current, updatedAt: now() };
+      const editableDraftFields = [
+        "title", "goal", "prompt", "cwd", "agentName", "sandbox", "worktree",
+        "engine", "model", "reasoningEffort", "requireCritique", "enableBoard",
+        "resumeLocalThreadId", "developerInstructions",
+      ];
+      if (current.status === "draft") {
+        for (const k of editableDraftFields) {
+          if (changes[k] !== undefined) next[k] = changes[k];
+        }
+        if (changes.scopeFiles !== undefined) next.scopeFiles = cleanList(changes.scopeFiles);
+        if (changes.constraints !== undefined) next.constraints = cleanList(changes.constraints);
+        if (changes.verification !== undefined) next.verification = cleanList(changes.verification);
+      }
+      if (changes.jobId !== undefined) next.jobId = changes.jobId;
+      if (changes.decisionNote !== undefined) next.decisionNote = String(changes.decisionNote).slice(0, 4000);
+      if (changes.status !== undefined) {
+        next.status = changes.status;
+        if (["approved", "cancelled"].includes(changes.status)) next.closedAt = next.updatedAt;
+      }
+
+      const parsed = WorkOrderSchema.parse(next);
+      state.orders[idx] = parsed;
+      await atomicJSON(this.file, state);
+      return parsed;
+    });
+  }
+
+  async syncFromJob(job) {
+    if (!job?.workOrderId) return null;
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const idx = state.orders.findIndex((o) => o.id === job.workOrderId);
+      if (idx < 0) return null;
+      const cur = state.orders[idx];
+      let nextStatus = cur.status;
+      if (job.status === "running") {
+        nextStatus = job.whipCount > 0 ? "rework" : "dispatched";
+      } else if (["dispatched", "rework"].includes(cur.status)) {
+        nextStatus = "reviewing";
+      }
+      if (nextStatus === cur.status && cur.jobId === job.jobId) return cur;
+      const updated = WorkOrderSchema.parse({
+        ...cur,
+        jobId: job.jobId,
+        status: nextStatus,
+        updatedAt: now(),
+      });
+      state.orders[idx] = updated;
+      await atomicJSON(this.file, state);
+      return updated;
+    });
+  }
+}

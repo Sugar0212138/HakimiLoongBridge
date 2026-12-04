@@ -27,13 +27,13 @@ description: >-
 2. When finished, verify every non-trivial claim against the actual files before reporting to the user.
 
 ### Track B — Coding / Refactoring / Running Experiments
-1. Write a concrete spec: Goal, Owned Files, Constraints, Verification Commands, and Explicit Request for Plan Critique.
-2. Call `codex_dispatch` with `sandbox: "workspace-write"` (requires the sidebar sandbox ceiling to permit writes) and `worktree: true` whenever `cwd` is a Git repository.
-3. If `status === "running"`, execute the returned `waitCommand` via `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`), stop calling tools, and wait for reactive completion wakeup.
+1. Write a concrete Work Order spec and pass `title`, `goal`, `scope_files`, `constraints`, `verification`, and `prompt` to `codex_dispatch` with `sandbox: "workspace-write"` and `worktree: true` whenever `cwd` is a Git repository.
+2. Under default `workOrderMode: "write-confirm"`, `codex_dispatch` returns `status: "awaiting_user_approval"` with a `draft` Work Order (`WO-xxx`). Briefly show the Work Order summary and invite the user to review/edit options and click **确认并派发给 Codex** in the **工单 (Work Orders)** tab. (Read-only dispatches auto-create a Work Order and run immediately.)
+3. Once running, execute the returned `waitCommand` via `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`), stop calling tools, and wait for reactive completion wakeup.
 4. On wake:
    - If `trigger === "board_alert"`, call `board_read`, evaluate Codex's `question` / `blocker` / `critique` critically, respond via `board_post` + `codex_whip` if needed.
-   - When terminal, call `codex_status(job_id, session_id)` and `codex_trace(job_id, types=["cmd", "patch", "error"])` as needed, independently inspect `git diff`, and run verification commands yourself.
-5. Limit `codex_whip` rework loops to at most 3 rounds. After integrating verified changes from a worktree, run `codex_worktree_cleanup(job_id, session_id)`.
+   - When terminal, call `codex_status(job_id, session_id)` and `codex_trace(job_id, types=["cmd", "patch", "error"])` as needed, independently inspect `git diff`, and run verification commands yourself. Record the review verdict via `codex_update_work_order(work_order_id, status="approved"|"rework", decision_note=...)`.
+5. Limit `codex_whip` rework loops to at most 3 rounds. After integrating verified changes from a worktree, run `codex_worktree_cleanup(job_id, session_id)`. Use `codex_export_work_orders` whenever the user wants a Markdown archive of selected Work Orders.
 
 ## 4. Handling Version Drift (`codex` or `agy` Updates)
 - Run `bridge_health(refresh=true)` if Codex or AGY behaves unexpectedly after an update.

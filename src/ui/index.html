@@ -27,6 +27,7 @@
         <span id="pill-driver" class="badge badge-mono">driver: --</span>
         <span id="pill-sandbox" class="badge">sandbox: read-only</span>
         <span id="pill-health" class="badge">health: --</span>
+        <button id="pill-drafts" class="badge badge-amber" style="display:none; cursor:pointer" title="点击前往工单面板审核">0 待审工单</button>
         <span id="pill-running" class="badge badge-sky" style="display:none">0 running</span>
       </div>
     </header>
@@ -62,6 +63,14 @@
           <option value="xhigh">xhigh</option>
         </select>
       </div>
+      <div class="full-span">
+        <label class="field-label" for="sel-wo-mode">工单审批模式</label>
+        <select id="sel-wo-mode" class="select">
+          <option value="write-confirm">写任务先出草稿工单确认，只读自动建单直派（推荐）</option>
+          <option value="always-confirm">所有任务均先出草稿工单，确认后才派发</option>
+          <option value="auto">全部自动建单并直接派发（不中断流程）</option>
+        </select>
+      </div>
       <div class="full-span row-between">
         <div class="grow">
           <label class="field-label" for="sel-session">绑定会话 / 范围</label>
@@ -76,7 +85,10 @@
     <!-- Segmented Tabs -->
     <nav class="tabs-wrap" aria-label="Main Sections">
       <div class="tabs-list" role="tablist">
-        <button class="tab-trigger" role="tab" data-tab="tasks" aria-selected="true">
+        <button class="tab-trigger" role="tab" data-tab="orders" aria-selected="true">
+          工单 <span id="cnt-orders" class="tab-count">0</span>
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="tasks" aria-selected="false">
           任务 <span id="cnt-tasks" class="tab-count">0</span>
         </button>
         <button class="tab-trigger" role="tab" data-tab="history" aria-selected="false">
@@ -96,8 +108,33 @@
 
     <!-- Main Scrollable Content -->
     <main class="main-content">
+      <!-- TAB 0: WORK ORDERS -->
+      <section id="panel-orders" class="tab-panel" data-panel="orders">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">工单中心（记录派活内容 · 自选审单与导出）</span>
+            <select id="sel-wo-mode-inline" class="select" style="width:auto; height:28px; font-size:12px; padding:2px 8px">
+              <option value="write-confirm">写任务审单</option>
+              <option value="always-confirm">全部审单</option>
+              <option value="auto">全部直派</option>
+            </select>
+          </div>
+          <div class="card-body">
+            <div class="row-between">
+              <span id="wo-selection-info" class="muted">勾选任意工单可批量导出 Markdown</span>
+              <div class="row">
+                <button id="btn-wo-select-all" class="btn btn-xs btn-ghost">全选</button>
+                <button id="btn-wo-export-selected" class="btn btn-xs">导出已选 MD</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="orders-list" class="list-stack"></div>
+        <div id="order-detail-container"></div>
+      </section>
+
       <!-- TAB 1: TASKS -->
-      <section id="panel-tasks" class="tab-panel" data-panel="tasks">
+      <section id="panel-tasks" class="tab-panel hidden" data-panel="tasks">
         <div class="row-between">
           <span id="tasks-heading" class="muted">本会话任务</span>
           <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理已结束</button>
