@@ -24,6 +24,8 @@ npm.cmd test
 npm.cmd run install:plugin
 ```
 
+By default on Windows, `install:plugin` creates a zero-copy directory junction at `~/.gemini/config/plugins/agy-codex-bridge` pointing directly to this repository (`D:\agy-codex-bridge`) and stores runtime data/worktrees in `D:\agy-codex-bridge-data` (customizable via `--data-dir <path>`, or `--copy` for a standalone copy).
+
 To inspect what the installer will do without modifying system configs:
 
 ```powershell

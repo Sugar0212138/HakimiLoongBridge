@@ -7,15 +7,27 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
-const args = new Set(process.argv.slice(2));
-const dryRun = args.has("--dry-run");
-const skipBuild = args.has("--skip-build");
-const skipCodexMcp = args.has("--skip-codex-mcp");
-const uninstall = args.has("--uninstall");
+const argv = process.argv.slice(2);
+const flags = new Set(argv);
+const dryRun = flags.has("--dry-run");
+const skipBuild = flags.has("--skip-build");
+const skipCodexMcp = flags.has("--skip-codex-mcp");
+const copyMode = flags.has("--copy");
+const uninstall = flags.has("--uninstall");
+
+function argValue(flag) {
+  const idx = argv.indexOf(flag);
+  if (idx >= 0 && argv[idx + 1]) return argv[idx + 1];
+  const prefix = `${flag}=`;
+  const hit = argv.find((a) => a.startsWith(prefix));
+  return hit ? hit.slice(prefix.length) : undefined;
+}
 
 const pluginName = "agy-codex-bridge";
 const pluginDir = path.join(os.homedir(), ".gemini", "config", "plugins", pluginName);
-const dataDir = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", pluginName);
+const defaultDataDir = path.join(path.dirname(repoRoot), `${pluginName}-data`);
+const dataDir = path.resolve(argValue("--data-dir") || defaultDataDir);
+const dataDirPosix = dataDir.replaceAll("\\", "/");
 
 function run(cmd, cmdArgs, cwd = repoRoot, ignoreError = false) {
   if (dryRun) {
@@ -23,28 +35,36 @@ function run(cmd, cmdArgs, cwd = repoRoot, ignoreError = false) {
     return;
   }
   try {
-    execFileSync(cmd, cmdArgs, {
-      cwd,
-      stdio: "inherit",
-      shell: process.platform === "win32" && (cmd.endsWith(".cmd") || cmd === "npm" || cmd === "codex"),
-    });
+    if (process.platform === "win32" && cmd.endsWith(".cmd")) {
+      execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmd, ...cmdArgs], {
+        cwd,
+        stdio: "inherit",
+      });
+    } else {
+      execFileSync(cmd, cmdArgs, { cwd, stdio: "inherit" });
+    }
   } catch (err) {
     if (!ignoreError) throw err;
   }
 }
 
-function copyEntry(relPath) {
-  const src = path.join(repoRoot, relPath);
-  const dst = path.join(pluginDir, relPath);
-  if (!fs.existsSync(src)) {
-    throw new Error(`Required runtime path missing: ${relPath}`);
+function removeExistingPluginDir() {
+  let stat;
+  try {
+    stat = fs.lstatSync(pluginDir);
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
   }
   if (dryRun) {
-    console.log(`[dry-run] copy ${relPath} -> ${dst}`);
+    console.log(`[dry-run] remove existing ${pluginDir}`);
     return;
   }
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.cpSync(src, dst, { recursive: true, force: true });
+  if (stat.isSymbolicLink()) {
+    fs.unlinkSync(pluginDir);
+  } else {
+    fs.rmSync(pluginDir, { recursive: true, force: true });
+  }
 }
 
 if (uninstall) {
@@ -52,10 +72,8 @@ if (uninstall) {
   if (!skipCodexMcp) {
     run("codex", ["mcp", "remove", "antigravity"], repoRoot, true);
   }
-  if (!dryRun && fs.existsSync(pluginDir)) {
-    fs.rmSync(pluginDir, { recursive: true, force: true });
-  }
-  console.log(`Removed ${pluginDir} (preserved plugin data in ${dataDir}).`);
+  removeExistingPluginDir();
+  console.log(`Removed ${pluginDir} (preserved data directory ${dataDir}).`);
   process.exit(0);
 }
 
@@ -64,36 +82,68 @@ if (!skipBuild) {
   run(process.execPath, [path.join(repoRoot, "scripts", "build-ui.mjs")]);
 }
 
-const runtimePaths = [
-  "plugin.json",
-  "mcp_config.json",
-  "package.json",
-  "package-lock.json",
-  "assets",
-  "rules",
-  "skills",
-  "dist/monitor.html",
-  "src/shared",
-  "src/backend",
-  "scripts/wait-job.mjs",
-];
-
-console.log(`Installing plugin to ${pluginDir}...`);
+// Keep mcp_config.json pointed at the unified dataDir
+const mcpConfigPath = path.join(repoRoot, "mcp_config.json");
+const mcpConfig = {
+  mcpServers: {
+    "codex-bridge": {
+      command: "node",
+      args: ["${PLUGIN_ROOT}/src/backend/codex-server.mjs", "--data-dir", dataDirPosix],
+    },
+  },
+};
 if (!dryRun) {
-  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`, "utf8");
+  fs.mkdirSync(path.dirname(pluginDir), { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
+} else {
+  console.log(`[dry-run] update ${mcpConfigPath} with --data-dir ${dataDirPosix}`);
 }
 
-for (const rel of runtimePaths) {
-  copyEntry(rel);
+let agyServerPath;
+if (copyMode) {
+  console.log(`Installing standalone copy to ${pluginDir}...`);
+  removeExistingPluginDir();
+  const runtimePaths = [
+    "plugin.json",
+    "mcp_config.json",
+    "package.json",
+    "package-lock.json",
+    "assets",
+    "rules",
+    "skills",
+    "dist/monitor.html",
+    "src/shared",
+    "src/backend",
+    "scripts/wait-job.mjs",
+  ];
+  if (!dryRun) fs.mkdirSync(pluginDir, { recursive: true });
+  for (const rel of runtimePaths) {
+    const src = path.join(repoRoot, rel);
+    const dst = path.join(pluginDir, rel);
+    if (!fs.existsSync(src)) throw new Error(`Required runtime path missing: ${rel}`);
+    if (dryRun) {
+      console.log(`[dry-run] copy ${rel} -> ${dst}`);
+    } else {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.cpSync(src, dst, { recursive: true, force: true });
+    }
+  }
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  run(npmCmd, ["ci", "--omit=dev", "--no-audit", "--no-fund"], pluginDir);
+  agyServerPath = path.join(pluginDir, "src", "backend", "agy-server.mjs");
+} else {
+  console.log(`Linking ${pluginDir} -> ${repoRoot} (zero C-drive copy)...`);
+  removeExistingPluginDir();
+  if (!dryRun) {
+    fs.symlinkSync(repoRoot, pluginDir, process.platform === "win32" ? "junction" : "dir");
+  } else {
+    console.log(`[dry-run] junction ${pluginDir} -> ${repoRoot}`);
+  }
+  agyServerPath = path.join(repoRoot, "src", "backend", "agy-server.mjs");
 }
-
-console.log("Installing production dependencies in plugin directory...");
-const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-run(npmCmd, ["ci", "--omit=dev", "--no-audit", "--no-fund"], pluginDir);
 
 if (!skipCodexMcp) {
-  const agyServerPath = path.join(pluginDir, "src", "backend", "agy-server.mjs");
   console.log("Registering reverse MCP server 'antigravity' into Codex...");
   run("codex", ["mcp", "remove", "antigravity"], repoRoot, true);
   run("codex", [
@@ -109,6 +159,7 @@ if (!skipCodexMcp) {
 }
 
 console.log("\nDone!");
-console.log(`  Plugin dir : ${pluginDir}`);
-console.log(`  Data dir   : ${dataDir}`);
-console.log("  Next step  : Reload/open Antigravity Plugins to see 'Codex Bridge', or verify with `codex mcp list`.");
+console.log(`  Repo / Root : ${repoRoot}`);
+console.log(`  Plugin Link : ${pluginDir}${copyMode ? " (copy)" : ` -> ${repoRoot}`}`);
+console.log(`  Data Dir    : ${dataDir}`);
+console.log("  Verify with : `agy plugin list` and `codex mcp list`");

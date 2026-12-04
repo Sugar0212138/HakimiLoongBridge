@@ -2,7 +2,11 @@
   "mcpServers": {
     "codex-bridge": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/src/backend/codex-server.mjs", "--data-dir", "${PLUGIN_DATA}"]
+      "args": [
+        "${PLUGIN_ROOT}/src/backend/codex-server.mjs",
+        "--data-dir",
+        "D:/agy-codex-bridge-data"
+      ]
     }
   }
 }
