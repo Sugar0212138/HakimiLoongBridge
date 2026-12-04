@@ -1,0 +1,384 @@
+import { z } from "zod";
+
+export const APP_URI = "ui://agy-codex-bridge/monitor.html";
+export const APP_MIME_TYPE = "text/html;profile=mcp-app";
+export const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
+
+export const SANDBOX_VALUES = /** @type {const} */ ([
+  "read-only",
+  "workspace-write",
+  "danger-full-access",
+]);
+export const SANDBOX_ENUM = z.enum(SANDBOX_VALUES);
+export const SANDBOX_RANK = Object.freeze({
+  "read-only": 0,
+  "workspace-write": 1,
+  "danger-full-access": 2,
+});
+
+export const ENGINE_MODE_VALUES = /** @type {const} */ ([
+  "auto",
+  "app-server",
+  "exec",
+]);
+export const ENGINE_MODE_ENUM = z.enum(ENGINE_MODE_VALUES);
+
+export const ACTIVE_DRIVER_ENUM = z.enum(["app-server", "exec", "none"]);
+export const ENGINE_STATE_ENUM = z.enum(["idle", "starting", "ready", "degraded", "error"]);
+
+export const JOB_STATUS_VALUES = /** @type {const} */ ([
+  "running",
+  "completed",
+  "failed",
+  "aborted",
+]);
+export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
+
+export const SCOPE_ENUM = z.enum(["session", "all"]);
+export const TAB_ENUM = z.enum(["tasks", "history", "board", "reverse", "health"]);
+
+export const BOARD_MESSAGE_TYPES = /** @type {const} */ ([
+  "note",
+  "contract",
+  "question",
+  "blocker",
+  "critique",
+  "handoff",
+  "review",
+]);
+export const BOARD_MESSAGE_TYPE_ENUM = z.enum(BOARD_MESSAGE_TYPES);
+
+export const EFFORT_SCHEMA = z.string().trim().regex(/^[a-z0-9_-]{1,32}$/);
+export const AGENT_NAME_SCHEMA = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[^\u0000-\u001f\u007f]+$/);
+
+export const REQUIRED_SESSION_ID = z
+  .string()
+  .refine((v) => Boolean(v.trim()), "session_id is required");
+export const OPTIONAL_SESSION_ID = REQUIRED_SESSION_ID.optional();
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  model: "",
+  reasoningEffort: "high",
+  sandbox: "read-only",
+  engineMode: "auto",
+  approvalPolicy: "never",
+  maxWaitSeconds: 25,
+  revision: 0,
+});
+
+export const LIMITS = Object.freeze({
+  maxHistoryJobs: 80,
+  maxEventsPerJob: 250,
+  maxPromptsPerJob: 25,
+  maxStoredPromptChars: 32_000,
+  maxStoredResponseChars: 120_000,
+  maxModelResponseChars: 16_000,
+  maxBoardMessages: 200,
+  maxReverseLogs: 120,
+  maxHopDepth: 1,
+  maxRolloutLineBytes: 256 * 1024,
+  maxDayDirsToScan: 90,
+});
+
+export const HOP_ENV_VAR = "AGY_CODEX_HOP";
+export const BRIDGE_CALLER_ENV_VAR = "AGY_CODEX_CALLER";
+
+/**
+ * Fail-closed hop depth parser.
+ * Undefined/empty -> { ok: true, depth: 0 }.
+ * Non-negative integer string -> { ok: true, depth: Number(raw) }.
+ * Any malformed string (e.g. "bad", "-1", "1.5") -> { ok: false, error }.
+ */
+export function parseHopDepth(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { ok: true, depth: 0 };
+  }
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    return { ok: false, depth: LIMITS.maxHopDepth, error: `Malformed ${HOP_ENV_VAR} value: ${text}` };
+  }
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return { ok: false, depth: LIMITS.maxHopDepth, error: `Out-of-range ${HOP_ENV_VAR} value: ${text}` };
+  }
+  return { ok: true, depth: n };
+}
+
+export function enforceSandbox(requested, ceiling = DEFAULT_SETTINGS.sandbox) {
+  const safeCeiling = Object.hasOwn(SANDBOX_RANK, ceiling) ? ceiling : DEFAULT_SETTINGS.sandbox;
+  const safeRequested = Object.hasOwn(SANDBOX_RANK, requested) ? requested : safeCeiling;
+  if (SANDBOX_RANK[safeRequested] > SANDBOX_RANK[safeCeiling]) {
+    return { sandbox: safeCeiling, downgraded: true, requested: safeRequested, ceiling: safeCeiling };
+  }
+  return { sandbox: safeRequested, downgraded: false, requested: safeRequested, ceiling: safeCeiling };
+}
+
+export const BOARD_PIN_FIELDS = {
+  key: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9._:-]+$/),
+  title: z.string().trim().min(1).max(120),
+  content: z.string().trim().min(1).max(16_000),
+};
+
+export const BOARD_POST_FIELDS = {
+  body: z.string().trim().min(1).max(12_000),
+  type: BOARD_MESSAGE_TYPE_ENUM.default("note"),
+  to: z.string().trim().min(1).max(64).default("overseer"),
+  from: z.string().trim().min(1).max(64).optional(),
+};
+
+export const BOARD_READ_FIELDS = {
+  since_seq: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  include_pins: z.boolean().optional(),
+};
+
+export const SettingsSchema = z.object({
+  model: z.string(),
+  reasoningEffort: EFFORT_SCHEMA,
+  sandbox: SANDBOX_ENUM,
+  engineMode: ENGINE_MODE_ENUM,
+  approvalPolicy: z.literal("never"),
+  maxWaitSeconds: z.number().int().min(0).max(50),
+  revision: z.number().int().min(0),
+});
+
+export const ModelPresetSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  efforts: z.array(z.string()),
+});
+
+export const ToolCapabilitySchema = z.object({
+  found: z.boolean(),
+  path: z.string().optional(),
+  binaryKind: z.enum(["exe", "cmd", "script", "unknown"]).optional(),
+  version: z.string().optional(),
+  flags: z.record(z.string(), z.boolean()),
+  warnings: z.array(z.string()),
+  probedAt: z.string(),
+});
+
+export const HealthReportSchema = z.object({
+  status: z.enum(["ok", "degraded", "error"]),
+  codex: ToolCapabilitySchema,
+  agy: ToolCapabilitySchema,
+  engine: z.object({
+    configuredMode: ENGINE_MODE_ENUM,
+    activeDriver: ACTIVE_DRIVER_ENUM,
+    state: ENGINE_STATE_ENUM,
+    fallbackReason: z.string().optional(),
+  }),
+  localSessions: z.object({
+    readable: z.boolean(),
+    codexHome: z.string(),
+    indexEntries: z.number().int().min(0),
+    warning: z.string().optional(),
+  }),
+  reverseBridge: z.object({
+    dataDir: z.string(),
+    logEntries: z.number().int().min(0),
+    currentHop: z.number().int().min(0),
+    maxHopDepth: z.number().int().min(1),
+  }),
+  checkedAt: z.string(),
+});
+
+export const JobEventSchema = z.object({
+  ts: z.string(),
+  type: z.enum(["cmd", "patch", "tool", "search", "reasoning", "sandbox", "error", "system"]),
+  text: z.string(),
+});
+
+export const JobPromptSchema = z.object({
+  whipCount: z.number().int().min(0),
+  text: z.string(),
+  ts: z.string(),
+});
+
+export const ChangedFileSchema = z.object({
+  status: z.string(),
+  path: z.string(),
+});
+
+export const JobSummarySchema = z.object({
+  jobId: z.string(),
+  sessionId: z.string().optional(),
+  agentName: z.string(),
+  driver: z.enum(["app-server", "exec"]),
+  threadId: z.string().optional(),
+  resumedFromLocalThreadId: z.string().optional(),
+  worktreePath: z.string().optional(),
+  title: z.string(),
+  cwd: z.string(),
+  status: JOB_STATUS_ENUM,
+  whipCount: z.number().int().min(0),
+  model: z.string(),
+  reasoningEffort: z.string(),
+  sandbox: SANDBOX_ENUM,
+  sandboxDowngraded: z.boolean().optional(),
+  indeterminateMutation: z.boolean().optional(),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+  eventCount: z.number().int().min(0),
+  lastEventText: z.string().optional(),
+});
+
+export const JobDetailSchema = JobSummarySchema.extend({
+  events: z.array(JobEventSchema),
+  prompts: z.array(JobPromptSchema),
+  lastResponse: z.string().optional(),
+  critiqueExcerpt: z.string().optional(),
+  diffStat: z.string().optional(),
+  diffText: z.string().optional(),
+  changedFiles: z.array(ChangedFileSchema).optional(),
+  isLiveWorktreeDiff: z.boolean().optional(),
+});
+
+export const BoardPinSchema = z.object({
+  key: z.string(),
+  title: z.string(),
+  content: z.string(),
+  updatedBy: z.string(),
+  updatedAt: z.string(),
+});
+
+export const BoardMessageSchema = z.object({
+  id: z.string(),
+  seq: z.number().int().min(1),
+  from: z.string(),
+  to: z.string(),
+  type: BOARD_MESSAGE_TYPE_ENUM,
+  body: z.string(),
+  ts: z.string(),
+});
+
+export const BoardDataSchema = z.object({
+  sessionId: z.string(),
+  seq: z.number().int().min(0),
+  gap: z.boolean().optional(),
+  pins: z.array(BoardPinSchema),
+  messages: z.array(BoardMessageSchema),
+});
+
+export const LocalSessionSourceInfoSchema = z.object({
+  codexHome: z.string(),
+  indexEntries: z.number().int().min(0),
+  usedFallbackScan: z.boolean(),
+  warning: z.string().optional(),
+});
+
+export const LocalSessionSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  updatedAt: z.string(),
+  cwd: z.string().optional(),
+  cliVersion: z.string().optional(),
+  source: z.string().optional(),
+  fileSizeBytes: z.number().int().min(0).optional(),
+  available: z.boolean(),
+  lookupStatus: z.enum(["found", "not_found_within_scan_limit", "missing_file"]).optional(),
+});
+
+export const LocalSessionTurnSchema = z.object({
+  role: z.enum(["user", "assistant", "system"]),
+  author: z.string().optional(),
+  text: z.string(),
+  ts: z.string().optional(),
+  tools: z.array(z.string()).optional(),
+});
+
+export const LocalSessionDetailSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  updatedAt: z.string(),
+  cwd: z.string().optional(),
+  cliVersion: z.string().optional(),
+  source: z.string().optional(),
+  lookupStatus: z.enum(["found", "not_found_within_scan_limit", "missing_file"]),
+  totalTurnsFound: z.number().int().min(0),
+  truncated: z.boolean(),
+  parseWarnings: z.array(z.string()),
+  turns: z.array(LocalSessionTurnSchema),
+});
+
+export const ReverseCallRecordSchema = z.object({
+  id: z.string(),
+  ts: z.string(),
+  caller: z.string(),
+  cwd: z.string().optional(),
+  conversationId: z.string().optional(),
+  promptPreview: z.string(),
+  replyPreview: z.string().optional(),
+  status: z.enum(["ok", "blocked_hop", "error"]),
+  hopDepth: z.number().int().min(0),
+  durationMs: z.number().int().min(0),
+  error: z.string().optional(),
+});
+
+export const SessionSummarySchema = z.object({
+  sessionId: z.string(),
+  label: z.string(),
+  jobCount: z.number().int().min(0),
+  pinCount: z.number().int().min(0),
+  messageCount: z.number().int().min(0),
+});
+
+export const SnapshotSchema = z.object({
+  engine: z.object({
+    configuredMode: ENGINE_MODE_ENUM,
+    activeDriver: ACTIVE_DRIVER_ENUM,
+    state: ENGINE_STATE_ENUM,
+    pid: z.number().int().optional(),
+    runningJobs: z.number().int().min(0),
+    fallbackReason: z.string().optional(),
+    lastError: z.string().optional(),
+  }),
+  activeSessionId: z.string().optional(),
+  requestedTab: TAB_ENUM.optional(),
+  scope: SCOPE_ENUM,
+  counts: z.object({
+    session: z.number().int().min(0),
+    all: z.number().int().min(0),
+    reverseCalls: z.number().int().min(0),
+  }),
+  models: z.array(ModelPresetSchema),
+  settings: SettingsSchema,
+  jobs: z.array(JobSummarySchema),
+  sessions: z.array(SessionSummarySchema),
+  selectedJob: JobDetailSchema.nullable(),
+  board: BoardDataSchema.nullable(),
+  boardAgentNames: z.array(z.string()),
+  healthSummary: z.object({
+    status: z.enum(["ok", "degraded", "error"]),
+    codexVersion: z.string().optional(),
+    agyVersion: z.string().optional(),
+    warningCount: z.number().int().min(0),
+  }),
+});
+
+export const JobSignalSchema = z.object({
+  jobId: z.string(),
+  sessionId: z.string().optional(),
+  whipCount: z.number().int().min(0),
+  status: z.enum(["completed", "failed", "aborted"]),
+  driver: z.enum(["app-server", "exec"]),
+  indeterminateMutation: z.boolean().optional(),
+  finishedAt: z.string(),
+  error: z.string().nullable(),
+});
+
+export const BoardSignalSchema = z.object({
+  sessionId: z.string(),
+  seq: z.number().int().min(1),
+  type: BOARD_MESSAGE_TYPE_ENUM,
+  from: z.string(),
+  to: z.string(),
+  ts: z.string(),
+});

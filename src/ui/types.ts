@@ -1,0 +1,241 @@
+export type SandboxLevel = "read-only" | "workspace-write" | "danger-full-access";
+export type EngineMode = "auto" | "app-server" | "exec";
+export type ActiveDriver = "app-server" | "exec" | "none";
+export type EngineState = "idle" | "starting" | "ready" | "degraded" | "error";
+export type JobStatus = "running" | "completed" | "failed" | "aborted";
+export type ScopeMode = "session" | "all";
+export type TabId = "tasks" | "history" | "board" | "reverse" | "health";
+export type BoardMessageType =
+  | "note"
+  | "contract"
+  | "question"
+  | "blocker"
+  | "critique"
+  | "handoff"
+  | "review";
+
+export interface Settings {
+  model: string;
+  reasoningEffort: string;
+  sandbox: SandboxLevel;
+  engineMode: EngineMode;
+  approvalPolicy: "never";
+  maxWaitSeconds: number;
+  revision: number;
+}
+
+export interface ModelPreset {
+  id: string;
+  displayName: string;
+  efforts: string[];
+}
+
+export interface ToolCapability {
+  found: boolean;
+  path?: string;
+  binaryKind?: "exe" | "cmd" | "script" | "unknown";
+  version?: string;
+  flags: Record<string, boolean>;
+  warnings: string[];
+  probedAt: string;
+}
+
+export interface HealthReport {
+  status: "ok" | "degraded" | "error";
+  codex: ToolCapability;
+  agy: ToolCapability;
+  engine: {
+    configuredMode: EngineMode;
+    activeDriver: ActiveDriver;
+    state: EngineState;
+    fallbackReason?: string;
+  };
+  localSessions: {
+    readable: boolean;
+    codexHome: string;
+    indexEntries: number;
+    warning?: string;
+  };
+  reverseBridge: {
+    dataDir: string;
+    logEntries: number;
+    currentHop: number;
+    maxHopDepth: number;
+  };
+  checkedAt: string;
+}
+
+export interface JobEvent {
+  ts: string;
+  type: "cmd" | "patch" | "tool" | "search" | "reasoning" | "sandbox" | "error" | "system";
+  text: string;
+}
+
+export interface JobPrompt {
+  whipCount: number;
+  text: string;
+  ts: string;
+}
+
+export interface ChangedFile {
+  status: string;
+  path: string;
+}
+
+export interface JobSummary {
+  jobId: string;
+  sessionId?: string;
+  agentName: string;
+  driver: "app-server" | "exec";
+  threadId?: string;
+  resumedFromLocalThreadId?: string;
+  worktreePath?: string;
+  title: string;
+  cwd: string;
+  status: JobStatus;
+  whipCount: number;
+  model: string;
+  reasoningEffort: string;
+  sandbox: SandboxLevel;
+  sandboxDowngraded?: boolean;
+  indeterminateMutation?: boolean;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  error?: string;
+  eventCount: number;
+  lastEventText?: string;
+}
+
+export interface JobDetail extends JobSummary {
+  events: JobEvent[];
+  prompts: JobPrompt[];
+  lastResponse?: string;
+  critiqueExcerpt?: string;
+  diffStat?: string;
+  diffText?: string;
+  changedFiles?: ChangedFile[];
+  isLiveWorktreeDiff?: boolean;
+}
+
+export interface BoardPin {
+  key: string;
+  title: string;
+  content: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface BoardMessage {
+  id: string;
+  seq: number;
+  from: string;
+  to: string;
+  type: BoardMessageType;
+  body: string;
+  ts: string;
+}
+
+export interface BoardData {
+  sessionId: string;
+  seq: number;
+  gap?: boolean;
+  pins: BoardPin[];
+  messages: BoardMessage[];
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  label: string;
+  jobCount: number;
+  pinCount: number;
+  messageCount: number;
+}
+
+export interface LocalSessionSourceInfo {
+  codexHome: string;
+  indexEntries: number;
+  usedFallbackScan: boolean;
+  warning?: string;
+}
+
+export interface LocalSessionSummary {
+  id: string;
+  title: string;
+  updatedAt: string;
+  cwd?: string;
+  cliVersion?: string;
+  source?: string;
+  fileSizeBytes?: number;
+  available: boolean;
+  lookupStatus?: "found" | "not_found_within_scan_limit" | "missing_file";
+}
+
+export interface LocalSessionTurn {
+  role: "user" | "assistant" | "system";
+  author?: string;
+  text: string;
+  ts?: string;
+  tools?: string[];
+}
+
+export interface LocalSessionDetail {
+  id: string;
+  title: string;
+  updatedAt: string;
+  cwd?: string;
+  cliVersion?: string;
+  source?: string;
+  lookupStatus: "found" | "not_found_within_scan_limit" | "missing_file";
+  totalTurnsFound: number;
+  truncated: boolean;
+  parseWarnings: string[];
+  turns: LocalSessionTurn[];
+}
+
+export interface ReverseCallRecord {
+  id: string;
+  ts: string;
+  caller: string;
+  cwd?: string;
+  conversationId?: string;
+  promptPreview: string;
+  replyPreview?: string;
+  status: "ok" | "blocked_hop" | "error";
+  hopDepth: number;
+  durationMs: number;
+  error?: string;
+}
+
+export interface Snapshot {
+  engine: {
+    configuredMode: EngineMode;
+    activeDriver: ActiveDriver;
+    state: EngineState;
+    pid?: number;
+    runningJobs: number;
+    fallbackReason?: string;
+    lastError?: string;
+  };
+  activeSessionId?: string;
+  requestedTab?: TabId;
+  scope: ScopeMode;
+  counts: {
+    session: number;
+    all: number;
+    reverseCalls: number;
+  };
+  models: ModelPreset[];
+  settings: Settings;
+  jobs: JobSummary[];
+  sessions: SessionSummary[];
+  selectedJob: JobDetail | null;
+  board: BoardData | null;
+  boardAgentNames: string[];
+  healthSummary: {
+    status: "ok" | "degraded" | "error";
+    codexVersion?: string;
+    agyVersion?: string;
+    warningCount: number;
+  };
+}

@@ -1,0 +1,40 @@
+---
+name: codex-collab
+description: >-
+  On-demand workflow for orchestrating local OpenAI Codex via agy-codex-bridge:
+  reading local ~/.codex history, dispatching read-only reviews or worktree-isolated
+  coding/experiment tasks, handling blackboard critiques, waiting asynchronously
+  without timeouts, and diagnosing codex/agy version drift. Trigger when the user
+  mentions Codex, asks for a second-opinion review, wants to read local Codex
+  history, delegates coding/experiments to Codex, or checks bridge health.
+---
+
+# Codex Collaboration SOP (`agy-codex-bridge`)
+
+## 1. Session Binding & Sidebar
+- Always pass `session_id` from `<user_information>` (`Conversation ID`) to `open_bridge_monitor`, `codex_dispatch`, `codex_whip`, `codex_status`, and `board_*` tools.
+- Call `open_bridge_monitor(session_id=<Conversation ID>)` once when starting Codex collaboration in a conversation so the sidebar binds cleanly.
+
+## 2. Reading Existing Local Codex History (Read-Only)
+1. Call `codex_list_local_sessions(query?, cwd_contains?, limit?)` to locate relevant threads in `~/.codex`.
+2. Call `codex_read_local_session(thread_id, tail_turns=12)` to inspect structured turns safely (never read raw multi-MB rollout JSONLs directly into context).
+3. To continue a prior local Codex thread under overseer tracking, pass `resume_local_thread_id: <thread_id>` to `codex_dispatch` (keeping `sandbox: "read-only"` unless write work is authorized).
+
+## 3. Dispatching Tasks
+
+### Track A — Read-Only Critique / Code Review / Investigation
+1. Pass `sandbox: "read-only"`, explicit `cwd`, target files, and `require_critique: true`.
+2. When finished, verify every non-trivial claim against the actual files before reporting to the user.
+
+### Track B — Coding / Refactoring / Running Experiments
+1. Write a concrete spec: Goal, Owned Files, Constraints, Verification Commands, and Explicit Request for Plan Critique.
+2. Call `codex_dispatch` with `sandbox: "workspace-write"` (requires the sidebar sandbox ceiling to permit writes) and `worktree: true` whenever `cwd` is a Git repository.
+3. If `status === "running"`, execute the returned `waitCommand` via `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`), stop calling tools, and wait for reactive completion wakeup.
+4. On wake:
+   - If `trigger === "board_alert"`, call `board_read`, evaluate Codex's `question` / `blocker` / `critique` critically, respond via `board_post` + `codex_whip` if needed.
+   - When terminal, call `codex_status(job_id, session_id)` and `codex_trace(job_id, types=["cmd", "patch", "error"])` as needed, independently inspect `git diff`, and run verification commands yourself.
+5. Limit `codex_whip` rework loops to at most 3 rounds. After integrating verified changes from a worktree, run `codex_worktree_cleanup(job_id, session_id)`.
+
+## 4. Handling Version Drift (`codex` or `agy` Updates)
+- Run `bridge_health(refresh=true)` if Codex or AGY behaves unexpectedly after an update.
+- If `engine.activeDriver === "exec"` (auto-degraded from `app-server`), report the `fallbackReason` briefly; normal dispatch/resume continues working via `codex exec --json`.

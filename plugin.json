@@ -1,0 +1,13 @@
+{
+  "name": "agy-codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "0.1.0",
+  "description": "Bidirectional Antigravity <-> Codex collaboration with dual-engine fallback, local Codex history reader, git worktree isolation, blackboard, and sidebar monitor.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex Bridge 侧边栏，检查 codex 与 agy 版本健康状态",
+    "查看我本机最近的 Codex 历史对话，读出相关上下文",
+    "派只读 Codex 评审当前方案并指出不足，再由你独立核实后给出结论",
+    "派 Codex 在独立 worktree 里实现这个功能并跑测试，完成后由你审 diff 验收"
+  ]
+}
