@@ -94,11 +94,13 @@ export const MOCK_SNAPSHOT: Snapshot = {
     startedAt: new Date(Date.now() - 180_000).toISOString(),
     updatedAt: new Date(Date.now() - 40_000).toISOString(),
     finishedAt: new Date(Date.now() - 40_000).toISOString(),
-    eventCount: 3,
+    eventCount: 5,
     events: [
-      { ts: new Date(Date.now() - 170_000).toISOString(), type: "system", text: "Started turn on app-server driver (sandbox: read-only)" },
-      { ts: new Date(Date.now() - 120_000).toISOString(), type: "cmd", text: "Read CONTRACT.md and src/shared/schemas.mjs" },
-      { ts: new Date(Date.now() - 40_000).toISOString(), type: "system", text: "Turn completed cleanly" },
+      { ts: new Date(Date.now() - 180_000).toISOString(), type: "system", text: "Initialized thread on app-server driver (sandbox: read-only)" },
+      { ts: new Date(Date.now() - 172_000).toISOString(), type: "cmd", text: "Read CONTRACT.md, src/shared/schemas.mjs, package.json" },
+      { ts: new Date(Date.now() - 148_000).toISOString(), type: "tool", text: "Checked codex exec --help and agy --help capabilities" },
+      { ts: new Date(Date.now() - 78_000).toISOString(), type: "reasoning", text: "Audited dual-engine crash boundaries & hop-guard validation" },
+      { ts: new Date(Date.now() - 40_000).toISOString(), type: "system", text: "Turn completed cleanly with 6 review findings" },
     ],
     prompts: [
       { whipCount: 0, ts: new Date(Date.now() - 180_000).toISOString(), text: "Review CONTRACT.md for Windows gotchas, dual-engine fallback races, and local session streaming edge cases." },

@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Codex Bridge — Antigravity Sidebar</title>
+  <!--__APP_STYLES__-->
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <span id="engine-dot" class="status-dot" title="Engine status"></span>
+          <span class="brand-title">Codex Bridge</span>
+          <span id="preview-badge" class="badge badge-amber" style="display:none">Preview</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-toggle-settings" class="btn btn-xs" title="引擎与安全设置">设置</button>
+          <button id="btn-theme" class="btn btn-icon btn-ghost" title="切换浅色/深色">◐</button>
+          <button id="btn-refresh" class="btn btn-icon btn-ghost" title="刷新状态">↻</button>
+        </div>
+      </div>
+
+      <div class="pill-strip">
+        <span id="pill-driver" class="badge badge-mono">driver: --</span>
+        <span id="pill-sandbox" class="badge">sandbox: read-only</span>
+        <span id="pill-health" class="badge">health: --</span>
+        <span id="pill-running" class="badge badge-sky" style="display:none">0 running</span>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Drawer -->
+    <section id="settings-drawer" class="settings-drawer hidden" aria-label="Settings">
+      <div>
+        <label class="field-label" for="sel-sandbox">沙箱上限（默认只读）</label>
+        <select id="sel-sandbox" class="select">
+          <option value="read-only">read-only (只读)</option>
+          <option value="workspace-write">workspace-write (工作区可写)</option>
+          <option value="danger-full-access">danger-full-access (慎用)</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="sel-engine-mode">引擎驱动策略</label>
+        <select id="sel-engine-mode" class="select">
+          <option value="auto">auto (app-server 优先 + exec 降级)</option>
+          <option value="app-server">app-server (强制流式)</option>
+          <option value="exec">exec (强制 JSON CLI)</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="sel-model">Codex 模型</label>
+        <select id="sel-model" class="select"></select>
+      </div>
+      <div>
+        <label class="field-label" for="sel-effort">推理强度</label>
+        <select id="sel-effort" class="select">
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+        </select>
+      </div>
+      <div class="full-span row-between">
+        <div class="grow">
+          <label class="field-label" for="sel-session">绑定会话 / 范围</label>
+          <div class="row">
+            <select id="sel-session" class="select grow"></select>
+            <button id="btn-scope" class="btn btn-xs">本会话</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Segmented Tabs -->
+    <nav class="tabs-wrap" aria-label="Main Sections">
+      <div class="tabs-list" role="tablist">
+        <button class="tab-trigger" role="tab" data-tab="tasks" aria-selected="true">
+          任务 <span id="cnt-tasks" class="tab-count">0</span>
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="history" aria-selected="false">
+          历史
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="board" aria-selected="false">
+          黑板 <span id="cnt-board" class="tab-count">0</span>
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="reverse" aria-selected="false">
+          反向 <span id="cnt-reverse" class="tab-count">0</span>
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="health" aria-selected="false">
+          健康
+        </button>
+      </div>
+    </nav>
+
+    <!-- Main Scrollable Content -->
+    <main class="main-content">
+      <!-- TAB 1: TASKS -->
+      <section id="panel-tasks" class="tab-panel" data-panel="tasks">
+        <div class="row-between">
+          <span id="tasks-heading" class="muted">本会话任务</span>
+          <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理已结束</button>
+        </div>
+        <div id="jobs-list" class="list-stack"></div>
+        <div id="job-detail-container"></div>
+      </section>
+
+      <!-- TAB 2: LOCAL HISTORY -->
+      <section id="panel-history" class="tab-panel hidden" data-panel="history">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">本地 Codex 历史对话（只读）</span>
+            <button id="btn-history-refresh" class="btn btn-xs">扫描</button>
+          </div>
+          <div class="card-body">
+            <div class="row">
+              <input id="inp-history-query" class="input grow" placeholder="搜索标题 / ID..." />
+              <input id="inp-history-cwd" class="input" style="max-width: 130px" placeholder="目录过滤..." />
+              <button id="btn-history-search" class="btn btn-primary btn-xs" style="height:34px">查</button>
+            </div>
+            <div id="history-source-info" class="muted"></div>
+          </div>
+        </div>
+        <div id="history-list" class="list-stack"></div>
+        <div id="history-detail-container"></div>
+      </section>
+
+      <!-- TAB 3: BLACKBOARD -->
+      <section id="panel-board" class="tab-panel hidden" data-panel="board">
+        <div id="board-gap-alert" class="alert alert-amber" style="display:none">
+          <div class="alert-title">历史消息存在截断/清空区间</div>
+          <div>部分旧留言已清理，当前序列号保持单调递增。</div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">置顶契约 (Pins)</span>
+            <div class="row">
+              <button id="btn-toggle-pin-form" class="btn btn-xs">+ 置顶</button>
+              <button id="btn-clear-board" class="btn btn-xs btn-ghost">清空黑板</button>
+            </div>
+          </div>
+          <div id="pin-form" class="card-body" style="display:none; border-bottom:1px solid var(--border)">
+            <div class="row">
+              <input id="inp-pin-key" class="input" style="max-width:120px" placeholder="key (如 api-v1)" />
+              <input id="inp-pin-title" class="input grow" placeholder="标题" />
+            </div>
+            <textarea id="inp-pin-content" class="textarea" placeholder="契约或决策内容..."></textarea>
+            <div class="row-between">
+              <span class="muted">按当前会话隔离保存</span>
+              <button id="btn-save-pin" class="btn btn-primary btn-xs">保存置顶</button>
+            </div>
+          </div>
+          <div id="board-pins" class="card-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">协作留言流</span>
+            <span id="board-seq" class="badge badge-mono">seq 0</span>
+          </div>
+          <div id="board-messages" class="card-body"></div>
+          <div class="card-body" style="border-top: 1px solid var(--border); background: var(--card-subtle)">
+            <div class="row">
+              <select id="sel-board-type" class="select" style="max-width:110px">
+                <option value="note">note</option>
+                <option value="critique">critique</option>
+                <option value="question">question</option>
+                <option value="blocker">blocker</option>
+                <option value="contract">contract</option>
+                <option value="review">review</option>
+              </select>
+              <select id="sel-board-to" class="select grow"></select>
+            </div>
+            <textarea id="inp-board-body" class="textarea" placeholder="向主控或 Codex 留言..."></textarea>
+            <div class="row-between">
+              <span class="muted">发送为 user 身份</span>
+              <button id="btn-post-board" class="btn btn-primary btn-xs">发送留言</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: REVERSE LOGS -->
+      <section id="panel-reverse" class="tab-panel hidden" data-panel="reverse">
+        <div class="row-between">
+          <span class="muted">Codex → Antigravity 反向咨询审计（限 1 跳 · 只读 plan）</span>
+          <button id="btn-reverse-refresh" class="btn btn-xs">刷新</button>
+        </div>
+        <div id="reverse-list" class="list-stack"></div>
+      </section>
+
+      <!-- TAB 5: HEALTH & ENGINE -->
+      <section id="panel-health" class="tab-panel hidden" data-panel="health">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">引擎控制与版本探测</span>
+            <button id="btn-health-reprobe" class="btn btn-primary btn-xs">重新探测</button>
+          </div>
+          <div class="card-body">
+            <div class="row-wrap">
+              <button class="btn btn-xs" data-engine-action="connect">连接</button>
+              <button class="btn btn-xs" data-engine-action="reconnect">重连</button>
+              <button class="btn btn-xs" data-engine-action="switch_app_server">切 app-server</button>
+              <button class="btn btn-xs" data-engine-action="switch_exec">切 exec 降级</button>
+              <button class="btn btn-xs btn-destructive" data-engine-action="stop">停止</button>
+            </div>
+            <div id="health-banner"></div>
+          </div>
+        </div>
+        <div id="health-details" class="list-stack"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <!--__APP_SCRIPT__-->
+</body>
+</html>
