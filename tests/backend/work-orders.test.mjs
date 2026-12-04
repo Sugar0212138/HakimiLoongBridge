@@ -21,6 +21,8 @@ async function setup(t) {
     home: dir,
     pluginRoot: dir,
     env: {},
+    createWorktree: async () => null, // Worktree integration is covered in worktree.test.mjs.
+    openTerminal: assert.fail,
     probe: async () => ({
       found: true,
       flags: { exec: true, "--mode": true, "--disable-slash-commands": true },
@@ -165,6 +167,8 @@ test("security & concurrency regressions: atomic claimDraft, illegal transitions
     home: dir,
     pluginRoot: dir,
     env: {},
+    createWorktree: async () => null,
+    openTerminal: assert.fail,
     probe: async () => ({ found: true, flags: { exec: true }, warnings: [], probedAt: "now" }),
     exec: async (_, prompt, ctx) => {
       seenPrompts.push(prompt);

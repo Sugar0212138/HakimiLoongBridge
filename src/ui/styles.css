@@ -450,6 +450,64 @@ body {
   gap: 3px;
 }
 
+.switch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--foreground);
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch-input {
+  position: relative;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  flex: 0 0 auto;
+  margin: 0;
+}
+
+.switch-input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--background);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 150ms ease;
+}
+
+.switch-input:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.switch-input:checked::after {
+  transform: translateX(15px);
+}
+
+.switch-input:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.switch-input:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
 .tab-trigger {
   display: inline-flex;
   align-items: center;

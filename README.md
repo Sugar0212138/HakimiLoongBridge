@@ -32,11 +32,43 @@ To inspect what the installer will do without modifying system configs:
 node scripts/install-plugin.mjs --dry-run
 ```
 
+Use `--dry-run --copy` to check the standalone package contents, including
+`src/backend/terminal-launcher.mjs` and `scripts/watch-terminal.mjs`.
+
 To uninstall:
 
 ```powershell
 node scripts/install-plugin.mjs --uninstall
 ```
+
+## Standalone Codex terminal
+
+The **Tasks** header and the **Settings** drawer share the **Auto-open terminal**
+toggle (`autoOpenTerminal`, off by default). Turn it on to open a window when a job
+is dispatched or a rework turn starts. Choose the behavior in Settings.
+
+| Mode | Behavior |
+| --- | --- |
+| `watch-then-tui` (default) | Stream the job's retained and live logs, then run `codex resume` when the round ends with a thread ID. |
+| `log-only` | Stream logs and keep the final response visible. Press Enter to close. |
+| `tui-only` | Open `codex resume` as soon as the thread is available for handoff. For a running job, the window waits without streaming its logs. |
+
+Click **终端 / Codex** in Job Detail or Work Order Detail to open the linked job in
+the selected mode. Click **在终端打开 Codex** in Local History Detail to resume that
+thread directly. These buttons call the app-only `app_open_terminal` tool and work
+with auto-open turned off. Closing the watcher leaves a running bridge job active.
+
+`src/backend/terminal-launcher.mjs` prefers Windows Terminal (`wt.exe`) and uses
+Windows PowerShell to open a separate console if `wt.exe` is absent or an argument
+contains a semicolon. It resolves standard npm `.cmd` shims to their Node entrypoint
+and removes `TERM=dumb` before launch. `scripts/watch-terminal.mjs` reads the job
+state and requires interactive input and output before starting the Codex TUI.
+The interactive session uses the job's execution directory and sandbox when opened
+from a job. Local History uses the user's normal Codex configuration.
+
+Codex can refuse a resume while another process owns the thread. The bridge app-server
+requests unload after its turn. If an older CLI retains the thread, stop the bridge
+engine after its jobs finish, then reopen the terminal.
 
 ## Ownership & Contract
 

@@ -16,7 +16,7 @@ const agents = ["open_bridge_monitor","codex_dispatch","codex_list_work_orders",
   "codex_list_local_sessions","codex_read_local_session","codex_queue_message","bridge_health","board_read","board_post","board_pin","board_clear"];
 const apps = ["app_get_snapshot","app_update_settings","app_control_engine","app_abort_job","app_delete_job","app_clear_history",
   "app_board_post","app_board_pin","app_board_unpin","app_board_clear","app_list_local_sessions","app_read_local_session",
-  "app_list_reverse_logs","app_run_health_check","app_update_work_order","app_approve_work_order","app_export_work_orders"];
+  "app_list_reverse_logs","app_run_health_check","app_open_terminal","app_update_work_order","app_approve_work_order","app_export_work_orders"];
 async function connection(t, factory = createCodexServer) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-test-"));
   const store = new Storage(dir);

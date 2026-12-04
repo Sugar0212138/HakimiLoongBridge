@@ -15,21 +15,24 @@ test("separate probes retain subcommand-specific flags and invalidate on path or
   const run = async (_binary, args) => {
     calls.push(args.join(" "));
     const flags = { "app-server --help": "--listen <URL> stdio://", "exec --help": "--json -o --sandbox --cd",
-      "exec resume --help": "--json -o", "queue --help": "--thread --message", "--version": "codex-test" };
+      "exec resume --help": "--json -o", "resume --help": "--cd --sandbox --include-non-interactive",
+      "queue --help": "--thread --message", "--version": "codex-test" };
     return { stdout: flags[args.join(" ")] ?? "help", stderr: "" };
   };
   const cap = ToolCapabilitySchema.parse(await probe("codex", { env, run }));
   assert.equal(cap.binaryKind, "cmd"); assert.equal(cap.version, "codex-test");
   assert.equal(cap.flags["exec --sandbox"], true); assert.equal(cap.flags["exec resume --sandbox"], false);
   assert.equal(cap.flags["app-server stdio://"], true); assert.equal(cap.flags["app-server --stdio"], false);
-  assert.equal(calls.length, 6);
-  await probe("codex", { env, run }); assert.equal(calls.length, 6);
+  assert.equal(cap.flags["resume --include-non-interactive"], true);
+  assert.equal(cap.flags["exec resume --include-non-interactive"], false);
+  assert.equal(calls.length, 7);
+  await probe("codex", { env, run }); assert.equal(calls.length, 7);
   const stamp = new Date(Date.now() + 10000); await fs.utimes(file, stamp, stamp);
-  await probe("codex", { env, run }); assert.equal(calls.length, 12);
+  await probe("codex", { env, run }); assert.equal(calls.length, 14);
   const other = path.join(dir, "other.js"); await fs.writeFile(other, "", { mode: 0o700 });
   env.CODEX_BINARY_PATH = other;
   assert.equal((await probe("codex", { env, run })).binaryKind, "script");
-  assert.equal(calls.length, 18);
+  assert.equal(calls.length, 21);
   await assert.rejects(launch(cap, ["arbitrary user data"]), /Unsupported batch shim/);
   env.CODEX_BINARY_PATH = other + ".missing";
   assert.equal(await discover("codex", env), null);

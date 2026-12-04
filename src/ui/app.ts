@@ -17,8 +17,10 @@ import type {
   ReverseCallRecord,
   SandboxLevel,
   ScopeMode,
+  Settings,
   Snapshot,
   TabId,
+  TerminalMode,
   ToolCapability,
   WorkOrder,
   WorkOrderMode,
@@ -30,7 +32,7 @@ interface ToolCallEnvelope<T = unknown> {
   content?: Array<{ type: string; text?: string }>;
 }
 
-const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.0" }, {});
+const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.1" }, {});
 
 let standalonePreview = false;
 let canSendMessage = false;
@@ -46,6 +48,7 @@ const checkedOrderIds = new Set<string>();
 let selectedLocalThreadId: string | null = null;
 
 let currentSnapshot: Snapshot | null = null;
+let pendingSettings: Partial<Settings> | null = null;
 let localSessions: LocalSessionSummary[] = [];
 let localSourceInfo: LocalSessionSourceInfo | null = null;
 let localSessionDetail: LocalSessionDetail | null = null;
@@ -215,7 +218,8 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
     return snap;
   }
   if (name === "app_update_settings") {
-    snap.settings = { ...snap.settings, ...(args as Partial<Snapshot["settings"]>), revision: snap.settings.revision + 1 };
+    const { session_id: _session, scope: _scope, selected_job_id: _job, ...changes } = args;
+    snap.settings = { ...snap.settings, ...(changes as Partial<Settings>), revision: snap.settings.revision + 1 };
     currentSnapshot = snap;
     return snap;
   }
@@ -335,7 +339,44 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
     ].join("\n");
     return { markdown: md, count: picked.length, workOrderIds: picked.map((o) => o.id) };
   }
+  if (name === "app_open_terminal") {
+    return {
+      launched: true,
+      terminalKind: "preview",
+      mode: (args.mode as TerminalMode | undefined) || snap.settings.terminalMode || "watch-then-tui",
+      jobId: (args.job_id as string | undefined) || null,
+      threadId: (args.thread_id as string | undefined) || null,
+    };
+  }
   return snap;
+}
+
+async function openTerminal(params: {
+  job_id?: string;
+  thread_id?: string;
+  cwd?: string;
+  mode?: TerminalMode;
+}): Promise<void> {
+  try {
+    const res = await callServer<{
+      launched: boolean;
+      terminalKind?: string;
+      mode?: string;
+    }>("app_open_terminal", {
+      session_id: activeSessionId,
+      scope,
+      ...params,
+    });
+    if (res.terminalKind === "preview") {
+      showToast("预览模式已模拟弹出终端 (实际宿主中将拉起独立终端)");
+    } else if (res.launched) {
+      showToast(`已弹出独立终端 (${res.terminalKind || "terminal"} · ${res.mode || "codex"})`);
+    } else {
+      showToast("未能拉起终端", true);
+    }
+  } catch (err) {
+    showToast(`打开终端失败: ${String(err)}`, true);
+  }
 }
 
 async function sendToChatOrCopy(text: string): Promise<void> {
@@ -420,12 +461,17 @@ function renderTopbar(snap: Snapshot): void {
 }
 
 function renderSettings(snap: Snapshot): void {
-  ($("sel-sandbox") as HTMLSelectElement).value = snap.settings.sandbox;
-  ($("sel-engine-mode") as HTMLSelectElement).value = snap.settings.engineMode;
-  ($("sel-effort") as HTMLSelectElement).value = snap.settings.reasoningEffort;
-  const woMode = snap.settings.workOrderMode || "write-confirm";
+  const settings = { ...snap.settings, ...pendingSettings };
+  ($("sel-sandbox") as HTMLSelectElement).value = settings.sandbox;
+  ($("sel-engine-mode") as HTMLSelectElement).value = settings.engineMode;
+  ($("sel-effort") as HTMLSelectElement).value = settings.reasoningEffort;
+  const woMode = settings.workOrderMode || "write-confirm";
   ($("sel-wo-mode") as HTMLSelectElement).value = woMode;
   ($("sel-wo-mode-inline") as HTMLSelectElement).value = woMode;
+  ($("sel-terminal-mode") as HTMLSelectElement).value = settings.terminalMode || "watch-then-tui";
+  const autoTerminal = Boolean(settings.autoOpenTerminal);
+  ($("chk-auto-terminal") as HTMLInputElement).checked = autoTerminal;
+  ($("chk-auto-terminal-quick") as HTMLInputElement).checked = autoTerminal;
 
   const modelSel = $("sel-model") as HTMLSelectElement;
   const models = snap.models || [];
@@ -433,11 +479,11 @@ function renderSettings(snap: Snapshot): void {
     `<option value="">(Codex 默认模型)</option>`,
     ...models.map((m) => `<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`),
   ];
-  if (snap.settings.model && !models.some((m) => m.id === snap.settings.model)) {
-    options.push(`<option value="${esc(snap.settings.model)}">${esc(snap.settings.model)}</option>`);
+  if (settings.model && !models.some((m) => m.id === settings.model)) {
+    options.push(`<option value="${esc(settings.model)}">${esc(settings.model)}</option>`);
   }
   modelSel.innerHTML = options.join("");
-  modelSel.value = snap.settings.model || "";
+  modelSel.value = settings.model || "";
 
   const sessSel = $("sel-session") as HTMLSelectElement;
   const sessOpts = snap.sessions.map(
@@ -772,6 +818,7 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
         </div>
         <div class="row">
           ${wo.jobId ? `<button id="btn-wo-goto-job" class="btn btn-xs">查看轨迹/Diff</button>` : ""}
+          ${wo.jobId ? `<button id="btn-wo-open-terminal" class="btn btn-xs" title="弹出独立终端实时滚日志 / 打开日常 Codex 界面">终端 / Codex</button>` : ""}
           <button id="btn-wo-export-one" class="btn btn-xs">导出 MD</button>
         </div>
       </div>
@@ -821,6 +868,11 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
     selectedJobId = wo.jobId;
     switchTab("tasks");
     void fetchSnapshot(false);
+  });
+
+  $("btn-wo-open-terminal")?.addEventListener("click", () => {
+    if (!wo.jobId) return;
+    void openTerminal({ job_id: wo.jobId });
   });
 
   $("btn-wo-export-one")?.addEventListener("click", () => void exportWorkOrders([wo.id]));
@@ -1088,6 +1140,7 @@ function renderJobDetail(job: JobDetail | null): void {
           <div class="card-subtitle mono truncate">${esc(job.cwd)}</div>
         </div>
         <div class="row">
+          <button id="btn-open-job-terminal" class="btn btn-xs" title="按设置中的模式打开独立终端">终端 / Codex</button>
           ${
             job.status === "running"
               ? `<button id="btn-abort-job" class="btn btn-xs btn-destructive">急停</button>`
@@ -1110,6 +1163,10 @@ function renderJobDetail(job: JobDetail | null): void {
       activeJobSubtab = btn.dataset.subtab as typeof activeJobSubtab;
       renderJobDetail(job);
     });
+  });
+
+  $("btn-open-job-terminal")?.addEventListener("click", () => {
+    void openTerminal({ job_id: job.jobId });
   });
 
   $("btn-abort-job")?.addEventListener("click", async () => {
@@ -1237,6 +1294,7 @@ function renderLocalSessionDetail(): void {
         <div class="row-wrap">
           <button id="btn-import-local" class="btn btn-xs btn-primary">让主控读取此对话</button>
           <button id="btn-resume-local" class="btn btn-xs">从此线程续接任务</button>
+          <button id="btn-open-local-terminal" class="btn btn-xs" ${d.lookupStatus === "missing_file" ? "disabled" : ""} title="在独立终端直接运行 codex resume 打开日常界面">在终端打开 Codex</button>
         </div>
         ${
           d.parseWarnings.length
@@ -1272,6 +1330,9 @@ function renderLocalSessionDetail(): void {
     void sendToChatOrCopy(
       `请先只读核查本地 Codex 历史对话 ${d.id}（${d.title}），若确认上下文合适，再用 codex_dispatch(resume_local_thread_id="${d.id}", sandbox="read-only") 续接该线程。`
     );
+  });
+  $("btn-open-local-terminal")?.addEventListener("click", () => {
+    void openTerminal({ thread_id: d.id, cwd: d.cwd, mode: "tui-only" });
   });
 }
 
@@ -1476,6 +1537,9 @@ function renderHealth(): void {
 }
 
 function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
+  if (currentSnapshot && snap.settings.revision < currentSnapshot.settings.revision) {
+    snap = { ...snap, settings: currentSnapshot.settings };
+  }
   currentSnapshot = snap;
   if (snap.activeSessionId && !activeSessionId) {
     activeSessionId = snap.activeSessionId;
@@ -1538,33 +1602,48 @@ function bindEvents(): void {
     if (activeTab === "health") void loadHealth(true);
   });
 
-  const saveSettings = async (overrideWoMode?: WorkOrderMode) => {
+  const settingsControls = [
+    "sel-sandbox", "sel-engine-mode", "sel-model", "sel-effort", "sel-wo-mode",
+    "sel-wo-mode-inline", "sel-terminal-mode", "chk-auto-terminal", "chk-auto-terminal-quick",
+  ].map(id => $<HTMLInputElement | HTMLSelectElement>(id));
+  const saveSettings = async (changes: Partial<Settings>) => {
+    if (pendingSettings) return;
+    pendingSettings = changes;
+    settingsControls.forEach(control => { control.disabled = true; });
+    if (currentSnapshot) renderSettings(currentSnapshot);
     try {
-      const woMode = overrideWoMode || (($("sel-wo-mode") as HTMLSelectElement).value as WorkOrderMode);
       const snap = await callServer<Snapshot>("app_update_settings", {
         session_id: activeSessionId,
         scope,
         selected_job_id: selectedJobId || undefined,
-        sandbox: ($("sel-sandbox") as HTMLSelectElement).value as SandboxLevel,
-        engineMode: ($("sel-engine-mode") as HTMLSelectElement).value as EngineMode,
-        workOrderMode: woMode,
-        model: ($("sel-model") as HTMLSelectElement).value,
-        reasoningEffort: ($("sel-effort") as HTMLSelectElement).value,
+        ...changes,
       });
+      pendingSettings = null;
       applySnapshot(snap);
       showToast("设置已保存");
     } catch (err) {
       showToast(`保存失败: ${String(err)}`, true);
+    } finally {
+      pendingSettings = null;
+      settingsControls.forEach(control => { control.disabled = false; });
+      if (currentSnapshot) renderSettings(currentSnapshot);
     }
   };
 
-  $("sel-sandbox").addEventListener("change", () => void saveSettings());
-  $("sel-engine-mode").addEventListener("change", () => void saveSettings());
-  $("sel-model").addEventListener("change", () => void saveSettings());
-  $("sel-effort").addEventListener("change", () => void saveSettings());
-  $("sel-wo-mode").addEventListener("change", () => void saveSettings());
+  $("sel-sandbox").addEventListener("change", () => void saveSettings({ sandbox: $<HTMLSelectElement>("sel-sandbox").value as SandboxLevel }));
+  $("sel-engine-mode").addEventListener("change", () => void saveSettings({ engineMode: $<HTMLSelectElement>("sel-engine-mode").value as EngineMode }));
+  $("sel-model").addEventListener("change", () => void saveSettings({ model: $<HTMLSelectElement>("sel-model").value }));
+  $("sel-effort").addEventListener("change", () => void saveSettings({ reasoningEffort: $<HTMLSelectElement>("sel-effort").value }));
+  $("sel-wo-mode").addEventListener("change", () => void saveSettings({ workOrderMode: $<HTMLSelectElement>("sel-wo-mode").value as WorkOrderMode }));
   $("sel-wo-mode-inline").addEventListener("change", () =>
-    void saveSettings(($("sel-wo-mode-inline") as HTMLSelectElement).value as WorkOrderMode)
+    void saveSettings({ workOrderMode: ($("sel-wo-mode-inline") as HTMLSelectElement).value as WorkOrderMode })
+  );
+  $("sel-terminal-mode").addEventListener("change", () => void saveSettings({ terminalMode: $<HTMLSelectElement>("sel-terminal-mode").value as TerminalMode }));
+  $("chk-auto-terminal").addEventListener("change", () =>
+    void saveSettings({ autoOpenTerminal: ($("chk-auto-terminal") as HTMLInputElement).checked })
+  );
+  $("chk-auto-terminal-quick").addEventListener("change", () =>
+    void saveSettings({ autoOpenTerminal: ($("chk-auto-terminal-quick") as HTMLInputElement).checked })
   );
 
   $("pill-drafts").addEventListener("click", () => switchTab("orders"));

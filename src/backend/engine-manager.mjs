@@ -113,6 +113,11 @@ export class EngineManager {
     this.live.set(job.jobId, entry);
     entry.done = this.execute(job, prompt, controller.signal).finally(() => this.live.delete(job.jobId));
     entry.done.catch(e => { this.lastError = e.message; });
+    if (settings.autoOpenTerminal && this.options.openTerminal) {
+      Promise.resolve()
+        .then(() => this.options.openTerminal({ dataDir: this.store.dir, mode: settings.terminalMode, job }))
+        .catch(() => { /* terminal popup is best-effort; never fail the Codex turn */ });
+    }
     const ms = Math.min(wait ?? settings.maxWaitSeconds, settings.maxWaitSeconds) * 1000;
     let timer;
     try {

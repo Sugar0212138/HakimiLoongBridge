@@ -7,6 +7,7 @@ export type ScopeMode = "session" | "all";
 export type TabId = "orders" | "tasks" | "history" | "board" | "reverse" | "health";
 export type WorkOrderMode = "write-confirm" | "always-confirm" | "auto";
 export type WorkOrderStatus = "draft" | "dispatched" | "reviewing" | "rework" | "approved" | "cancelled";
+export type TerminalMode = "watch-then-tui" | "log-only" | "tui-only";
 export type BoardMessageType =
   | "note"
   | "contract"
@@ -22,6 +23,8 @@ export interface Settings {
   sandbox: SandboxLevel;
   engineMode: EngineMode;
   workOrderMode: WorkOrderMode;
+  autoOpenTerminal: boolean;
+  terminalMode: TerminalMode;
   approvalPolicy: "never";
   maxWaitSeconds: number;
   revision: number;

@@ -34,6 +34,8 @@ export const MOCK_SNAPSHOT: Snapshot = {
     sandbox: "read-only",
     engineMode: "auto",
     workOrderMode: "write-confirm",
+    autoOpenTerminal: false,
+    terminalMode: "watch-then-tui",
     approvalPolicy: "never",
     maxWaitSeconds: 25,
     revision: 3,

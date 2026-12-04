@@ -1,4 +1,4 @@
-# agy-codex-bridge Architecture & Interface Contract (`v0.1.1 — Frozen`)
+# agy-codex-bridge Architecture & Interface Contract (`v0.2.1`)
 
 This document (together with executable Zod schemas in `src/shared/schemas.mjs`) is the **single source of truth** between Backend (Codex) and Frontend / Plugin Shell (Antigravity). Incorporates all verified review findings from Round 1.
 
@@ -16,7 +16,7 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
    - NEVER pass `--dangerously-bypass-approvals-and-sandbox` or `--dangerously-skip-permissions`.
    - `app_update_settings` is hidden from the LLM via `_meta: APP_ONLY_META` (`ui: { visibility: ["app"] }`); raising the sandbox ceiling relies on the Antigravity host enforcing `visibility: ["app"]` for human sidebar actions only. Session-scoped mutations (`board_*`, `app_board_*`, `codex_whip`) MUST reject unresolved `session_id`.
 3. **Strict Fail-Closed 1-Hop Loop Guard (Bidirectional Safety)**.
-   - Every child process spawned by either server sets `AGY_CODEX_HOP = String(currentHop + 1)` and `AGY_CODEX_CALLER = "antigravity" | "codex"`.
+   - Headless Codex and Antigravity delegation sets `AGY_CODEX_HOP = String(currentHop + 1)` and `AGY_CODEX_CALLER = "antigravity" | "codex"`. A user-controlled standalone terminal inherits the host environment with the terminal adjustments below.
    - `agy-server.mjs` validates `AGY_CODEX_HOP` using `parseHopDepth()` from `src/shared/schemas.mjs`:
      - Any non-empty malformed value (non-digits, negative, float) fails CLOSED (`status: "blocked_hop"`).
      - Any valid depth `>= LIMITS.maxHopDepth` (1) fails CLOSED (`status: "blocked_hop"`).
@@ -25,7 +25,7 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
 4. **Version-Drift Resilience & Safe Dual-Engine Fallback**.
    - Never hardcode versioned installation paths or versioned Codex SQLite filenames (`state_5.sqlite`, `thread_history_1.sqlite`).
    - Binary discovery (`capabilities.mjs`): env override (`CODEX_BINARY_PATH` / `AGY_BINARY_PATH`) → PATH lookup distinguishing `.exe` vs `.cmd` vs script (`binaryKind`). Never invoke `.cmd` with unescaped prompt strings.
-   - Probe `codex --help`, `codex app-server --help` (detecting `--stdio` vs `--listen stdio://` vs default stdio), `codex exec --help`, `codex exec resume --help`, `codex queue --help`, and `agy --help` separately; invalidate cache on path or mtime change.
+   - Probe `codex --help`, `codex app-server --help` (detecting `--stdio` vs `--listen stdio://` vs default stdio), `codex exec --help`, `codex exec resume --help`, `codex resume --help`, `codex queue --help`, and `agy --help` separately; invalidate cache on path or mtime change.
    - **Dual-Engine Safety Rule**:
      - `engineMode: "auto"` tries `app-server` first (newline-delimited JSON-RPC, `initialize` → `initialized`, stderr handled separately).
      - Automatic fallback to `engine-exec.mjs` is ONLY permitted **before** `turn/start` has been accepted by Codex. If `app-server` dies **after** `turn/start` was submitted on a writable job, DO NOT auto-replay on `exec` (which could double-apply edits); mark `status: "failed"` with `indeterminateMutation: true` and an explicit warning.
@@ -55,9 +55,11 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
   - `src/backend/engine-appserver.mjs`
   - `src/backend/engine-exec.mjs`
   - `src/backend/engine-manager.mjs`
+  - `src/backend/terminal-launcher.mjs`
   - `src/backend/codex-server.mjs`
   - `src/backend/agy-server.mjs`
   - `scripts/wait-job.mjs`
+  - `scripts/watch-terminal.mjs`
   - `tests/backend/*.test.mjs`
 - **Frontend & Plugin Shell (Antigravity owns)**:
   - `src/ui/types.ts`, `src/ui/mock-snapshot.ts`, `src/ui/styles.css`, `src/ui/index.html`, `src/ui/app.ts`
@@ -109,7 +111,7 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 
 ### 4.3 App-Only UI Tools (`_meta: APP_ONLY_META`)
 1. `app_get_snapshot({ session_id?, scope?, selected_job_id?, include_diff? })` → `structuredContent: Snapshot`
-2. `app_update_settings({ model?, reasoningEffort?, sandbox?, engineMode?, maxWaitSeconds? })` → `structuredContent: Snapshot`
+2. `app_update_settings({ model?, reasoningEffort?, sandbox?, engineMode?, workOrderMode?, autoOpenTerminal?, terminalMode?, maxWaitSeconds? })` → `structuredContent: Snapshot`
 3. `app_control_engine({ action: "connect" | "reconnect" | "stop" | "switch_exec" | "switch_app_server" })` → `structuredContent: Snapshot`
 4. `app_abort_job({ job_id, session_id? })` → `structuredContent: Snapshot`
 5. `app_delete_job({ job_id, session_id? })` → `structuredContent: Snapshot`
@@ -122,8 +124,17 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 12. `app_read_local_session({ thread_id, tail_turns?, include_tools? })` → `structuredContent: LocalSessionDetail`
 13. `app_list_reverse_logs({ limit? })` → `structuredContent: { entries: ReverseCallRecord[], total: number }`
 14. `app_run_health_check({ refresh? })` → `structuredContent: { health: HealthReport }`
+15. `app_open_terminal({ session_id?, scope?, job_id?, thread_id?, cwd?, mode? })` → `structuredContent: { launched: true, terminalKind, mode, jobId, threadId, pid }`. Supply exactly one target. For a job, session scope requires a session ID and all scope allows any visible job. Job Detail and Work Order Detail use the configured mode by default. Local History Detail uses `thread_id`, an optional `cwd`, and `tui-only`. A local thread already running in the bridge waits for that tracked round. The response acknowledges that the terminal process started. The watcher reports later resume errors in the terminal.
 
-### 4.4 Reverse MCP Server (`agy-server.mjs`)
+### 4.4 Standalone terminal
+
+- `Settings.autoOpenTerminal` defaults to `false` and is shared by the Tasks header switch and Settings drawer. When enabled, starting a dispatched or rework job makes a best-effort terminal launch. Current jobs and manual launches remain available regardless of the toggle.
+- `Settings.terminalMode` defaults to `watch-then-tui`. This mode streams saved events before running `codex resume`. `log-only` shows events and the final response without requiring Codex CLI capabilities. `tui-only` waits for a running round and resumes without printing the event stream.
+- The launcher writes a one-use JSON spec under `${DATA_DIR}/tmp/`. The watcher consumes it and reads atomically committed job snapshots for the specified `jobId` and `whipCount`. Terminal state follows exec process exit or app-server turn completion and a bounded attempt to unsubscribe and observe thread unload. The watcher checks for another active bridge turn before launching the TUI. Codex owns the cross-process writer lock.
+- The interactive command requires a TTY, runs with the effective job directory and sandbox where applicable, and reports spawn errors and unsuccessful exits. An installed CLI without the required job sandbox flag can still display job logs.
+- Windows prefers `wt.exe`. If absent or a launch argument includes `;`, Windows PowerShell launches the watcher in a new console using literal, quoted path arguments. Standard npm `.cmd` shims are resolved to their Node entrypoints. Both launch stages drop `TERM=dumb` and retain a usable `TERM` value.
+
+### 4.5 Reverse MCP Server (`agy-server.mjs`)
 - `agy_consult({ prompt, cwd?, conversation_id?, model?, effort?, timeout_seconds? })`
 - `agy_list_conversations({ limit? })`
 - `agy_bridge_health({ refresh? })`

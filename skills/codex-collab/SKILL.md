@@ -14,6 +14,9 @@ description: >-
 ## 1. Session Binding & Sidebar
 - Always pass `session_id` from `<user_information>` (`Conversation ID`) to `open_bridge_monitor`, `codex_dispatch`, `codex_whip`, `codex_status`, and `board_*` tools.
 - Call `open_bridge_monitor(session_id=<Conversation ID>)` once when starting Codex collaboration in a conversation so the sidebar binds cleanly.
+- The user can enable `autoOpenTerminal` in the **Tasks** header or **Settings** drawer. Settings offers `watch-then-tui` (stream the job, then resume), `log-only` (keep the logs and final response), and `tui-only` (resume after the running round releases the thread). Auto-open is off by default.
+- To open a window manually, the user can click **终端 / Codex** in Job Detail or Work Order Detail, or **在终端打开 Codex** in Local History Detail. These buttons call the app-only `app_open_terminal` tool. Local History uses `tui-only`.
+- `src/backend/terminal-launcher.mjs` starts `scripts/watch-terminal.mjs` through `wt.exe` on Windows, with a PowerShell console fallback for missing Windows Terminal or semicolon-containing paths. The launcher resolves standard npm `.cmd` shims directly and removes `TERM=dumb` for the interactive terminal.
 
 ## 2. Reading Existing Local Codex History (Read-Only)
 1. Call `codex_list_local_sessions(query?, cwd_contains?, limit?)` to locate relevant threads in `~/.codex`.

@@ -116,6 +116,7 @@ if (copyMode) {
     "src/shared",
     "src/backend",
     "scripts/wait-job.mjs",
+    "scripts/watch-terminal.mjs",
   ];
   if (!dryRun) fs.mkdirSync(pluginDir, { recursive: true });
   for (const rel of runtimePaths) {

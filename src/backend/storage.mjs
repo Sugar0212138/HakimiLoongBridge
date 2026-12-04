@@ -39,7 +39,7 @@ export async function atomicJSON(file, value) {
   } finally { await fs.rm(tmp, { force: true }); }
 }
 
-function ownerExited(pid) {
+export function ownerExited(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
   try { process.kill(pid, 0); return false; } catch (e) { return e.code === "ESRCH"; }
 }

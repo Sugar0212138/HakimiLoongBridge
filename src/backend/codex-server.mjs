@@ -5,7 +5,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SANDBOX_ENUM, SANDBOX_RANK, ENGINE_MODE_ENUM, SCOPE_ENUM, TAB_ENUM,
-  WORK_ORDER_STATUS_ENUM, enforceSandbox,
+  WORK_ORDER_STATUS_ENUM, TERMINAL_MODE_ENUM, TERMINAL_THREAD_ID, enforceSandbox,
   SettingsSchema, JobEventSchema, JobDetailSchema, JobSummarySchema, SnapshotSchema, LIMITS, EFFORT_SCHEMA, AGENT_NAME_SCHEMA,
   REQUIRED_SESSION_ID, OPTIONAL_SESSION_ID, BOARD_PIN_FIELDS, BOARD_POST_FIELDS } from "../shared/schemas.mjs";
 import { Storage, isMain, findJob } from "./storage.mjs";
@@ -16,6 +16,7 @@ import { cleanupWorktree, worktreeDiff } from "./worktree.mjs";
 import { listLocalSessions, readLocalSession } from "./local-sessions.mjs";
 import { collect, healthReport } from "./capabilities.mjs";
 import { WorkOrderStore, composeDispatchedPrompt, formatWorkOrdersMarkdown } from "./work-orders.mjs";
+import { launchJobTerminal } from "./terminal-launcher.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const monitorMeta = { ui: { resourceUri: APP_URI }, "com.google.antigravity/ui": { entrypoints: [
@@ -43,8 +44,9 @@ function waitCommand(store, job, cursor) {
 export function createCodexServer(options = {}) {
   const store = options.store || new Storage(), boards = new BoardStore(store.dir);
   const workOrders = options.workOrders || new WorkOrderStore(store.dir);
-  const engine = options.engine || new EngineManager(store, { ...options, workOrders });
-  const server = new McpServer({ name: "codex-bridge", version: "0.2.0" });
+  const openTerminal = options.openTerminal || ((opts) => launchJobTerminal({ ...opts, env: options.env, probeImpl: options.probe }));
+  const engine = options.engine || new EngineManager(store, { ...options, workOrders, openTerminal });
+  const server = new McpServer({ name: "codex-bridge", version: "0.2.1" });
   const add = (name, fields, desc, fn, meta) => register(server, name, fields, desc, fn, meta);
   const app = (name, fields, desc, fn) => add(name, fields, desc, fn, APP_ONLY_META);
   const health = async (refresh = false) => {
@@ -238,11 +240,13 @@ export function createCodexServer(options = {}) {
   app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional() }, "Read monitor state", snapshot);
   const s = SettingsSchema.partial().shape;
   app("app_update_settings", { ...scope, selected_job_id: optional, model: s.model, reasoningEffort: s.reasoningEffort,
-    engineMode: s.engineMode, sandbox: s.sandbox, workOrderMode: s.workOrderMode, maxWaitSeconds: s.maxWaitSeconds }, "Save sidebar settings", async a => {
-    const { session_id, scope: view, selected_job_id, ...changes } = a;
-    await store.updateSettings(changes);
-    return snapshot({ session_id, scope: view, selected_job_id });
-  });
+    engineMode: s.engineMode, sandbox: s.sandbox, workOrderMode: s.workOrderMode,
+    autoOpenTerminal: s.autoOpenTerminal, terminalMode: s.terminalMode, maxWaitSeconds: s.maxWaitSeconds },
+    "Save sidebar settings", async a => {
+      const { session_id, scope: view, selected_job_id, ...changes } = a;
+      await store.updateSettings(changes);
+      return snapshot({ session_id, scope: view, selected_job_id });
+    });
   app("app_control_engine", { ...scope, selected_job_id: optional, action: z.enum(["connect","reconnect","stop","switch_exec","switch_app_server"]) },
     "Control the active engine", async a => { await engine.control(a.action); return snapshot(a); });
   app("app_abort_job", target, "Interrupt a job", async a => { await engine.abort(a.job_id, a.session_id); return snapshot({ ...a, selected_job_id: a.job_id }); });
@@ -277,6 +281,23 @@ export function createCodexServer(options = {}) {
   app("app_read_local_session", localDetail, "Inspect a local session", a => readLocalSession(a, options.home));
   app("app_list_reverse_logs", { limit: integer(1, LIMITS.maxReverseLogs) }, "Read reverse consultation history", a => store.reverseLogs(a.limit));
   app("app_run_health_check", { refresh: z.boolean().optional() }, "Inspect CLI capability details", async a => ({ health: await health(a.refresh) }));
+  app("app_open_terminal", { ...scope, job_id: optional, thread_id: TERMINAL_THREAD_ID.optional(), cwd: optional, mode: TERMINAL_MODE_ENUM.optional() },
+    "Open a standalone terminal for a tracked job or local Codex thread", async a => {
+      if (Boolean(a.job_id) === Boolean(a.thread_id)) throw new Error("Provide exactly one of job_id or thread_id");
+      const view = a.scope || (a.session_id ? "session" : "all");
+      if (a.thread_id) {
+        if (a.mode && a.mode !== "tui-only") throw new Error("A local thread requires tui-only mode");
+        const running = (await store.jobs()).find(j => j.threadId === a.thread_id && j.status === "running");
+        if (running) return openTerminal({ dataDir: store.dir, mode: "tui-only", job: running });
+        return openTerminal({ dataDir: store.dir, mode: "tui-only", job: null, threadId: a.thread_id, cwd: a.cwd });
+      }
+      const sid = view === "session" ? resolveSession(a.session_id) : undefined;
+      const [jobs, settings] = await Promise.all([store.jobs(), store.settings()]);
+      const job = findJob(jobs, a.job_id, sid);
+      const mode = a.mode ?? settings.terminalMode;
+      if (mode === "tui-only" && job.status !== "running" && !job.threadId) throw new Error("This job has no resumable thread");
+      return openTerminal({ dataDir: store.dir, mode, job });
+    });
   const woEditFields = {
     work_order_id: str,
     title: optional,
@@ -354,8 +375,9 @@ if (isMain(import.meta.url)) {
   const store = new Storage();
   await store.recoverInterrupted();
   const workOrders = new WorkOrderStore(store.dir);
-  const engine = new EngineManager(store, { workOrders });
-  const server = createCodexServer({ store, engine, workOrders });
+  const openTerminal = launchJobTerminal;
+  const engine = new EngineManager(store, { workOrders, openTerminal });
+  const server = createCodexServer({ store, engine, workOrders, openTerminal });
   const shutdown = async () => {
     const entries = [...engine.live.values()];
     for (const entry of entries) entry.controller.abort(new Error("Bridge transport closed"));

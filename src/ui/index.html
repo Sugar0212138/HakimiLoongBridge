@@ -71,6 +71,20 @@
           <option value="auto">全部自动建单并直接派发（不中断流程）</option>
         </select>
       </div>
+      <div>
+        <label class="field-label" for="sel-terminal-mode">独立终端模式</label>
+        <select id="sel-terminal-mode" class="select">
+          <option value="watch-then-tui">实时滚日志 → 日常 Codex 界面</option>
+          <option value="log-only">仅实时滚日志（保留输出）</option>
+          <option value="tui-only">仅打开 Codex 界面（等待当前任务完成）</option>
+        </select>
+      </div>
+      <div style="display:flex; flex-direction:column; justify-content:flex-end; padding-bottom:4px">
+        <label class="switch-wrap" title="开启后，派发任务时按所选模式打开独立终端">
+          <input id="chk-auto-terminal" class="switch-input" type="checkbox" />
+          <span>派活自动弹终端</span>
+        </label>
+      </div>
       <div class="full-span row-between">
         <div class="grow">
           <label class="field-label" for="sel-session">绑定会话 / 范围</label>
@@ -137,7 +151,13 @@
       <section id="panel-tasks" class="tab-panel hidden" data-panel="tasks">
         <div class="row-between">
           <span id="tasks-heading" class="muted">本会话任务</span>
-          <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理已结束</button>
+          <div class="row-wrap">
+            <label class="switch-wrap" title="开启后，派发任务时按设置中的模式打开独立终端">
+              <input id="chk-auto-terminal-quick" class="switch-input" type="checkbox" />
+              <span class="muted" style="color:var(--foreground)">自动弹终端</span>
+            </label>
+            <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理已结束</button>
+          </div>
         </div>
         <div id="jobs-list" class="list-stack"></div>
         <div id="job-detail-container"></div>

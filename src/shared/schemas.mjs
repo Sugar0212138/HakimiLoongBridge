@@ -37,6 +37,14 @@ export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
 export const SCOPE_ENUM = z.enum(["session", "all"]);
 export const TAB_ENUM = z.enum(["orders", "tasks", "history", "board", "reverse", "health"]);
 
+export const TERMINAL_MODE_VALUES = /** @type {const} */ ([
+  "watch-then-tui",
+  "log-only",
+  "tui-only",
+]);
+export const TERMINAL_MODE_ENUM = z.enum(TERMINAL_MODE_VALUES);
+export const TERMINAL_THREAD_ID = z.string().max(160).regex(/^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/, "Invalid threadId for codex resume");
+
 export const WORK_ORDER_MODE_VALUES = /** @type {const} */ ([
   "write-confirm",
   "always-confirm",
@@ -84,6 +92,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   sandbox: "read-only",
   engineMode: "auto",
   workOrderMode: "write-confirm",
+  autoOpenTerminal: false,
+  terminalMode: "watch-then-tui",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
   revision: 0,
@@ -161,6 +171,8 @@ export const SettingsSchema = z.object({
   sandbox: SANDBOX_ENUM,
   engineMode: ENGINE_MODE_ENUM,
   workOrderMode: WORK_ORDER_MODE_ENUM.default("write-confirm"),
+  autoOpenTerminal: z.boolean().default(false),
+  terminalMode: TERMINAL_MODE_ENUM.default("watch-then-tui"),
   approvalPolicy: z.literal("never"),
   maxWaitSeconds: z.number().int().min(0).max(50),
   revision: z.number().int().min(0),

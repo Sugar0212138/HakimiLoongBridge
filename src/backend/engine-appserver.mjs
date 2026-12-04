@@ -20,6 +20,7 @@ export class AppServer extends EventEmitter {
   async start(cap) {
     if (!cap.flags["app-server"]) throw new Error("Codex app-server unavailable");
     const args = ["app-server"];
+    if (cap.flags["--config"] || cap.flags["app-server --config"]) args.push("-c", "thread_unload_delay_secs=0");
     if (cap.flags["app-server --stdio"]) args.push("--stdio");
     else if (cap.flags["app-server --listen"] && cap.flags["app-server stdio://"]) args.push("--listen", "stdio://");
     const child = await (this.options.launch || launch)(cap, args, { env: this.options.env });
@@ -66,10 +67,14 @@ export class AppServer extends EventEmitter {
     if (!this.child?.stdin.writable) throw new Error("App-server is disconnected");
     this.child.stdin.write(JSON.stringify(msg) + "\n");
   }
-  rpc(method, params) {
+  rpc(method, params, { timeout = this.options.rpcTimeout ?? 30000, stopOnTimeout = true } = {}) {
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.stop(new Error("RPC timeout: " + method)), this.options.rpcTimeout ?? 30000);
+      const timer = setTimeout(() => {
+        const error = new Error("RPC timeout: " + method);
+        if (stopOnTimeout) this.stop(error);
+        else { this.pending.delete(id); reject(error); }
+      }, timeout);
       this.pending.set(id, { resolve, reject, timer });
       try { this.send({ id, method, params }); } catch (e) {
         clearTimeout(timer); this.pending.delete(id); reject(e);
@@ -85,8 +90,33 @@ export class AppServer extends EventEmitter {
     killTree(this.child);
     this.disconnect(error);
   }
+  async releaseThread(threadId) {
+    const timeout = this.options.threadReleaseTimeout ?? 3000;
+    let finish, timer;
+    const closed = new Promise(resolve => { finish = resolve; });
+    const notification = ({ method, params }) => {
+      if (method === "thread/closed" && params?.threadId === threadId) finish(true);
+    };
+    const lost = () => finish(false);
+    this.on("notification", notification);
+    this.on("lost", lost);
+    try {
+      const result = await this.rpc("thread/unsubscribe", { threadId }, { timeout, stopOnTimeout: false });
+      if (result?.status === "notLoaded") return true;
+      if (!["unsubscribed", "notSubscribed"].includes(result?.status)) return false;
+      timer = setTimeout(() => finish(false), timeout);
+      return await closed;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      this.off("notification", notification);
+      this.off("lost", lost);
+    }
+  }
   async run(job, prompt, ctx) {
     await this.connect(ctx.cap);
+    const child = this.child;
     ctx.signal.throwIfAborted();
     const config = {};
     if ((ctx.platform || process.platform) === "win32") config.windows = { sandbox: windowsSandbox(ctx.env) };
@@ -96,9 +126,7 @@ export class AppServer extends EventEmitter {
     const info = job.threadId ? await this.rpc("thread/resume", { threadId: job.threadId, ...common })
       : await this.rpc("thread/start", common);
     const threadId = info?.thread?.id;
-    await ctx.onThread(threadId);
-    ctx.signal.throwIfAborted();
-    let turnId, response = "", timer, early = [];
+    let turnId, response = "", timer, early = [], registered = false;
     let resolveTurn, rejectTurn;
     const done = new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; });
     done.catch(() => {});
@@ -107,6 +135,17 @@ export class AppServer extends EventEmitter {
       if (!turnId) { early.push({ method, params }); return; }
       if ((params.turnId || params.turn?.id) !== turnId) return;
       const item = params.item;
+      if (method === "item/started" && item && item.type !== "userMessage") {
+        if (item.type === "commandExecution") {
+          const cmd = Array.isArray(item.command) ? item.command.join(" ") : item.command || "";
+          if (cmd) ctx.onEvent("cmd", `Running: $ ${cmd}`);
+        } else if (item.type === "mcpToolCall" || item.type === "dynamicToolCall" || item.type === "collabAgentToolCall") {
+          const name = [item.server || item.namespace, item.tool].filter(Boolean).join("/") || item.type;
+          ctx.onEvent("tool", `Calling ${name}`);
+        } else if (item.type === "webSearch" && item.query) {
+          ctx.onEvent("search", item.query);
+        }
+      }
       if (method === "item/completed" && item) {
         if (item.type === "agentMessage") response = String(item.text || "").slice(0, LIMITS.maxStoredResponseChars);
         if (item.type !== "userMessage") {
@@ -139,6 +178,9 @@ export class AppServer extends EventEmitter {
     this.on("notification", notification); this.on("lost", rejectTurn);
     ctx.signal.addEventListener("abort", interrupt);
     try {
+      await ctx.onThread(threadId);
+      registered = true;
+      ctx.signal.throwIfAborted();
       ctx.onSubmitted(true);
       let result;
       try {
@@ -157,6 +199,9 @@ export class AppServer extends EventEmitter {
       clearTimeout(timer);
       this.off("notification", notification); this.off("lost", rejectTurn);
       ctx.signal.removeEventListener("abort", interrupt);
+      if (registered && child && child === this.child && !await this.releaseThread(threadId)) {
+        ctx.onEvent("system", "Codex app-server did not confirm thread unload. A standalone resume may need the bridge engine to be stopped first.");
+      }
     }
   }
 }

@@ -31,18 +31,22 @@ export async function discover(name, env = process.env) {
 
 // Resolve the Node entrypoint of standard npm shims. Never execute a batch
 // interpreter with caller-supplied arguments (including cwd or model names).
-const launchEnvironments = new WeakMap();
-export async function launch(binary, args, { cwd, env = process.env, caller = "antigravity", stdio = "pipe" } = {}) {
+export async function resolveExecutable(binary) {
   let exe = binary.path;
   if (binary.binaryKind === "cmd") {
     const shim = await fs.readFile(exe, "utf8");
     const entry = shim.match(/"%(?:~dp0|dp0%)[\\/]?([^"%\r\n]+\.(?:[cm]?js))"\s+%\*/i);
     if (!entry) throw new Error("Unsupported batch shim. Set the binary override to a native executable or JS entrypoint");
-    exe = path.resolve(path.dirname(exe), entry[1]);
+    exe = path.resolve(path.dirname(exe), ...entry[1].split(/[\\/]/));
   }
-  if (/\.[cm]?js$/i.test(exe)) { args = [exe, ...args]; exe = process.execPath; }
+  return /\.[cm]?js$/i.test(exe) ? { command: process.execPath, prefixArgs: [exe] } : { command: exe, prefixArgs: [] };
+}
+
+const launchEnvironments = new WeakMap();
+export async function launch(binary, args, { cwd, env = process.env, caller = "antigravity", stdio = "pipe" } = {}) {
+  const { command, prefixArgs } = await resolveExecutable(binary);
   const childEnv = childEnvironment(caller, env);
-  const child = spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio, env: childEnv });
+  const child = spawn(command, [...prefixArgs, ...args], { cwd, shell: false, windowsHide: true, stdio, env: childEnv });
   launchEnvironments.set(child, childEnv);
   child.stdin?.on("error", () => {}); // EPIPE is followed by process error/close.
   return child;
@@ -133,12 +137,12 @@ export async function probe(name, { env = process.env, refresh = false, caller =
         return (out.stdout + "\n" + out.stderr).trim();
       } catch (e) { warnings.push(args.join(" ") + ": " + e.message); return ""; }
     };
-    const commands = name === "codex" ? ["", "app-server", "exec", "exec resume", "queue"] : [""];
+    const commands = name === "codex" ? ["", "app-server", "exec", "exec resume", "resume", "queue"] : [""];
     const helps = await Promise.all(commands.map(c => help([...(c ? c.split(" ") : []), "--help"])));
     for (const [i, command] of commands.entries()) {
       const body = helps[i];
       if (command) flags[command] = !!body;
-      for (const flag of ["--stdio","--listen","--json","-o","--sandbox","--cd","--config","--ask-for-approval","--skip-git-repo-check","--thread","--message","--resume","--print","--mode","--disable-slash-commands","--output-format","-r","--model","--effort"])
+      for (const flag of ["--stdio","--listen","--json","-o","--sandbox","--cd","--config","--ask-for-approval","--skip-git-repo-check","--include-non-interactive","--thread","--message","--resume","--print","--mode","--disable-slash-commands","--output-format","-r","--model","--effort"])
         flags[[command, flag].filter(Boolean).join(" ")] = has(body, flag);
       if (command === "app-server") flags["app-server stdio://"] = body.includes("stdio://");
       if (name === "agy") flags.plan = /\bplan\b/i.test(body);
