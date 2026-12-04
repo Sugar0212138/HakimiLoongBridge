@@ -63,7 +63,7 @@ function removeExistingPluginDir() {
   if (stat.isSymbolicLink()) {
     fs.unlinkSync(pluginDir);
   } else {
-    fs.rmSync(pluginDir, { recursive: true, force: true });
+    fs.rmSync(pluginDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
@@ -134,13 +134,45 @@ if (copyMode) {
   agyServerPath = path.join(pluginDir, "src", "backend", "agy-server.mjs");
 } else {
   console.log(`Linking ${pluginDir} -> ${repoRoot} (zero C-drive copy)...`);
-  removeExistingPluginDir();
-  if (!dryRun) {
-    fs.symlinkSync(repoRoot, pluginDir, process.platform === "win32" ? "junction" : "dir");
-  } else {
-    console.log(`[dry-run] junction ${pluginDir} -> ${repoRoot}`);
+  let linked = false;
+  try {
+    removeExistingPluginDir();
+    if (!dryRun) {
+      fs.symlinkSync(repoRoot, pluginDir, process.platform === "win32" ? "junction" : "dir");
+    } else {
+      console.log(`[dry-run] junction ${pluginDir} -> ${repoRoot}`);
+    }
+    linked = true;
+  } catch (err) {
+    if (err?.code !== "EPERM" && err?.code !== "EBUSY") throw err;
+    console.log("Plugin directory handle is held by active Antigravity session; syncing lightweight 5 KB manifest stub pointing directly to repo on D:...");
+    const stubFiles = ["plugin.json", "assets/logo.svg", "rules/AGENTS.md", "skills/codex-collab/SKILL.md"];
+    if (!dryRun) {
+      fs.mkdirSync(pluginDir, { recursive: true });
+      for (const rel of stubFiles) {
+        const dst = path.join(pluginDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.cpSync(path.join(repoRoot, rel), dst, { force: true });
+      }
+      const stubMcp = {
+        mcpServers: {
+          "codex-bridge": {
+            command: "node",
+            args: [
+              path.join(repoRoot, "src", "backend", "codex-server.mjs").replaceAll("\\", "/"),
+              "--data-dir",
+              dataDirPosix,
+            ],
+          },
+        },
+      };
+      fs.writeFileSync(path.join(pluginDir, "mcp_config.json"), `${JSON.stringify(stubMcp, null, 2)}\n`, "utf8");
+    }
   }
   agyServerPath = path.join(repoRoot, "src", "backend", "agy-server.mjs");
+  if (!linked) {
+    console.log("Tip: After restarting Antigravity, re-run `npm run install:plugin` to swap the 5 KB stub for a 0-byte NTFS junction.");
+  }
 }
 
 if (!skipCodexMcp) {

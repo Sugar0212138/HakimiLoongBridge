@@ -77,9 +77,16 @@ export function createCodexServer(options = {}) {
   }
   server.registerResource("monitor", APP_URI, { mimeType: APP_MIME_TYPE, _meta: borderMeta }, async () => {
     let text;
-    try { text = await fs.readFile(path.join(options.pluginRoot || process.env.PLUGIN_ROOT || root, "dist", "monitor.html"), "utf8"); }
-    catch (e) {
-      if (e.code !== "ENOENT") throw e;
+    const candidates = options.pluginRoot ? [options.pluginRoot] : [root, process.env.PLUGIN_ROOT].filter(Boolean);
+    for (const base of candidates) {
+      try {
+        text = await fs.readFile(path.join(base, "dist", "monitor.html"), "utf8");
+        break;
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    }
+    if (text === undefined) {
       text = "<!doctype html><html><title>Codex Bridge</title><p>Monitor has not been built. Run npm run build:ui in the plugin directory.</p></html>";
     }
     return { contents: [{ uri: APP_URI, mimeType: APP_MIME_TYPE, text, _meta: borderMeta }] };
