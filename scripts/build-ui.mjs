@@ -1,52 +1,73 @@
-import { build, transform } from "esbuild";
-import fs from "node:fs";
-import path from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "..");
+const projectUrl = new URL("../", import.meta.url);
+const fromRoot = (rel) => fileURLToPath(new URL(rel, projectUrl));
 
-const entryTs = path.join(root, "src", "ui", "app.ts");
-const entryCss = path.join(root, "src", "ui", "styles.css");
-const templatePath = path.join(root, "src", "ui", "index.html");
-
-const jsResult = await build({
-  entryPoints: [entryTs],
-  bundle: true,
-  format: "esm",
-  target: ["es2022"],
-  minify: true,
-  write: false,
-  logLevel: "silent",
-});
-
-const jsCode = jsResult.outputFiles[0].text;
-const cssCode = fs.existsSync(entryCss) ? fs.readFileSync(entryCss, "utf8") : "";
-const template = fs.readFileSync(templatePath, "utf8");
-
-const styleMarker = "<!--__APP_STYLES__-->";
-const scriptMarker = "<!--__APP_SCRIPT__-->";
-if (!template.includes(scriptMarker)) {
-  throw new Error(`Missing ${scriptMarker} placeholder in src/ui/index.html`);
+function escapeTagClose(source, tagName) {
+  const re = new RegExp(`</${tagName}`, "gi");
+  return source.replace(re, `<\\/${tagName}`);
 }
 
-let finalHtml = template;
-if (finalHtml.includes(styleMarker)) {
-  const safeCss = cssCode.replace(/<\/style>/gi, "<\\/style>");
-  finalHtml = finalHtml.replace(styleMarker, () => `<style>\n${safeCss}\n</style>`);
+function spliceSlot(documentHtml, slotToken, replacement) {
+  const idx = documentHtml.indexOf(slotToken);
+  if (idx < 0) {
+    throw new Error(`Template slot not found: ${slotToken}`);
+  }
+  return documentHtml.slice(0, idx) + replacement + documentHtml.slice(idx + slotToken.length);
 }
 
-const safeJs = jsCode.replace(/<\/script>/gi, "<\\/script>");
-finalHtml = finalHtml.replace(scriptMarker, () => `<script type="module">\n${safeJs}\n</script>`);
+async function bundleSidebar() {
+  const [templateHtml, rawCss, compiled] = await Promise.all([
+    readFile(fromRoot("src/ui/index.html"), "utf8"),
+    readFile(fromRoot("src/ui/styles.css"), "utf8"),
+    esbuild.build({
+      entryPoints: [fromRoot("src/ui/app.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: "es2022",
+      minify: true,
+      write: false,
+      metafile: true,
+    }),
+  ]);
 
-// Verify embedded ES module syntax cleanly
-const match = finalHtml.match(/<script type="module">\n([\s\S]*?)\n<\/script>/);
-if (!match) {
-  throw new Error("Failed to locate injected module script in output HTML");
+  const jsBundle = compiled.outputFiles?.[0]?.text;
+  if (!jsBundle) {
+    throw new Error("esbuild produced no JavaScript output");
+  }
+
+  const styledHtml = spliceSlot(
+    templateHtml,
+    "<!--__APP_STYLES__-->",
+    `<style>\n${escapeTagClose(rawCss, "style")}\n</style>`
+  );
+  const assembledHtml = spliceSlot(
+    styledHtml,
+    "<!--__APP_SCRIPT__-->",
+    `<script type="module">\n${escapeTagClose(jsBundle, "script")}\n</script>`
+  );
+
+  // Sanity-check that the inlined script tag still parses cleanly as ESM
+  const openTag = '<script type="module">\n';
+  const closeTag = "\n</script>";
+  const start = assembledHtml.indexOf(openTag);
+  const end = assembledHtml.lastIndexOf(closeTag);
+  if (start < 0 || end <= start) {
+    throw new Error("Assembled HTML is missing the inlined module script block");
+  }
+  const embeddedModule = assembledHtml.slice(start + openTag.length, end);
+  await esbuild.transform(embeddedModule, { loader: "js", format: "esm" });
+
+  const distDir = fromRoot("dist");
+  const outFile = fromRoot("dist/monitor.html");
+  await mkdir(distDir, { recursive: true });
+  await writeFile(outFile, assembledHtml, "utf8");
+
+  const kb = (Buffer.byteLength(assembledHtml, "utf8") / 1024).toFixed(1);
+  console.log(`monitor.html written (${kb} KB) -> ${outFile}`);
 }
-await transform(match[1], { loader: "js", format: "esm", sourcefile: "dist/monitor.html#script" });
 
-fs.mkdirSync(path.join(root, "dist"), { recursive: true });
-const outPath = path.join(root, "dist", "monitor.html");
-fs.writeFileSync(outPath, finalHtml, "utf8");
-console.log(`Built & verified ${outPath} (${(Buffer.byteLength(finalHtml, "utf8") / 1024).toFixed(1)} KB)`);
+await bundleSidebar();
