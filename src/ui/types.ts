@@ -4,10 +4,37 @@ export type ActiveDriver = "app-server" | "exec" | "none";
 export type EngineState = "idle" | "starting" | "ready" | "degraded" | "error";
 export type JobStatus = "running" | "completed" | "failed" | "aborted";
 export type ScopeMode = "session" | "all";
-export type TabId = "orders" | "tasks" | "history" | "board" | "reverse" | "health";
+export type TabId = "orders" | "tasks" | "history" | "board" | "reverse" | "friction" | "health";
 export type WorkOrderMode = "write-confirm" | "always-confirm" | "auto";
 export type WorkOrderStatus = "draft" | "dispatched" | "reviewing" | "rework" | "approved" | "cancelled";
 export type TerminalMode = "watch-then-tui" | "log-only" | "tui-only";
+export type FrictionCategory =
+  | "work_order_gate"
+  | "sandbox_downgrade"
+  | "engine_fallback"
+  | "sync_wait_timeout"
+  | "turn_failure"
+  | "rework_whip"
+  | "thread_lock_unload"
+  | "terminal_launch"
+  | "worktree_issue"
+  | "reverse_bridge"
+  | "local_history"
+  | "manual_note";
+export type FrictionSeverity = "low" | "medium" | "high";
+export type FrictionStatus = "open" | "resolved" | "dismissed";
+export type FrictionPhase =
+  | "dispatch"
+  | "work_order"
+  | "worktree"
+  | "execution"
+  | "wait"
+  | "terminal"
+  | "review"
+  | "reverse"
+  | "environment"
+  | "other";
+export type FrictionSource = "auto" | "overseer" | "codex" | "user";
 export type BoardMessageType =
   | "note"
   | "contract"
@@ -243,6 +270,28 @@ export interface WorkOrder {
   closedAt?: string;
 }
 
+export interface FrictionRecord {
+  id: string;
+  ts: string;
+  updatedAt: string;
+  source: FrictionSource;
+  category: FrictionCategory;
+  severity: FrictionSeverity;
+  phase: FrictionPhase;
+  status: FrictionStatus;
+  summary: string;
+  detail?: string;
+  suggestion?: string;
+  resolutionNote?: string;
+  durationMs?: number;
+  jobId?: string;
+  workOrderId?: string;
+  sessionId?: string;
+  driver?: ActiveDriver;
+  sandbox?: SandboxLevel;
+  cwd?: string;
+}
+
 export interface Snapshot {
   engine: {
     configuredMode: EngineMode;
@@ -262,11 +311,14 @@ export interface Snapshot {
     reverseCalls: number;
     workOrders: number;
     draftWorkOrders: number;
+    openFrictions: number;
+    totalFrictions: number;
   };
   models: ModelPreset[];
   settings: Settings;
   jobs: JobSummary[];
   workOrders: WorkOrder[];
+  frictions: FrictionRecord[];
   sessions: SessionSummary[];
   selectedJob: JobDetail | null;
   board: BoardData | null;

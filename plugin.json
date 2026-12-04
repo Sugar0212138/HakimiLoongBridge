@@ -1,7 +1,7 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Bidirectional Antigravity <-> Codex collaboration with dual-engine fallback, local Codex history reader, git worktree isolation, blackboard, and sidebar monitor.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

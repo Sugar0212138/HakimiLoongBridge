@@ -28,6 +28,7 @@
         <span id="pill-sandbox" class="badge">sandbox: read-only</span>
         <span id="pill-health" class="badge">health: --</span>
         <button id="pill-drafts" class="badge badge-amber" style="display:none; cursor:pointer" title="点击前往工单面板审核">0 待审工单</button>
+        <button id="pill-friction" class="badge badge-rose" style="display:none; cursor:pointer" title="点击查看派发与执行卡顿记录，便于后续优化">0 卡顿待优化</button>
         <span id="pill-running" class="badge badge-sky" style="display:none">0 running</span>
       </div>
     </header>
@@ -113,6 +114,9 @@
         </button>
         <button class="tab-trigger" role="tab" data-tab="reverse" aria-selected="false">
           反向 <span id="cnt-reverse" class="tab-count">0</span>
+        </button>
+        <button class="tab-trigger" role="tab" data-tab="friction" aria-selected="false">
+          卡顿 <span id="cnt-friction" class="tab-count">0</span>
         </button>
         <button class="tab-trigger" role="tab" data-tab="health" aria-selected="false">
           健康
@@ -245,6 +249,92 @@
           <button id="btn-reverse-refresh" class="btn btn-xs">刷新</button>
         </div>
         <div id="reverse-list" class="list-stack"></div>
+      </section>
+
+      <!-- TAB 5: FRICTION & OPTIMIZATION LOGS -->
+      <section id="panel-friction" class="tab-panel hidden" data-panel="friction">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">派发与执行卡顿日志（待优化分析）</span>
+            <select id="sel-friction-filter" class="select" style="width:auto; height:28px; font-size:12px; padding:2px 8px">
+              <option value="all">全部记录</option>
+              <option value="open">仅待优化</option>
+              <option value="high">仅高严重度</option>
+            </select>
+          </div>
+          <div class="card-body">
+            <div class="row-between">
+              <span id="friction-summary-info" class="muted">自动采集降级/超时/返工/报错，也支持人工补录</span>
+              <div class="row-wrap">
+                <button id="btn-toggle-friction-form" class="btn btn-xs">+ 记一条</button>
+                <button id="btn-export-friction" class="btn btn-xs">导出优化 MD</button>
+                <button id="btn-clear-friction" class="btn btn-xs btn-ghost">清理已处理</button>
+              </div>
+            </div>
+            <div id="friction-summary" class="row-wrap"></div>
+          </div>
+          <div id="friction-form" class="card-body" style="display:none; border-top:1px solid var(--border); background:var(--card-subtle)">
+            <div>
+              <label class="field-label" for="inp-fr-summary">不流畅环节描述（必填）</label>
+              <input id="inp-fr-summary" class="input" placeholder="例如：worktree 从 HEAD 创建导致未提交修改丢失..." />
+            </div>
+            <div class="row">
+              <div class="grow">
+                <label class="field-label" for="sel-fr-category">分类</label>
+                <select id="sel-fr-category" class="select">
+                  <option value="manual_note">人工记录痛点</option>
+                  <option value="work_order_gate">工单门禁阻塞</option>
+                  <option value="sandbox_downgrade">沙箱上限降级</option>
+                  <option value="engine_fallback">双引擎降级回退</option>
+                  <option value="sync_wait_timeout">同步等待超时</option>
+                  <option value="turn_failure">任务失败/中断</option>
+                  <option value="rework_whip">多轮返工追问</option>
+                  <option value="thread_lock_unload">线程锁/卸载超时</option>
+                  <option value="terminal_launch">终端拉起降级/失败</option>
+                  <option value="worktree_issue">Worktree 隔离异常</option>
+                  <option value="reverse_bridge">反向咨询受阻</option>
+                  <option value="local_history">本地历史告警</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="sel-fr-severity">严重度</label>
+                <select id="sel-fr-severity" class="select">
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="low">low</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="sel-fr-phase">环节</label>
+                <select id="sel-fr-phase" class="select">
+                  <option value="dispatch">dispatch</option>
+                  <option value="work_order">work_order</option>
+                  <option value="worktree">worktree</option>
+                  <option value="execution">execution</option>
+                  <option value="wait">wait</option>
+                  <option value="terminal">terminal</option>
+                  <option value="review">review</option>
+                  <option value="reverse">reverse</option>
+                  <option value="environment">environment</option>
+                  <option value="other">other</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="inp-fr-detail">上下文细节（可选）</label>
+              <textarea id="inp-fr-detail" class="textarea" style="min-height:48px" placeholder="触发条件、报错信息或耗时感受..."></textarea>
+            </div>
+            <div>
+              <label class="field-label" for="inp-fr-suggestion">后续优化方向建议（可选）</label>
+              <input id="inp-fr-suggestion" class="input" placeholder="例如：建草稿工单时检测未提交改动并弹窗提示" />
+            </div>
+            <div class="row-between">
+              <span class="muted">将保存到 ${DATA_DIR}/friction-logs.json</span>
+              <button id="btn-save-friction" class="btn btn-primary btn-xs">保存卡顿记录</button>
+            </div>
+          </div>
+        </div>
+        <div id="friction-list" class="list-stack"></div>
       </section>
 
       <!-- TAB 5: HEALTH & ENGINE -->

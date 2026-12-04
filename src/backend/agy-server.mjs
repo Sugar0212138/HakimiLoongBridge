@@ -7,6 +7,7 @@ import { EFFORT_SCHEMA, HOP_ENV_VAR, LIMITS, parseHopDepth, ReverseCallRecordSch
 import { collect, healthReport, probe } from "./capabilities.mjs";
 import { Storage, now, isMain } from "./storage.mjs";
 import { register } from "./board-mcp.mjs";
+import { FrictionStore } from "./friction-store.mjs";
 
 export async function consult(args, { store = new Storage(), env = process.env, run = collect, probe: get = probe } = {}) {
   const start = Date.now();
@@ -42,6 +43,25 @@ export async function consult(args, { store = new Storage(), env = process.env, 
   record.durationMs = Date.now() - start;
   const parsed = ReverseCallRecordSchema.parse(record);
   await store.logReverse(parsed);
+  if (parsed.status !== "ok") {
+    const friction = new FrictionStore(store.dir);
+    await friction.recordSafe({
+      source: "auto",
+      category: "reverse_bridge",
+      severity: parsed.status === "blocked_hop" ? "high" : "medium",
+      phase: "reverse",
+      durationMs: parsed.durationMs,
+      summary: parsed.status === "blocked_hop"
+        ? `反向咨询触发 1-hop 阻断: ${parsed.error}`
+        : `反向咨询报错: ${parsed.error}`,
+      detail: parsed.error,
+      suggestion: parsed.status === "blocked_hop"
+        ? "禁止在子任务中二次嵌套调用 antigravity，请调整拆分粒度。"
+        : "检查 bridge_health 中 agy CLI 与 --mode plan / --disable-slash-commands 能力探测。",
+      sessionId: parsed.conversationId,
+      cwd: parsed.cwd,
+    });
+  }
   return { ...parsed, ...(reply !== undefined && { reply }) };
 }
 export function createAgyServer(options = {}) {

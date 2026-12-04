@@ -1,4 +1,4 @@
-# agy-codex-bridge Architecture & Interface Contract (`v0.2.1`)
+# agy-codex-bridge Architecture & Interface Contract (`v0.2.2`)
 
 This document (together with executable Zod schemas in `src/shared/schemas.mjs`) is the **single source of truth** between Backend (Codex) and Frontend / Plugin Shell (Antigravity). Incorporates all verified review findings from Round 1.
 
@@ -55,6 +55,8 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
   - `src/backend/engine-appserver.mjs`
   - `src/backend/engine-exec.mjs`
   - `src/backend/engine-manager.mjs`
+  - `src/backend/work-orders.mjs`
+  - `src/backend/friction-store.mjs`
   - `src/backend/terminal-launcher.mjs`
   - `src/backend/codex-server.mjs`
   - `src/backend/agy-server.mjs`
@@ -73,7 +75,7 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
 
 Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/antigravity/plugin_data/agy-codex-bridge`.
 
-- `settings.json`, `jobs.json`, `reverse-calls.jsonl`, `boards/<sha256(sessionId)>.json`, `signals/<jobId>.w<n>.json`, `signals/board.<hash>.json`, `worktrees/<jobId>/`, `tmp/`.
+- `settings.json`, `jobs.json`, `work-orders.json`, `friction-logs.json`, `reverse-calls.jsonl`, `boards/<sha256(sessionId)>.json`, `signals/<jobId>.w<n>.json`, `signals/board.<hash>.json`, `worktrees/<jobId>/`, `tmp/`.
 - **Atomic Turn Reservation**: `codex_whip` atomically reserves `whipCount = job.whipCount + 1` under the jobs lock and rejects overlapping turns on a running `jobId` or active `threadId`.
 - **Commit-Before-Signal**: Persist terminal job state to `jobs.json` BEFORE atomically writing `signals/<jobId>.w<n>.json` (validated against `JobSignalSchema`).
 - **Monotonic Board Sequence**: `board_clear` deletes pins and messages but preserves `seq` (and records `clearedSeq`), so `readBoard(sinceSeq)` sets `gap: true` whenever messages after `sinceSeq` were cleared or trimmed.
@@ -107,7 +109,10 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 9. `codex_read_local_session({ thread_id, tail_turns?, include_tools?, max_chars_per_turn?, max_total_chars? })` → `LocalSessionDetail` (uses `id` matching `LocalSessionDetailSchema`)
 10. `codex_queue_message({ thread_id, message, resume?, cwd? })`
 11. `bridge_health({ refresh? })` → `HealthReport`
-12. `board_read`, `board_post`, `board_pin`, `board_clear` (all require valid `session_id`)
+12. `codex_log_friction({ summary, category?, severity?, phase?, detail?, suggestion?, duration_ms?, job_id?, work_order_id?, session_id?, source? })` → `{ frictionRecord }`
+13. `codex_list_friction({ session_id?, scope?, status?, category?, limit? })` → `{ records, summary, total, openCount }`
+14. `codex_export_friction({ session_id?, scope?, status?, friction_ids? })` → `{ markdown, count, openCount, frictionIds }`
+15. `board_read`, `board_post`, `board_pin`, `board_clear` (all require valid `session_id`)
 
 ### 4.3 App-Only UI Tools (`_meta: APP_ONLY_META`)
 1. `app_get_snapshot({ session_id?, scope?, selected_job_id?, include_diff? })` → `structuredContent: Snapshot`
@@ -125,8 +130,9 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 13. `app_list_reverse_logs({ limit? })` → `structuredContent: { entries: ReverseCallRecord[], total: number }`
 14. `app_run_health_check({ refresh? })` → `structuredContent: { health: HealthReport }`
 15. `app_open_terminal({ session_id?, scope?, job_id?, thread_id?, cwd?, mode? })` → `structuredContent: { launched: true, terminalKind, mode, jobId, threadId, pid }`. Supply exactly one target. For a job, session scope requires a session ID and all scope allows any visible job. Job Detail and Work Order Detail use the configured mode by default. Local History Detail uses `thread_id`, an optional `cwd`, and `tui-only`. A local thread already running in the bridge waits for that tracked round. The response acknowledges that the terminal process started. The watcher reports later resume errors in the terminal.
+16. `app_log_friction`, `app_update_friction`, `app_clear_friction`, `app_export_friction` → sidebar friction capture, status/resolution note tracking (`open` / `resolved` / `dismissed`), cleanup, and Markdown report export.
 
-### 4.4 Standalone terminal
+### 4.4 Standalone terminal & Friction Telemetry
 
 - `Settings.autoOpenTerminal` defaults to `false` and is shared by the Tasks header switch and Settings drawer. When enabled, starting a dispatched or rework job makes a best-effort terminal launch. Current jobs and manual launches remain available regardless of the toggle.
 - `Settings.terminalMode` defaults to `watch-then-tui`. This mode streams saved events before running `codex resume`. `log-only` shows events and the final response without requiring Codex CLI capabilities. `tui-only` waits for a running round and resumes without printing the event stream.
@@ -142,4 +148,4 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 ---
 
 ## 5. Authoritative Schemas
-All wire shapes (`Snapshot`, `HealthReport`, `LocalSessionSummary`, `LocalSessionDetail`, `LocalSessionSourceInfo`, `ReverseCallRecord`, `JobSignal`, `BoardSignal`) are canonically defined as executable Zod schemas in `src/shared/schemas.mjs` and mirrored in `src/ui/types.ts`.
+All wire shapes (`Snapshot`, `HealthReport`, `LocalSessionSummary`, `LocalSessionDetail`, `LocalSessionSourceInfo`, `ReverseCallRecord`, `WorkOrder`, `FrictionRecord`, `JobSignal`, `BoardSignal`) are canonically defined as executable Zod schemas in `src/shared/schemas.mjs` and mirrored in `src/ui/types.ts`.

@@ -35,7 +35,45 @@ export const JOB_STATUS_VALUES = /** @type {const} */ ([
 export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
 
 export const SCOPE_ENUM = z.enum(["session", "all"]);
-export const TAB_ENUM = z.enum(["orders", "tasks", "history", "board", "reverse", "health"]);
+export const TAB_ENUM = z.enum(["orders", "tasks", "history", "board", "reverse", "friction", "health"]);
+
+export const FRICTION_CATEGORY_VALUES = /** @type {const} */ ([
+  "work_order_gate",
+  "sandbox_downgrade",
+  "engine_fallback",
+  "sync_wait_timeout",
+  "turn_failure",
+  "rework_whip",
+  "thread_lock_unload",
+  "terminal_launch",
+  "worktree_issue",
+  "reverse_bridge",
+  "local_history",
+  "manual_note",
+]);
+export const FRICTION_CATEGORY_ENUM = z.enum(FRICTION_CATEGORY_VALUES);
+
+export const FRICTION_SEVERITY_VALUES = /** @type {const} */ (["low", "medium", "high"]);
+export const FRICTION_SEVERITY_ENUM = z.enum(FRICTION_SEVERITY_VALUES);
+
+export const FRICTION_STATUS_VALUES = /** @type {const} */ (["open", "resolved", "dismissed"]);
+export const FRICTION_STATUS_ENUM = z.enum(FRICTION_STATUS_VALUES);
+
+export const FRICTION_PHASE_VALUES = /** @type {const} */ ([
+  "dispatch",
+  "work_order",
+  "worktree",
+  "execution",
+  "wait",
+  "terminal",
+  "review",
+  "reverse",
+  "environment",
+  "other",
+]);
+export const FRICTION_PHASE_ENUM = z.enum(FRICTION_PHASE_VALUES);
+
+export const FRICTION_SOURCE_ENUM = z.enum(["auto", "overseer", "codex", "user"]);
 
 export const TERMINAL_MODE_VALUES = /** @type {const} */ ([
   "watch-then-tui",
@@ -107,6 +145,7 @@ export const LIMITS = Object.freeze({
   maxStoredResponseChars: 120_000,
   maxModelResponseChars: 16_000,
   maxBoardMessages: 200,
+  maxFrictionRecords: 200,
   maxReverseLogs: 120,
   maxHopDepth: 1,
   maxRolloutLineBytes: 256 * 1024,
@@ -383,6 +422,28 @@ export const WorkOrderSchema = z.object({
   closedAt: z.string().optional(),
 });
 
+export const FrictionRecordSchema = z.object({
+  id: z.string().regex(/^FR-\d{3,}$/),
+  ts: z.string(),
+  updatedAt: z.string(),
+  source: FRICTION_SOURCE_ENUM.default("auto"),
+  category: FRICTION_CATEGORY_ENUM,
+  severity: FRICTION_SEVERITY_ENUM.default("medium"),
+  phase: FRICTION_PHASE_ENUM.default("other"),
+  status: FRICTION_STATUS_ENUM.default("open"),
+  summary: z.string().min(1).max(240),
+  detail: z.string().max(4000).optional(),
+  suggestion: z.string().max(1000).optional(),
+  resolutionNote: z.string().max(1000).optional(),
+  durationMs: z.number().int().min(0).optional(),
+  jobId: z.string().optional(),
+  workOrderId: z.string().optional(),
+  sessionId: z.string().optional(),
+  driver: ACTIVE_DRIVER_ENUM.optional(),
+  sandbox: SANDBOX_ENUM.optional(),
+  cwd: z.string().optional(),
+});
+
 export const SessionSummarySchema = z.object({
   sessionId: z.string(),
   label: z.string(),
@@ -410,11 +471,14 @@ export const SnapshotSchema = z.object({
     reverseCalls: z.number().int().min(0),
     workOrders: z.number().int().min(0).default(0),
     draftWorkOrders: z.number().int().min(0).default(0),
+    openFrictions: z.number().int().min(0).default(0),
+    totalFrictions: z.number().int().min(0).default(0),
   }),
   models: z.array(ModelPresetSchema),
   settings: SettingsSchema,
   jobs: z.array(JobSummarySchema),
   workOrders: z.array(WorkOrderSchema).default([]),
+  frictions: z.array(FrictionRecordSchema).default([]),
   sessions: z.array(SessionSummarySchema),
   selectedJob: JobDetailSchema.nullable(),
   board: BoardDataSchema.nullable(),

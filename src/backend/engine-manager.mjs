@@ -8,6 +8,7 @@ import { resolveSession } from "./board-store.mjs";
 import { createWorktree } from "./worktree.mjs";
 import { AppServer } from "./engine-appserver.mjs";
 import { runExec } from "./engine-exec.mjs";
+import { FrictionStore } from "./friction-store.mjs";
 
 const boardScript = fileURLToPath(new URL("./board-mcp.mjs", import.meta.url));
 const reverseScript = fileURLToPath(new URL("./agy-server.mjs", import.meta.url));
@@ -17,6 +18,7 @@ export function critiqueExcerpt(text) {
 export class EngineManager {
   constructor(store, options = {}) {
     this.store = store; this.options = options;
+    this.friction = options.friction || new FrictionStore(store.dir);
     this.app = options.app || new AppServer(options);
     this.live = new Map(); this.state = "idle"; this.driver = "none";
     this.app.on?.("lost", e => {
@@ -77,6 +79,22 @@ export class EngineManager {
     if (job.workOrderId) {
       try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
     }
+    if (grant.downgraded) {
+      await this.friction.recordSafe({
+        source: "auto",
+        category: "sandbox_downgrade",
+        severity: "medium",
+        phase: "dispatch",
+        summary: `请求沙箱 ${grant.requested} 被上限 ${grant.ceiling} 自动降级为 ${grant.sandbox}`,
+        suggestion: "如确需写入权限，请在侧边栏设置中调高沙箱上限，或在工单草稿中放行。",
+        jobId: job.jobId,
+        workOrderId: job.workOrderId,
+        sessionId: job.sessionId,
+        driver: job.driver,
+        sandbox: job.sandbox,
+        cwd: job.cwd,
+      });
+    }
     return this.schedule(job, args.prompt, args.wait_seconds, settings);
   }
   async whip(args) {
@@ -101,6 +119,23 @@ export class EngineManager {
     if (job.workOrderId) {
       try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
     }
+    await this.friction.recordSafe({
+      source: "auto",
+      category: "rework_whip",
+      severity: job.whipCount >= 2 ? "high" : "low",
+      phase: "review",
+      summary: `任务触发第 ${job.whipCount + 1} 轮追问返工 (whipCount=${job.whipCount})`,
+      detail: args.prompt.slice(0, 300),
+      suggestion: job.whipCount >= 2
+        ? "多次返工往往源于初次派单缺少验收边界或范围限制，建议把高频返工原因固化到工单约束或 SKILL 中。"
+        : "若此类返工重复出现，可将明确验证要求前置到初始任务指令。",
+      jobId: job.jobId,
+      workOrderId: job.workOrderId,
+      sessionId: job.sessionId,
+      driver: job.driver,
+      sandbox: job.sandbox,
+      cwd: job.cwd,
+    });
     return this.schedule(job, args.prompt, args.wait_seconds, settings);
   }
   addPrompt(job, prompt) {
@@ -116,14 +151,47 @@ export class EngineManager {
     if (settings.autoOpenTerminal && this.options.openTerminal) {
       Promise.resolve()
         .then(() => this.options.openTerminal({ dataDir: this.store.dir, mode: settings.terminalMode, job }))
-        .catch(() => { /* terminal popup is best-effort; never fail the Codex turn */ });
+        .catch((err) => this.friction.recordSafe({
+          source: "auto",
+          category: "terminal_launch",
+          severity: "medium",
+          phase: "terminal",
+          summary: `自动弹出独立终端失败: ${err?.message?.slice(0, 120) || "未知错误"}`,
+          detail: err?.message,
+          suggestion: "检查健康页 codex resume 探测与本地终端（wt.exe / PowerShell）是否可用。",
+          jobId: job.jobId,
+          workOrderId: job.workOrderId,
+          sessionId: job.sessionId,
+          driver: job.driver,
+          sandbox: job.sandbox,
+          cwd: job.cwd,
+        }));
     }
     const ms = Math.min(wait ?? settings.maxWaitSeconds, settings.maxWaitSeconds) * 1000;
+    const waitStartedAt = Date.now();
     let timer;
     try {
       if (ms > 0) await Promise.race([entry.done, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
     } finally { clearTimeout(timer); }
-    return JobDetailSchema.parse(findJob(await this.store.jobs(), job.jobId));
+    const latest = JobDetailSchema.parse(findJob(await this.store.jobs(), job.jobId));
+    if (ms > 0 && latest.status === "running") {
+      await this.friction.recordSafe({
+        source: "auto",
+        category: "sync_wait_timeout",
+        severity: "low",
+        phase: "wait",
+        durationMs: Date.now() - waitStartedAt,
+        summary: `同步等待 ${Math.round(ms / 1000)}s 未结束，切为 wait-job 后台阻塞等待`,
+        suggestion: "对长耗时构建/实验可直接在 dispatch 传 wait_seconds=0，或酌情调大 maxWaitSeconds（最高 50s）。",
+        jobId: job.jobId,
+        workOrderId: job.workOrderId,
+        sessionId: job.sessionId,
+        driver: latest.driver,
+        sandbox: latest.sandbox,
+        cwd: job.cwd,
+      });
+    }
+    return latest;
   }
   async abort(id, sessionId, reason = "Aborted by overseer") {
     const job = findJob(await this.store.jobs(), id, sessionId);
@@ -136,7 +204,7 @@ export class EngineManager {
   }
   async execute(job, prompt, signal) {
     const originalThread = job.threadId;
-    let submitted = false, changes;
+    let submitted = false, changes, unloadWarning;
     const buffer = [];
     let count = 0, flushing = Promise.resolve(), timer;
     const flush = () => {
@@ -150,7 +218,9 @@ export class EngineManager {
       flushing.catch(() => {});
     };
     const onEvent = (type, value) => {
-      buffer.push({ type, text: String(value).slice(0, 4000), ts: now() }); count++;
+      const text = String(value).slice(0, 4000);
+      if (type === "system" && /did not confirm thread unload/i.test(text)) unloadWarning = text;
+      buffer.push({ type, text, ts: now() }); count++;
       if (buffer.length > LIMITS.maxEventsPerJob) buffer.shift();
       timer ??= setTimeout(() => { timer = undefined; flush(); }, 150);
     };
@@ -163,7 +233,24 @@ export class EngineManager {
     try {
       if (job.sandbox === "workspace-write" && job.preferWorktree && !job.worktreePath) {
         const tree = await (this.options.createWorktree || createWorktree)(this.store.dir, job);
-        if (tree) await save(tree);
+        if (tree) {
+          await save(tree);
+        } else {
+          await this.friction.recordSafe({
+            source: "auto",
+            category: "worktree_issue",
+            severity: "low",
+            phase: "worktree",
+            summary: "可写任务未能创建 detached Git worktree，已回退到原工作目录执行",
+            suggestion: "检查目标目录是否已初始化 Git 且存在 HEAD 提交；非 Git 目录可忽略或显式传 worktree=false。",
+            jobId: job.jobId,
+            workOrderId: job.workOrderId,
+            sessionId: job.sessionId,
+            driver: job.driver,
+            sandbox: job.sandbox,
+            cwd: job.cwd,
+          });
+        }
       }
       const cap = await this.cap();
       const inherited = childEnvironment("antigravity", this.options.env);
@@ -191,6 +278,21 @@ export class EngineManager {
         } catch (e) {
           if (submitted || signal.aborted || job.mode !== "auto") throw e;
           this.fallbackReason = e.message; onEvent("system", "Switching to exec: " + e.message);
+          await this.friction.recordSafe({
+            source: "auto",
+            category: "engine_fallback",
+            severity: "medium",
+            phase: "execution",
+            summary: `app-server 建链/派发前失败，自动降级为 exec: ${e.message.slice(0, 100)}`,
+            detail: e.message,
+            suggestion: "运行 bridge_health 检查 app-server 探测与开关兼容，如长期异常可考虑在设置中选择 exec 模式。",
+            jobId: job.jobId,
+            workOrderId: job.workOrderId,
+            sessionId: job.sessionId,
+            driver: "exec",
+            sandbox: job.sandbox,
+            cwd: job.cwd,
+          });
         }
       }
       if (response === undefined) {
@@ -209,6 +311,44 @@ export class EngineManager {
       changes = { status: signal.aborted && !uncertain ? "aborted" : "failed", error, ...(uncertain && { indeterminateMutation: true }) };
       onEvent("error", error); this.lastError = error;
       if (!signal.aborted) this.state = "error";
+      const isWorktreeErr = !submitted && /worktree/i.test(error);
+      await this.friction.recordSafe({
+        source: "auto",
+        category: isWorktreeErr ? "worktree_issue" : "turn_failure",
+        severity: uncertain ? "high" : "medium",
+        phase: isWorktreeErr ? "worktree" : "execution",
+        durationMs: Math.max(0, Date.now() - Date.parse(job.startedAt)),
+        summary: uncertain
+          ? `可写任务在提交后失败/中断，变更状态不确定 (${error.slice(0, 90)})`
+          : (changes.status === "aborted" ? `任务被中断: ${error.slice(0, 120)}` : `任务执行失败: ${error.slice(0, 120)}`),
+        detail: error,
+        suggestion: uncertain
+          ? "切勿盲目自动重试；请先手动 inspect git diff，核实是否存在部分写入后再处理。"
+          : "结合 codex_trace 与健康页排查失败原因（如沙箱 EPERM、缺失依赖或路径异常）。",
+        jobId: job.jobId,
+        workOrderId: job.workOrderId,
+        sessionId: job.sessionId,
+        driver: job.driver,
+        sandbox: job.sandbox,
+        cwd: job.cwd,
+      });
+    }
+    if (unloadWarning) {
+      await this.friction.recordSafe({
+        source: "auto",
+        category: "thread_lock_unload",
+        severity: "medium",
+        phase: "terminal",
+        summary: "app-server 未能在限时内确认线程卸载，可能暂时阻塞独立终端 resume",
+        detail: unloadWarning,
+        suggestion: "可在健康页点击「停止」释放当前引擎后再用独立终端打开该线程。",
+        jobId: job.jobId,
+        workOrderId: job.workOrderId,
+        sessionId: job.sessionId,
+        driver: job.driver,
+        sandbox: job.sandbox,
+        cwd: job.cwd,
+      });
     }
     clearTimeout(timer); flush(); await flushing;
     await this.store.finish(job, changes);

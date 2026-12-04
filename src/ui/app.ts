@@ -9,6 +9,10 @@ import {
 import type {
   BoardMessageType,
   EngineMode,
+  FrictionCategory,
+  FrictionPhase,
+  FrictionRecord,
+  FrictionSeverity,
   HealthReport,
   JobDetail,
   LocalSessionDetail,
@@ -32,7 +36,7 @@ interface ToolCallEnvelope<T = unknown> {
   content?: Array<{ type: string; text?: string }>;
 }
 
-const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.1" }, {});
+const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.2" }, {});
 
 let standalonePreview = false;
 let canSendMessage = false;
@@ -46,6 +50,7 @@ let dirtyOrderId: string | null = null;
 let renderedOrderKey: string | null = null;
 const checkedOrderIds = new Set<string>();
 let selectedLocalThreadId: string | null = null;
+let frictionFilter: "all" | "open" | "high" = "all";
 
 let currentSnapshot: Snapshot | null = null;
 let pendingSettings: Partial<Settings> | null = null;
@@ -348,6 +353,64 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
       threadId: (args.thread_id as string | undefined) || null,
     };
   }
+  if (name === "app_log_friction") {
+    const seq = snap.frictions.length + 1;
+    const stamp = new Date().toISOString();
+    const rec: FrictionRecord = {
+      id: `FR-${String(seq).padStart(3, "0")}`,
+      ts: stamp,
+      updatedAt: stamp,
+      source: "user",
+      category: (args.category as FrictionCategory) || "manual_note",
+      severity: (args.severity as FrictionSeverity) || "medium",
+      phase: (args.phase as FrictionPhase) || "other",
+      status: "open",
+      summary: String(args.summary || ""),
+      detail: args.detail ? String(args.detail) : undefined,
+      suggestion: args.suggestion ? String(args.suggestion) : undefined,
+      jobId: args.selected_job_id ? String(args.selected_job_id) : undefined,
+      sessionId: activeSessionId,
+    };
+    snap.frictions.unshift(rec);
+    snap.counts.totalFrictions = snap.frictions.length;
+    snap.counts.openFrictions = snap.frictions.filter((f) => f.status === "open").length;
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_update_friction") {
+    const hit = snap.frictions.find((f) => f.id === args.friction_id);
+    if (hit) {
+      if (args.status) hit.status = args.status as FrictionRecord["status"];
+      if (args.resolutionNote !== undefined) hit.resolutionNote = String(args.resolutionNote || "") || undefined;
+      hit.updatedAt = new Date().toISOString();
+      snap.counts.openFrictions = snap.frictions.filter((f) => f.status === "open").length;
+    }
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_clear_friction") {
+    const mode = String(args.mode || "resolved");
+    snap.frictions = mode === "all" ? [] : snap.frictions.filter((f) => f.status === "open");
+    snap.counts.totalFrictions = snap.frictions.length;
+    snap.counts.openFrictions = snap.frictions.filter((f) => f.status === "open").length;
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_export_friction") {
+    const picked = snap.frictions;
+    const md = [
+      `# Codex Bridge Friction Report (${picked.length})`,
+      ...picked.map(
+        (f) => `\n## ${f.id} · [${f.status}] ${f.category} (${f.severity})\n- Summary: ${f.summary}${f.suggestion ? `\n- Suggestion: ${f.suggestion}` : ""}`
+      ),
+    ].join("\n");
+    return {
+      markdown: md,
+      count: picked.length,
+      openCount: picked.filter((f) => f.status === "open").length,
+      frictionIds: picked.map((f) => f.id),
+    };
+  }
   return snap;
 }
 
@@ -446,6 +509,15 @@ function renderTopbar(snap: Snapshot): void {
     draftEl.style.display = "none";
   }
 
+  const frEl = $("pill-friction");
+  const openFr = snap.counts.openFrictions || 0;
+  if (openFr > 0) {
+    frEl.style.display = "inline-flex";
+    frEl.textContent = `${openFr} 卡顿待优化`;
+  } else {
+    frEl.style.display = "none";
+  }
+
   const runEl = $("pill-running");
   if (snap.engine.runningJobs > 0) {
     runEl.style.display = "inline-flex";
@@ -458,6 +530,7 @@ function renderTopbar(snap: Snapshot): void {
   $("cnt-tasks").textContent = String(snap.scope === "all" ? snap.counts.all : snap.counts.session);
   $("cnt-board").textContent = String(snap.board ? snap.board.messages.length : 0);
   $("cnt-reverse").textContent = String(snap.counts.reverseCalls || 0);
+  $("cnt-friction").textContent = String(openFr);
 }
 
 function renderSettings(snap: Snapshot): void {
@@ -546,6 +619,22 @@ function parseLinesInput(val: string): string[] {
   return val.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
 
+async function copyOrDownloadMarkdown(markdown: string, filename: string, label: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(markdown);
+    showToast(`已复制${label} Markdown 到剪贴板`);
+  } catch {
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`已下载${label} Markdown`);
+  }
+}
+
 async function exportWorkOrders(ids?: string[]): Promise<void> {
   try {
     const res = await callServer<{ markdown: string; count: number; workOrderIds: string[] }>(
@@ -560,19 +649,8 @@ async function exportWorkOrders(ids?: string[]): Promise<void> {
       showToast("没有可导出的工单", true);
       return;
     }
-    try {
-      await navigator.clipboard.writeText(res.markdown);
-      showToast(`已复制 ${res.count} 份工单 Markdown 到剪贴板`);
-    } catch {
-      const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = res.workOrderIds.length === 1 ? `${res.workOrderIds[0]}.md` : `work-orders-${res.count}.md`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast(`已下载 ${res.count} 份工单 Markdown`);
-    }
+    const name = res.workOrderIds.length === 1 ? `${res.workOrderIds[0]}.md` : `work-orders-${res.count}.md`;
+    await copyOrDownloadMarkdown(res.markdown, name, ` ${res.count} 份工单`);
   } catch (err) {
     showToast(`导出失败: ${String(err)}`, true);
   }
@@ -1454,6 +1532,164 @@ function renderReverseLogs(): void {
     .join("");
 }
 
+function frictionCategoryLabel(cat: string): string {
+  const map: Record<string, string> = {
+    work_order_gate: "工单门禁",
+    sandbox_downgrade: "沙箱降级",
+    engine_fallback: "引擎降级",
+    sync_wait_timeout: "等待超时",
+    turn_failure: "失败/中断",
+    rework_whip: "多次返工",
+    thread_lock_unload: "线程锁/卸载",
+    terminal_launch: "终端拉起",
+    worktree_issue: "Worktree 异常",
+    reverse_bridge: "反向咨询",
+    local_history: "本地历史",
+    manual_note: "人工记录",
+  };
+  return map[cat] || cat;
+}
+
+function frictionSeverityBadge(sev: string): string {
+  if (sev === "high") return "badge-rose";
+  if (sev === "medium") return "badge-amber";
+  return "badge-outline";
+}
+
+function frictionStatusBadge(status: string): { cls: string; label: string } {
+  if (status === "resolved") return { cls: "badge-emerald", label: "已优化" };
+  if (status === "dismissed") return { cls: "badge-outline", label: "已忽略" };
+  return { cls: "badge-amber", label: "待优化" };
+}
+
+function renderFrictions(snap: Snapshot): void {
+  const all = snap.frictions || [];
+  const editingInside = Boolean(
+    document.activeElement && $("friction-list").contains(document.activeElement)
+  );
+  const openCount = all.filter((f) => f.status === "open").length;
+  $("friction-summary-info").textContent = all.length
+    ? `共 ${all.length} 条记录 · 待优化 ${openCount} 条 · 按频次定位最卡环节`
+    : "自动采集降级/超时/返工/报错，也支持人工补录";
+
+  const bucketCounts = new Map<string, { total: number; open: number }>();
+  for (const r of all) {
+    const cur = bucketCounts.get(r.category) || { total: 0, open: 0 };
+    cur.total += 1;
+    if (r.status === "open") cur.open += 1;
+    bucketCounts.set(r.category, cur);
+  }
+  const topBuckets = [...bucketCounts.entries()]
+    .sort((a, b) => b[1].open - a[1].open || b[1].total - a[1].total)
+    .slice(0, 5);
+  $("friction-summary").innerHTML = topBuckets
+    .map(([cat, stat]) => {
+      const cls = stat.open > 0 ? "badge-amber" : "badge-outline";
+      return `<span class="badge ${cls}">${esc(frictionCategoryLabel(cat))} ×${stat.total}${stat.open > 0 ? ` (${stat.open}待办)` : ""}</span>`;
+    })
+    .join("");
+
+  if (editingInside) return;
+
+  const filtered = all.filter((r) => {
+    if (frictionFilter === "open") return r.status === "open";
+    if (frictionFilter === "high") return r.severity === "high";
+    return true;
+  });
+
+  const listEl = $("friction-list");
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="empty-state">${all.length ? "当前筛选下无卡顿记录" : "尚无卡顿记录 — 执行很丝滑，或点击“+ 记一条”记录体验痛点"}</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((r) => {
+      const st = frictionStatusBadge(r.status);
+      return `
+        <div class="card">
+          <div class="card-header">
+            <div class="row-wrap">
+              <span class="badge mono">${esc(r.id)}</span>
+              <span class="badge ${st.cls}">${esc(st.label)}</span>
+              <span class="badge ${frictionSeverityBadge(r.severity)}">${esc(r.severity)}</span>
+              <span class="badge badge-outline">${esc(frictionCategoryLabel(r.category))}</span>
+              <span class="badge badge-outline badge-mono">${esc(r.phase)}</span>
+            </div>
+            <span class="muted">${r.durationMs !== undefined ? `${fmtDurationMs(r.durationMs)} · ` : ""}${fmtRelTime(r.ts)}</span>
+          </div>
+          <div class="card-body">
+            <div style="font-weight:600;font-size:13px">${esc(r.summary)}</div>
+            ${r.detail ? `<div class="prose-block">${esc(r.detail)}</div>` : ""}
+            ${r.suggestion ? `<div class="alert alert-amber"><div class="alert-title">建议优化</div><div>${esc(r.suggestion)}</div></div>` : ""}
+            ${r.resolutionNote ? `<div class="alert alert-emerald"><div class="alert-title">已处理说明</div><div>${esc(r.resolutionNote)}</div></div>` : ""}
+            ${
+              r.status === "open"
+                ? `<input class="input" data-fr-note="${esc(r.id)}" placeholder="可选：记录根因或优化措施备注..." />`
+                : ""
+            }
+            <div class="row-between">
+              <div class="row">
+                ${r.jobId ? `<button class="btn btn-xs" data-fr-job="${esc(r.jobId)}">查看任务</button>` : ""}
+                ${r.workOrderId ? `<button class="btn btn-xs" data-fr-wo="${esc(r.workOrderId)}">查看工单</button>` : ""}
+                <span class="muted mono">${esc(r.source)}</span>
+              </div>
+              <div class="row">
+                ${
+                  r.status === "open"
+                    ? `<button class="btn btn-xs" data-fr-act="dismissed" data-fr-id="${esc(r.id)}">忽略</button>
+                       <button class="btn btn-xs btn-primary" data-fr-act="resolved" data-fr-id="${esc(r.id)}">标为已优化</button>`
+                    : `<button class="btn btn-xs" data-fr-act="open" data-fr-id="${esc(r.id)}">重开</button>`
+                }
+              </div>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-fr-job]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedJobId = btn.dataset.frJob || null;
+      switchTab("tasks");
+      void fetchSnapshot(false);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-fr-wo]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedOrderId = btn.dataset.frWo || null;
+      renderedOrderKey = null;
+      switchTab("orders");
+      void fetchSnapshot(false);
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-fr-act]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.frId;
+      const status = btn.dataset.frAct;
+      if (!id || !status) return;
+      const noteInput = listEl.querySelector<HTMLInputElement>(`[data-fr-note="${id}"]`);
+      const resolutionNote = noteInput?.value.trim() || undefined;
+      try {
+        const next = await callServer<Snapshot>("app_update_friction", {
+          session_id: activeSessionId,
+          scope,
+          selected_job_id: selectedJobId || undefined,
+          friction_id: id,
+          status,
+          resolutionNote,
+        });
+        applySnapshot(next);
+        showToast(status === "resolved" ? `${id} 已标为已优化` : status === "dismissed" ? `${id} 已忽略` : `${id} 已重开`);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    });
+  });
+}
+
 async function loadHealth(refresh: boolean): Promise<void> {
   try {
     const res = await callServer<{ health: HealthReport }>("app_run_health_check", { refresh });
@@ -1552,6 +1788,7 @@ function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
   renderWorkOrders(snap, isSilentPoll);
   renderTasks(snap);
   renderBoard(snap);
+  renderFrictions(snap);
 
   const hasRunning = snap.engine.runningJobs > 0 || snap.jobs.some((j) => j.status === "running");
   syncLiveClock(hasRunning);
@@ -1647,6 +1884,7 @@ function bindEvents(): void {
   );
 
   $("pill-drafts").addEventListener("click", () => switchTab("orders"));
+  $("pill-friction").addEventListener("click", () => switchTab("friction"));
 
   $("btn-wo-select-all").addEventListener("click", () => {
     const orders = currentSnapshot?.workOrders || [];
@@ -1753,6 +1991,73 @@ function bindEvents(): void {
 
   $("btn-reverse-refresh").addEventListener("click", () => void loadReverseLogs());
   $("btn-health-reprobe").addEventListener("click", () => void loadHealth(true));
+
+  $("sel-friction-filter").addEventListener("change", () => {
+    frictionFilter = ($("sel-friction-filter") as HTMLSelectElement).value as typeof frictionFilter;
+    if (currentSnapshot) renderFrictions(currentSnapshot);
+  });
+
+  $("btn-toggle-friction-form").addEventListener("click", () => {
+    const f = $("friction-form");
+    f.style.display = f.style.display === "none" ? "flex" : "none";
+  });
+
+  $("btn-save-friction").addEventListener("click", async () => {
+    const summary = ($("inp-fr-summary") as HTMLInputElement).value.trim();
+    if (!summary) return showToast("请先填写不流畅环节描述", true);
+    try {
+      const snap = await callServer<Snapshot>("app_log_friction", {
+        session_id: activeSessionId,
+        scope,
+        selected_job_id: selectedJobId || undefined,
+        summary,
+        category: ($("sel-fr-category") as HTMLSelectElement).value as FrictionCategory,
+        severity: ($("sel-fr-severity") as HTMLSelectElement).value as FrictionSeverity,
+        phase: ($("sel-fr-phase") as HTMLSelectElement).value as FrictionPhase,
+        detail: ($("inp-fr-detail") as HTMLTextAreaElement).value.trim() || undefined,
+        suggestion: ($("inp-fr-suggestion") as HTMLInputElement).value.trim() || undefined,
+      });
+      ($("inp-fr-summary") as HTMLInputElement).value = "";
+      ($("inp-fr-detail") as HTMLTextAreaElement).value = "";
+      ($("inp-fr-suggestion") as HTMLInputElement).value = "";
+      $("friction-form").style.display = "none";
+      applySnapshot(snap);
+      showToast("已记录一条执行卡顿");
+    } catch (err) {
+      showToast(`保存失败: ${String(err)}`, true);
+    }
+  });
+
+  $("btn-export-friction").addEventListener("click", async () => {
+    try {
+      const res = await callServer<{ markdown: string; count: number; openCount: number; frictionIds: string[] }>(
+        "app_export_friction",
+        { session_id: activeSessionId, scope }
+      );
+      if (!res.count || !res.markdown) {
+        showToast("当前没有可导出的卡顿日志", true);
+        return;
+      }
+      await copyOrDownloadMarkdown(res.markdown, `friction-report-${res.count}.md`, ` ${res.count} 条卡顿分析报告`);
+    } catch (err) {
+      showToast(`导出失败: ${String(err)}`, true);
+    }
+  });
+
+  $("btn-clear-friction").addEventListener("click", async () => {
+    try {
+      const snap = await callServer<Snapshot>("app_clear_friction", {
+        session_id: activeSessionId,
+        scope,
+        selected_job_id: selectedJobId || undefined,
+        mode: "resolved",
+      });
+      applySnapshot(snap);
+      showToast("已清理已优化/忽略的卡顿记录");
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
 
   document.querySelectorAll<HTMLButtonElement>("[data-engine-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {

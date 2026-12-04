@@ -119,11 +119,12 @@ codex mcp list
 - [scripts/watch-terminal.mjs](./scripts/watch-terminal.mjs) 会校验 TTY、跟踪单个 `jobId` + `whipCount` 轮次（防止旧监视窗在 `codex_whip` 开启下一轮后误抢线程），并以任务的实际执行目录（优先 `executionCwd`）和沙箱启动 `codex resume`（本地历史入口则采用你的常规 Codex 配置）。
 - 若较老的 Codex CLI 或其它进程仍持有同一线程的 writer lock，`codex resume` 可能被拒绝；若桥接 `app-server` 仍占着旧线程，可在任务结束后在 **健康** 页点 **停止** 释放引擎再重新打开终端。
 
-### 阶段五：独立验收、追问返工与归档
+### 阶段五：独立验收、追问返工、卡顿记录与归档
 1. 任务结束后，主控通过 `codex_status`、`codex_trace` 与独立查看 worktree `git diff` / 跑测试核验结果；
 2. 人工或主控在 **工单** 页记录验收结论（`approved` / `rework` + `decisionNote`）；
 3. 如需修改可调用 `codex_whip` 在同一线程追问/返工（建议控制在 2~3 轮内）；
-4. 合并/采纳改动后调用 `codex_worktree_cleanup` 清理孤立 worktree，可用「导出已选 MD」（`codex_export_work_orders`）归档工单记录。
+4. **卡顿与不流畅记录（[src/backend/friction-store.mjs](./src/backend/friction-store.mjs)）**：沙箱降级、引擎降级回退、同步等待超时、多轮返工、worktree 异常/回退、工单取消或放行阻塞、终端降级/失败、线程卸载未确认以及反向 1-hop 阻断/报错都会自动记入 `${DATA_DIR}/friction-logs.json`；主控也可在协作中主动调用 `codex_log_friction` 记录其它流程卡点，或在 **卡顿** 页手工「+ 记一条」、标为 `已优化`/`已忽略` 并写明措施，再用「导出优化 MD」（`codex_export_friction`）生成按高频排序的优化清单；
+5. 合并/采纳改动后调用 `codex_worktree_cleanup` 清理孤立 worktree，可用「导出已选 MD」（`codex_export_work_orders`）归档工单记录。
 
 ---
 
@@ -134,6 +135,7 @@ codex mcp list
 - **历史**：只读检索与预览 `~/.codex` 本地对话轮次，一键让主控读取、在受控沙箱下续接线程或直接在终端打开日常 Codex 界面。
 - **黑板**：会话级置顶契约（`Pins`）与留言流（`note` / `critique` / `question` / `blocker` / `contract` / `review`），支持按 `user` 身份向主控或 Codex 留言。
 - **反向**：查看 Codex → Antigravity 1-hop 只读咨询审计记录。
+- **卡顿**：自动汇总 + 人工补录派发/执行卡顿事件（按分类统计频次与平均耗时），支持直跳对应任务/工单、标记「已优化」备注与一键导出 Markdown 优化分析报告。
 - **健康**：展示 `codex` / `agy` CLI 路径、版本、探测标志位、`~/.codex` 可读性、`AGY_CODEX_HOP` 状态，并提供引擎手动控制（`连接` / `重连` / `切 app-server` / `切 exec 降级` / `停止` / `重新探测`）。
 
 ---
@@ -163,6 +165,7 @@ codex mcp list
 - `settings.json`：侧边栏持久化配置与 `revision` 版本号
 - `jobs.json`：任务历史与当前事件流（最多保留 `80` 条任务，单任务最多保留 `250` 条事件与 `25` 轮 prompt，由 [storage.mjs](./src/backend/storage.mjs) 按原子重命名持久化）
 - `work-orders.json`：结构化工单台账（最多保留最近 `120` 条工单）
+- `friction-logs.json`：派发与执行卡顿台账（最多保留 `200` 条记录，优先保留 `open` 待优化项）
 - `boards/<sha256(sessionId)>.json`：会话隔离黑板（单会话最多保留 `200` 条留言，`seq` 单调递增）
 - `signals/<jobId>.w<n>.json` 与 `signals/board.<hash>.json`：`wait-job.mjs` 监听的唤醒信号
 - `worktrees/<jobId>/`：detached Git worktree 隔离目录

@@ -38,6 +38,11 @@ description: >-
    - When terminal, call `codex_status(job_id, session_id)` and `codex_trace(job_id, types=["cmd", "patch", "error"])` as needed, independently inspect `git diff`, and run verification commands yourself. Record the review verdict via `codex_update_work_order(work_order_id, status="approved"|"rework", decision_note=...)`.
 5. Limit `codex_whip` rework loops to at most 3 rounds. After integrating verified changes from a worktree, run `codex_worktree_cleanup(job_id, session_id)`. Use `codex_export_work_orders` whenever the user wants a Markdown archive of selected Work Orders.
 
-## 4. Handling Version Drift (`codex` or `agy` Updates)
+## 4. Logging Dispatch & Execution Friction (`friction-logs.json`)
+- Engine fallbacks, sandbox downgrades, sync wait timeouts, multi-round `whip` rework, worktree fallbacks, cancelled drafts, terminal launch fallbacks, and reverse errors are recorded automatically.
+- Whenever you observe another clunky step during delegation or verification (e.g., unclear prompt scope, worktree missing uncommitted local files, tool sandbox block, environment quirk), call `codex_log_friction(summary, category?, severity?, phase?, detail?, suggestion?, job_id?, work_order_id?, session_id?)`.
+- Use `codex_list_friction` / `codex_export_friction` (or the **卡顿** tab in the sidebar) to review high-frequency friction categories and plan targeted bridge optimizations.
+
+## 5. Handling Version Drift (`codex` or `agy` Updates)
 - Run `bridge_health(refresh=true)` if Codex or AGY behaves unexpectedly after an update.
 - If `engine.activeDriver === "exec"` (auto-degraded from `app-server`), report the `fallbackReason` briefly; normal dispatch/resume continues working via `codex exec --json`.
