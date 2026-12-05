@@ -115,10 +115,101 @@ export interface ChangedFile {
   path: string;
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  lastInputTokens?: number;
+  lastOutputTokens?: number;
+  lastTotalTokens?: number;
+  contextWindow?: number;
+  model?: string;
+  source?: "app-server" | "exec" | "rollout" | "agy";
+  updatedAt?: string;
+}
+
+export interface UsageTotals {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  jobCount: number;
+  jobsWithUsage: number;
+}
+
+export interface ModelUsageSummary {
+  model: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  jobCount: number;
+}
+
+export interface UsageSummary {
+  scopeTotal: UsageTotals;
+  todayTotal: UsageTotals;
+  allTotal: UsageTotals;
+  byModel: ModelUsageSummary[];
+  latestContext?: {
+    jobId: string;
+    title: string;
+    lastTotalTokens: number;
+    contextWindow: number;
+    percent: number;
+  };
+}
+
+export interface DesktopBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopPoint {
+  x: number;
+  y: number;
+}
+
+export interface DesktopWindowState {
+  version: 1;
+  alwaysOnTop: boolean;
+  collapsed: boolean;
+  expandedBounds?: DesktopBounds;
+  pillPosition?: DesktopPoint;
+  visible: boolean;
+  updatedAt?: string;
+}
+
+export interface DesktopSummary {
+  runningJobs: number;
+  draftWorkOrders: number;
+  openFrictions: number;
+  totalJobs: number;
+  todayTokens: number;
+  allTokens: number;
+  activeJobTitle?: string;
+  activeJobStartedAt?: string;
+  activeJobTokens?: number;
+  engineState: EngineState;
+  activeDriver: ActiveDriver;
+  sandbox: SandboxLevel;
+  workOrderMode: WorkOrderMode;
+  updatedAt: string;
+}
+
 export interface JobSummary {
   jobId: string;
   workOrderId?: string;
   sessionId?: string;
+  ownerInstanceId?: string;
   agentName: string;
   driver: "app-server" | "exec";
   threadId?: string;
@@ -139,6 +230,7 @@ export interface JobSummary {
   error?: string;
   eventCount: number;
   lastEventText?: string;
+  tokenUsage?: TokenUsage;
 }
 
 export interface JobDetail extends JobSummary {
@@ -225,6 +317,7 @@ export interface LocalSessionDetail {
   truncated: boolean;
   parseWarnings: string[];
   turns: LocalSessionTurn[];
+  tokenUsage?: TokenUsage;
 }
 
 export interface ReverseCallRecord {
@@ -239,6 +332,7 @@ export interface ReverseCallRecord {
   hopDepth: number;
   durationMs: number;
   error?: string;
+  tokenUsage?: TokenUsage;
 }
 
 export interface WorkOrder {
@@ -329,4 +423,5 @@ export interface Snapshot {
     agyVersion?: string;
     warningCount: number;
   };
+  usageSummary?: UsageSummary;
 }

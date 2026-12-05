@@ -3,6 +3,30 @@ import { z } from "zod";
 export const APP_URI = "ui://agy-codex-bridge/monitor.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
+export const APP_TOOL_NAMES = Object.freeze([
+  "app_get_snapshot",
+  "app_update_settings",
+  "app_control_engine",
+  "app_abort_job",
+  "app_delete_job",
+  "app_clear_history",
+  "app_board_post",
+  "app_board_pin",
+  "app_board_unpin",
+  "app_board_clear",
+  "app_list_local_sessions",
+  "app_read_local_session",
+  "app_list_reverse_logs",
+  "app_run_health_check",
+  "app_open_terminal",
+  "app_update_work_order",
+  "app_approve_work_order",
+  "app_export_work_orders",
+  "app_log_friction",
+  "app_update_friction",
+  "app_clear_friction",
+  "app_export_friction",
+]);
 
 export const SANDBOX_VALUES = /** @type {const} */ ([
   "read-only",
@@ -275,10 +299,216 @@ export const ChangedFileSchema = z.object({
   path: z.string(),
 });
 
+export const TokenUsageSchema = z.object({
+  inputTokens: z.number().int().min(0).default(0),
+  cachedInputTokens: z.number().int().min(0).default(0),
+  cacheWriteInputTokens: z.number().int().min(0).default(0),
+  outputTokens: z.number().int().min(0).default(0),
+  reasoningOutputTokens: z.number().int().min(0).default(0),
+  totalTokens: z.number().int().min(0).default(0),
+  lastInputTokens: z.number().int().min(0).optional(),
+  lastOutputTokens: z.number().int().min(0).optional(),
+  lastTotalTokens: z.number().int().min(0).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  model: z.string().optional(),
+  source: z.enum(["app-server", "exec", "rollout", "agy"]).optional(),
+  updatedAt: z.string().optional(),
+});
+
+export const UsageTotalsSchema = z.object({
+  inputTokens: z.number().int().min(0).default(0),
+  cachedInputTokens: z.number().int().min(0).default(0),
+  cacheWriteInputTokens: z.number().int().min(0).default(0),
+  outputTokens: z.number().int().min(0).default(0),
+  reasoningOutputTokens: z.number().int().min(0).default(0),
+  totalTokens: z.number().int().min(0).default(0),
+  jobCount: z.number().int().min(0).default(0),
+  jobsWithUsage: z.number().int().min(0).default(0),
+});
+
+export const ModelUsageSummarySchema = z.object({
+  model: z.string().min(1),
+  inputTokens: z.number().int().min(0).default(0),
+  cachedInputTokens: z.number().int().min(0).default(0),
+  outputTokens: z.number().int().min(0).default(0),
+  reasoningOutputTokens: z.number().int().min(0).default(0),
+  totalTokens: z.number().int().min(0).default(0),
+  jobCount: z.number().int().min(0).default(0),
+});
+
+export const UsageSummarySchema = z.object({
+  scopeTotal: UsageTotalsSchema,
+  todayTotal: UsageTotalsSchema,
+  allTotal: UsageTotalsSchema,
+  byModel: z.array(ModelUsageSummarySchema).default([]),
+  latestContext: z
+    .object({
+      jobId: z.string(),
+      title: z.string(),
+      lastTotalTokens: z.number().int().min(0),
+      contextWindow: z.number().int().positive(),
+      percent: z.number().min(0).max(100),
+    })
+    .optional(),
+});
+
+function nonNegInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+}
+
+/**
+ * Normalize camelCase or snake_case Codex / AGY token usage payloads into TokenUsageSchema.
+ * Returns null if no numeric token fields are present.
+ */
+export function normalizeTokenUsage(raw, defaults = {}) {
+  if (!raw || typeof raw !== "object") return null;
+  const totalObj = raw.total_token_usage || raw.total || raw.turn_token_usage || raw.usage || raw;
+  const lastObj = raw.last_token_usage || raw.last || undefined;
+
+  const inputTokens = nonNegInt(totalObj.inputTokens ?? totalObj.input_tokens ?? totalObj.promptTokens ?? totalObj.prompt_tokens);
+  const cachedInputTokens = nonNegInt(totalObj.cachedInputTokens ?? totalObj.cached_input_tokens ?? totalObj.cachedTokens ?? totalObj.cached_tokens);
+  const cacheWriteInputTokens = nonNegInt(totalObj.cacheWriteInputTokens ?? totalObj.cache_write_input_tokens);
+  const outputTokens = nonNegInt(totalObj.outputTokens ?? totalObj.output_tokens ?? totalObj.completionTokens ?? totalObj.completion_tokens);
+  const reasoningOutputTokens = nonNegInt(totalObj.reasoningOutputTokens ?? totalObj.reasoning_output_tokens ?? totalObj.reasoningTokens ?? totalObj.reasoning_tokens);
+  const explicitTotal = nonNegInt(totalObj.totalTokens ?? totalObj.total_tokens);
+
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    explicitTotal === undefined &&
+    cachedInputTokens === undefined
+  ) {
+    return null;
+  }
+
+  const safeIn = inputTokens ?? 0;
+  const safeOut = outputTokens ?? 0;
+  const totalTokens = explicitTotal ?? safeIn + safeOut;
+  const lastInputTokens = nonNegInt(lastObj?.inputTokens ?? lastObj?.input_tokens ?? raw.lastInputTokens);
+  const lastOutputTokens = nonNegInt(lastObj?.outputTokens ?? lastObj?.output_tokens ?? raw.lastOutputTokens);
+  const explicitLastTotal = nonNegInt(lastObj?.totalTokens ?? lastObj?.total_tokens ?? raw.lastTotalTokens);
+  const lastTotalTokens =
+    explicitLastTotal ?? (lastInputTokens !== undefined || lastOutputTokens !== undefined ? (lastInputTokens ?? 0) + (lastOutputTokens ?? 0) : undefined);
+  const cwRaw = nonNegInt(raw.contextWindow ?? raw.modelContextWindow ?? raw.model_context_window ?? defaults.contextWindow);
+  const contextWindow = cwRaw && cwRaw > 0 ? cwRaw : undefined;
+  const model = (typeof raw.model === "string" && raw.model.trim()) || defaults.model || undefined;
+  const source = raw.source || defaults.source || undefined;
+  const updatedAt = raw.updatedAt || defaults.updatedAt || undefined;
+
+  return TokenUsageSchema.parse({
+    inputTokens: safeIn,
+    cachedInputTokens: cachedInputTokens ?? 0,
+    cacheWriteInputTokens: cacheWriteInputTokens ?? 0,
+    outputTokens: safeOut,
+    reasoningOutputTokens: reasoningOutputTokens ?? 0,
+    totalTokens,
+    ...(lastInputTokens !== undefined && { lastInputTokens }),
+    ...(lastOutputTokens !== undefined && { lastOutputTokens }),
+    ...(lastTotalTokens !== undefined && { lastTotalTokens }),
+    ...(contextWindow !== undefined && { contextWindow }),
+    ...(model && { model }),
+    ...(source && { source }),
+    ...(updatedAt && { updatedAt }),
+  });
+}
+
+function sameLocalDay(iso, refDate) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  const d = new Date(ts);
+  return (
+    d.getFullYear() === refDate.getFullYear() &&
+    d.getMonth() === refDate.getMonth() &&
+    d.getDate() === refDate.getDate()
+  );
+}
+
+function sumJobUsage(jobs) {
+  const acc = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+    jobCount: jobs.length,
+    jobsWithUsage: 0,
+  };
+  for (const job of jobs) {
+    const u = job?.tokenUsage;
+    if (!u) continue;
+    acc.jobsWithUsage += 1;
+    acc.inputTokens += u.inputTokens || 0;
+    acc.cachedInputTokens += u.cachedInputTokens || 0;
+    acc.cacheWriteInputTokens += u.cacheWriteInputTokens || 0;
+    acc.outputTokens += u.outputTokens || 0;
+    acc.reasoningOutputTokens += u.reasoningOutputTokens || 0;
+    acc.totalTokens += u.totalTokens || 0;
+  }
+  return acc;
+}
+
+export function buildUsageSummary(allJobs, scopedJobs = allJobs, { selectedJob = null, nowDate = new Date() } = {}) {
+  const todayJobs = allJobs.filter((j) => sameLocalDay(j.updatedAt || j.startedAt, nowDate));
+  const modelMap = new Map();
+  for (const job of scopedJobs) {
+    const u = job?.tokenUsage;
+    if (!u) continue;
+    const key = (u.model || job.model || "default").trim() || "default";
+    let row = modelMap.get(key);
+    if (!row) {
+      row = {
+        model: key,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+        totalTokens: 0,
+        jobCount: 0,
+      };
+      modelMap.set(key, row);
+    }
+    row.inputTokens += u.inputTokens || 0;
+    row.cachedInputTokens += u.cachedInputTokens || 0;
+    row.outputTokens += u.outputTokens || 0;
+    row.reasoningOutputTokens += u.reasoningOutputTokens || 0;
+    row.totalTokens += u.totalTokens || 0;
+    row.jobCount += 1;
+  }
+  const byModel = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+  const contextCandidate =
+    (selectedJob?.tokenUsage?.contextWindow && selectedJob.tokenUsage.lastTotalTokens !== undefined ? selectedJob : null) ||
+    scopedJobs.find((j) => j.tokenUsage?.contextWindow && j.tokenUsage.lastTotalTokens !== undefined) ||
+    null;
+
+  let latestContext;
+  if (contextCandidate?.tokenUsage?.contextWindow) {
+    const lastTotalTokens = contextCandidate.tokenUsage.lastTotalTokens ?? contextCandidate.tokenUsage.totalTokens ?? 0;
+    const contextWindow = contextCandidate.tokenUsage.contextWindow;
+    latestContext = {
+      jobId: contextCandidate.jobId,
+      title: contextCandidate.title,
+      lastTotalTokens,
+      contextWindow,
+      percent: Math.min(100, Math.round((lastTotalTokens / contextWindow) * 1000) / 10),
+    };
+  }
+
+  return UsageSummarySchema.parse({
+    scopeTotal: sumJobUsage(scopedJobs),
+    todayTotal: sumJobUsage(todayJobs),
+    allTotal: sumJobUsage(allJobs),
+    byModel,
+    ...(latestContext && { latestContext }),
+  });
+}
+
 export const JobSummarySchema = z.object({
   jobId: z.string(),
   workOrderId: z.string().optional(),
   sessionId: z.string().optional(),
+  ownerInstanceId: z.string().optional(),
   agentName: z.string(),
   driver: z.enum(["app-server", "exec"]),
   threadId: z.string().optional(),
@@ -299,6 +529,7 @@ export const JobSummarySchema = z.object({
   error: z.string().optional(),
   eventCount: z.number().int().min(0),
   lastEventText: z.string().optional(),
+  tokenUsage: TokenUsageSchema.optional(),
 });
 
 export const JobDetailSchema = JobSummarySchema.extend({
@@ -377,6 +608,7 @@ export const LocalSessionDetailSchema = z.object({
   truncated: z.boolean(),
   parseWarnings: z.array(z.string()),
   turns: z.array(LocalSessionTurnSchema),
+  tokenUsage: TokenUsageSchema.optional(),
 });
 
 export const ReverseCallRecordSchema = z.object({
@@ -391,6 +623,7 @@ export const ReverseCallRecordSchema = z.object({
   hopDepth: z.number().int().min(0),
   durationMs: z.number().int().min(0),
   error: z.string().optional(),
+  tokenUsage: TokenUsageSchema.optional(),
 });
 
 export const WorkOrderSchema = z.object({
@@ -489,6 +722,65 @@ export const SnapshotSchema = z.object({
     agyVersion: z.string().optional(),
     warningCount: z.number().int().min(0),
   }),
+  usageSummary: UsageSummarySchema.optional(),
+});
+
+export const DesktopBoundsSchema = z.object({
+  x: z.number().int(),
+  y: z.number().int(),
+  width: z.number().int().min(200),
+  height: z.number().int().min(160),
+});
+
+export const DesktopPointSchema = z.object({
+  x: z.number().int(),
+  y: z.number().int(),
+});
+
+export const DesktopWindowStateSchema = z.object({
+  version: z.literal(1).default(1),
+  alwaysOnTop: z.boolean().default(true),
+  collapsed: z.boolean().default(false),
+  expandedBounds: DesktopBoundsSchema.optional(),
+  pillPosition: DesktopPointSchema.optional(),
+  visible: z.boolean().default(true),
+  updatedAt: z.string().optional(),
+});
+
+export const DesktopSummarySchema = z.object({
+  runningJobs: z.number().int().min(0),
+  draftWorkOrders: z.number().int().min(0),
+  openFrictions: z.number().int().min(0),
+  totalJobs: z.number().int().min(0),
+  todayTokens: z.number().int().min(0),
+  allTokens: z.number().int().min(0),
+  activeJobTitle: z.string().optional(),
+  activeJobStartedAt: z.string().optional(),
+  activeJobTokens: z.number().int().min(0).optional(),
+  engineState: ENGINE_STATE_ENUM,
+  activeDriver: ACTIVE_DRIVER_ENUM,
+  sandbox: SANDBOX_ENUM,
+  workOrderMode: WORK_ORDER_MODE_ENUM,
+  updatedAt: z.string(),
+});
+
+export const AbortRequestSchema = z.object({
+  requestId: z.string().min(1),
+  ownerInstanceId: z.string().min(1),
+  jobId: z.string().min(1),
+  whipCount: z.number().int().min(0),
+  reason: z.string().min(1).max(500),
+  requestedByPid: z.number().int().positive(),
+  createdAt: z.string(),
+});
+
+export const AbortAckSchema = z.object({
+  requestId: z.string().min(1),
+  jobId: z.string().min(1),
+  whipCount: z.number().int().min(0),
+  status: z.enum(["aborted", "pending", "already_finished", "stale_round", "owner_dead", "owner_unreachable", "rejected"]),
+  message: z.string().optional(),
+  updatedAt: z.string(),
 });
 
 export const JobSignalSchema = z.object({

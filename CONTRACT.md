@@ -1,4 +1,4 @@
-# agy-codex-bridge Architecture & Interface Contract (`v0.2.2`)
+# agy-codex-bridge Architecture & Interface Contract (`v0.3.0`)
 
 This document (together with executable Zod schemas in `src/shared/schemas.mjs`) is the **single source of truth** between Backend (Codex) and Frontend / Plugin Shell (Antigravity). Incorporates all verified review findings from Round 1.
 
@@ -58,12 +58,15 @@ This document (together with executable Zod schemas in `src/shared/schemas.mjs`)
   - `src/backend/work-orders.mjs`
   - `src/backend/friction-store.mjs`
   - `src/backend/terminal-launcher.mjs`
+  - `src/backend/app-service.mjs`
+  - `src/backend/turn-control.mjs`
   - `src/backend/codex-server.mjs`
   - `src/backend/agy-server.mjs`
   - `scripts/wait-job.mjs`
   - `scripts/watch-terminal.mjs`
   - `tests/backend/*.test.mjs`
-- **Frontend & Plugin Shell (Antigravity owns)**:
+- **Frontend, Desktop Shell & Plugin Shell (Antigravity owns)**:
+  - `src/desktop/main.mjs`, `src/desktop/preload.cjs`, `src/desktop/backend-worker.mjs`, `src/desktop/window-state.mjs`
   - `src/ui/types.ts`, `src/ui/mock-snapshot.ts`, `src/ui/styles.css`, `src/ui/index.html`, `src/ui/app.ts`
   - `scripts/build-ui.mjs`, `scripts/install-plugin.mjs`
   - `plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `skills/codex-collab/SKILL.md`
@@ -148,4 +151,22 @@ Resolved via `--data-dir <path>` → `process.env.PLUGIN_DATA` → `~/.gemini/an
 ---
 
 ## 5. Authoritative Schemas
-All wire shapes (`Snapshot`, `HealthReport`, `LocalSessionSummary`, `LocalSessionDetail`, `LocalSessionSourceInfo`, `ReverseCallRecord`, `WorkOrder`, `FrictionRecord`, `JobSignal`, `BoardSignal`) are canonically defined as executable Zod schemas in `src/shared/schemas.mjs` and mirrored in `src/ui/types.ts`.
+All wire shapes (`Snapshot`, `HealthReport`, `LocalSessionSummary`, `LocalSessionDetail`, `LocalSessionSourceInfo`, `ReverseCallRecord`, `WorkOrder`, `FrictionRecord`, `TokenUsage`, `UsageSummary`, `DesktopWindowState`, `DesktopSummary`, `AbortRequest`, `AbortAck`, `JobSignal`, `BoardSignal`) and the canonical 22-item `APP_TOOL_NAMES` registry are defined as executable Zod schemas in `src/shared/schemas.mjs` and mirrored in `src/ui/types.ts`.
+
+### 5.1 Shared App Service & Desktop IPC Contract (`v0.3.0`)
+- `src/backend/app-service.mjs` exports `createAppService({ store, boards, workOrders, friction, engine, openTerminal, health, listScopedFriction, exportFrictionReport, home, turnControl })`:
+  - `appTools`: ordered array of `{ name, fields, description, handler }` covering all 22 `APP_TOOL_NAMES` with Zod validation.
+  - `invokeAppTool(name, rawArgs)`: validates `name` against `APP_TOOL_NAMES`, parses `rawArgs` with the tool's Zod schema, and invokes `handler`.
+  - `snapshot(args)`: returns `SnapshotSchema`-validated snapshot including `usageSummary` (`buildUsageSummary`).
+  - `getDesktopSummary()`: lightweight read of persisted `jobs.json`, `work-orders.json`, `friction-logs.json`, `settings.json`, and local engine info returning `DesktopSummarySchema` (no worktree diff, no CLI probe).
+- `src/backend/turn-control.mjs` exports `TurnControl` (cancellation-only inbox under `${DATA_DIR}/signals/abort/`):
+  - Each `EngineManager` has a unique `ownerInstanceId` persisted on `running` jobs alongside `ownerPid`.
+  - `engine.abort()` aborts locally if owned by this instance, or submits an atomic `AbortRequest` and awaits an `AbortAck` / terminal commit for foreign live owners.
+- **Token Usage Telemetry**:
+  - `engine-appserver.mjs` listens for `thread/tokenUsage/updated` (and `turn/completed` usage if present) and calls `ctx.onUsage(normalized)`.
+  - `engine-exec.mjs` parses `turn.completed.usage` and calls `ctx.onUsage(normalized)` (accumulating across `whip` rounds when resuming).
+  - `local-sessions.mjs` captures `token_count` / `token_usage_record` into `LocalSessionDetail.tokenUsage` and exports `readRolloutTokenUsage(threadId, home)` for post-turn backfill.
+  - `agy-server.mjs` optionally extracts `usage` from `agy -p --output-format json` into `ReverseCallRecord.tokenUsage`.
+- **Electron Floating HUD (`src/desktop/*`)**:
+  - `electron` lives in `devDependencies` (excluded from `install-plugin.mjs --copy` `npm ci --omit=dev`).
+  - Electron main spawns `src/desktop/backend-worker.mjs` using a real Node executable (so `process.execPath` inside backend/MCP helpers is `node`, never `electron.exe`), serves `dist/monitor.html` over custom `bridge-app://` protocol with strict CSP, `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, sender origin/top-frame validation, opaque frameless `BrowserWindow` (`thickFrame: true`), separate persisted expanded bounds & mini-pill position in `${DATA_DIR}/desktop-window.json`, always-on-top pin toggle, collapsible mini status pill, and Windows system tray persistence.
