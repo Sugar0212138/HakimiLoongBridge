@@ -1,6 +1,6 @@
-# agy-codex-bridge
+# HakimiLoongBridge
 
-双向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 协同插件：内置 **shadcn/ui** 侧边栏监控面板与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
+**HakimiLoongBridge**（哈基米 × 龙 双智能体本地协同桥）：面向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 的本地双向编排插件与桌面控制台。内置 **Studio / Classic** 双模式界面与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
 
 > **独立部署说明**：运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认位于仓库同级的 `<repo-name>-data` 目录），**不会往你当前打开的业务工作区写入桥接运行文件**。
 
