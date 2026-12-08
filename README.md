@@ -2,7 +2,7 @@
 
 双向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 协同插件：内置 **shadcn/ui** 侧边栏监控面板与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
 
-> **独立部署说明**：本插件仓库位于 `D:\agy-codex-bridge`，运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认 `D:\agy-codex-bridge-data`），**不会往你当前打开的业务工作区写入桥接运行文件**。
+> **独立部署说明**：运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认位于仓库同级的 `<repo-name>-data` 目录），**不会往你当前打开的业务工作区写入桥接运行文件**。
 
 ---
 
@@ -26,7 +26,7 @@
 ### 2.1 安装与日常更新（PowerShell）
 
 ```powershell
-cd D:\agy-codex-bridge
+cd <path-to-repo>
 npm.cmd install --no-audit --no-fund
 npm.cmd run build:ui
 npm.cmd test
@@ -36,16 +36,16 @@ npm.cmd run install:plugin
 `install:plugin`（[scripts/install-plugin.mjs](./scripts/install-plugin.mjs)）会依次完成：
 1. 构建侧边栏单文件应用 [dist/monitor.html](./dist/monitor.html)；
 2. 更新 [mcp_config.json](./mcp_config.json) 中的 `--data-dir`；
-3. 在 `~/.gemini/config/plugins/agy-codex-bridge` 建立指向 `D:\agy-codex-bridge` 的目录联接（Windows NTFS junction）；
-   > 若当前正在运行的 Antigravity 会话占用了 C 盘插件目录句柄，安装脚本会自动降级为同步轻量 manifest stub（约 5 KB）直接指向 `D:\agy-codex-bridge`。**重启 Antigravity 后**可再执行一次 `npm.cmd run install:plugin` 换回 0 字节目录联接并加载最新代码。
+3. 在 `~/.gemini/config/plugins/agy-codex-bridge` 建立指向本地仓库根目录的目录联接（Windows NTFS junction）；
+   > 若当前正在运行的 Antigravity 会话占用了插件目录句柄，安装脚本会自动降级为同步轻量 manifest stub（约 5 KB）直接指向本地仓库根目录。**重启 Antigravity 后**可再执行一次 `npm.cmd run install:plugin` 换回 0 字节目录联接并加载最新代码。
 4. 向全局 Codex 注册反向 MCP 服务 `antigravity`（`codex mcp add antigravity -- node .../agy-server.mjs --data-dir ...`）。
 
 ### 2.2 安装脚本常用参数
 
 | 参数 | 作用 | 默认值 |
 | --- | --- | --- |
-| `--data-dir <path>` | 指定运行时数据目录并写入 `mcp_config.json` 与 `antigravity` MCP 参数 | `D:\agy-codex-bridge-data`（仓库同级 `<name>-data`） |
-| `--copy` | 复制独立运行时文件到 C 盘插件目录（含 `scripts/watch-terminal.mjs`）并执行 `npm ci --omit=dev` | 关闭（使用零拷贝联接） |
+| `--data-dir <path>` | 指定运行时数据目录并写入 `mcp_config.json` 与 `antigravity` MCP 参数 | 仓库同级 `<repo-name>-data` 目录 |
+| `--copy` | 复制独立运行时文件到用户插件目录（含 `scripts/watch-terminal.mjs`）并执行 `npm ci --omit=dev` | 关闭（使用零拷贝联接） |
 | `--dry-run` | 演练输出将执行的变更，不修改磁盘文件或外部配置（可组合 `--copy` 检查打包清单） | 关闭 |
 | `--skip-build` | 跳过构建 `dist/monitor.html` | 关闭 |
 | `--skip-codex-mcp` | 跳过调用 `codex mcp remove/add antigravity` | 关闭 |
@@ -54,17 +54,17 @@ npm.cmd run install:plugin
 ### 2.3 验证插件与 MCP 注册
 
 ```powershell
-agy plugin validate D:\agy-codex-bridge --strict
+agy plugin validate . --strict
 agy plugin list
 codex mcp list
 ```
 
-如需脱离 Antigravity 宿主单独调试 UI 样式与交互，可直接在浏览器打开 `D:\agy-codex-bridge\dist\monitor.html`（自动进入独立 Preview 模式，操作由 `MOCK_SNAPSHOT` 模拟）。
+如需脱离 Antigravity 宿主单独调试 UI 样式与交互，可直接在浏览器打开 `./dist/monitor.html`（自动进入独立 Preview 模式，操作由 `MOCK_SNAPSHOT` 模拟）。
 
 ### 2.4 启动桌面可自由拖拽悬浮窗（Electron HUD，适配纯 CLI 场景）
 
 ```powershell
-cd D:\agy-codex-bridge
+cd <path-to-repo>
 npm.cmd run desktop
 ```
 
@@ -173,7 +173,7 @@ npm.cmd run desktop
 
 ### 5.2 运行时目录结构（`${DATA_DIR}`）与内置上限
 
-默认路径解析顺序：`--data-dir <path>` → `PLUGIN_DATA` 环境变量 → `~/.gemini/antigravity/plugin_data/agy-codex-bridge`（通过 [mcp_config.json](./mcp_config.json) 安装后默认传入 `--data-dir D:/agy-codex-bridge-data`）。
+默认路径解析顺序：`--data-dir <path>` → `PLUGIN_DATA` 环境变量 → `~/.gemini/antigravity/plugin_data/agy-codex-bridge`（通过 [mcp_config.json](./mcp_config.json) 安装后默认传入 `--data-dir <data-dir>`）。
 
 - `settings.json`：侧边栏持久化配置与 `revision` 版本号
 - `jobs.json`：任务历史与当前事件流（最多保留 `80` 条任务，单任务最多保留 `250` 条事件与 `25` 轮 prompt，由 [storage.mjs](./src/backend/storage.mjs) 按原子重命名持久化）
