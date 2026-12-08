@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { LIMITS, LocalSessionSummarySchema, LocalSessionDetailSchema } from "../shared/schemas.mjs";
+import { LIMITS, LocalSessionSummarySchema, LocalSessionDetailSchema, normalizeTokenUsage } from "../shared/schemas.mjs";
 
 export const codexHome = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
 
@@ -157,14 +157,32 @@ function extract(p, type) {
     : p.text ?? p.message ?? p.content;
   if (["user","assistant","system"].includes(role) && typeof text === "string" && text) return { role, text };
 }
+function rolloutUsage(row) {
+  const raw = row.type === "token_usage_record" ? row.payload
+    : row.type === "event_msg" && row.payload?.type === "token_count" ? row.payload.info : undefined;
+  try { return normalizeTokenUsage(raw, { source: "rollout", updatedAt: row.timestamp }); }
+  catch { return null; }
+}
+
+export async function readRolloutTokenUsage(threadId, home = codexHome()) {
+  let usage = null;
+  try {
+    const { rows, locate } = await catalog(home, false);
+    const { file } = await locate(rows.get(threadId) || { id: threadId });
+    if (file) for await (const row of records(file)) usage = rolloutUsage(row) ?? usage;
+  } catch (e) { if (e.code !== "ENOENT") throw e; }
+  return usage;
+}
+
 export async function readLocalSession({ thread_id, tail_turns = 12, include_tools = false,
   max_chars_per_turn = 4000, max_total_chars = 32000 }, home = codexHome()) {
   const { rows, locate } = await catalog(home, false);
   const row = rows.get(thread_id) || { id: thread_id };
   const { file, lookupStatus } = await locate(row);
   const warnings = new Set(), turns = [];
-  let total = 0, truncated = false, meta = {}, chars = 0, previous;
+  let total = 0, truncated = false, meta = {}, chars = 0, previous, tokenUsage;
   if (file) for await (const record of records(file, w => warnings.add(w))) {
+    tokenUsage = rolloutUsage(record) ?? tokenUsage;
     const p = record.payload || {};
     if (record.type === "session_meta") { meta = p; continue; }
     if (!["response_item","event_msg"].includes(record.type)) continue;
@@ -187,6 +205,139 @@ export async function readLocalSession({ thread_id, tail_turns = 12, include_too
     while (turns.length > tail_turns || chars > max_total_chars) { chars -= turns.shift().text.length; truncated = true; }
   }
   return LocalSessionDetailSchema.parse({ ...summary(row, meta, lookupStatus), truncated, turns,
-    totalTurnsFound: total, parseWarnings: [...warnings] });
+    totalTurnsFound: total, parseWarnings: [...warnings], ...(tokenUsage && { tokenUsage }) });
 }
+
+export async function readCachedCodexModels(home = codexHome()) {
+  const presets = [];
+  const seen = new Set();
+  try {
+    const raw = JSON.parse(await fs.readFile(path.join(home, "models_cache.json"), "utf8"));
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.models) ? raw.models : Array.isArray(raw?.data) ? raw.data : [];
+    const visible = list.filter((m) => m && m.visibility !== "hide");
+    const chosen = visible.length ? visible : list;
+    for (const m of chosen) {
+      const id = String(m?.slug || m?.id || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const rawEfforts = Array.isArray(m?.supported_reasoning_levels)
+        ? m.supported_reasoning_levels
+        : Array.isArray(m?.supportedReasoningEfforts)
+          ? m.supportedReasoningEfforts
+          : [];
+      const efforts = rawEfforts
+        .map((e) => (typeof e === "string" ? e : e?.effort || e?.reasoningEffort || ""))
+        .map((s) => String(s).trim())
+        .filter(Boolean);
+      presets.push({
+        id,
+        displayName: String(m?.display_name || m?.displayName || id).trim() || id,
+        efforts: efforts.length ? efforts : ["low", "medium", "high", "xhigh"],
+      });
+    }
+  } catch {
+    // Missing or unreadable models_cache.json is non-fatal.
+  }
+  try {
+    const cfg = await fs.readFile(path.join(home, "config.toml"), "utf8");
+    const match = cfg.match(/^\s*model\s*=\s*"([^"\r\n]+)"/m);
+    const configured = match?.[1]?.trim();
+    if (configured && !seen.has(configured)) {
+      presets.unshift({
+        id: configured,
+        displayName: configured,
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+      });
+    }
+  } catch {
+    // Missing config.toml is non-fatal.
+  }
+  return presets;
+}
+
+function formatCodexWindowLabel(windowMinutes, fallbackName) {
+  const mins = Number(windowMinutes);
+  if (mins === 10080) return "Codex · 周限额";
+  if (mins === 300) return "Codex · 5小时限额";
+  if (Number.isFinite(mins) && mins >= 1440) return `Codex · ${Math.round(mins / 1440)}天限额`;
+  if (Number.isFinite(mins) && mins >= 60) return `Codex · ${Math.round(mins / 60)}小时限额`;
+  return fallbackName ? `Codex · ${fallbackName}` : "Codex · 限额";
+}
+
+function parseCodexRateLimits(rl) {
+  if (!rl || typeof rl !== "object") return [];
+  const windows = [];
+  const addWindow = (win, fallbackName) => {
+    if (!win || typeof win !== "object") return;
+    const used = Number(win.used_percent ?? win.usedPercent);
+    if (!Number.isFinite(used)) return;
+    const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
+    const resetsRaw = win.resets_at ?? win.resetsAt;
+    let resetAt;
+    if (typeof resetsRaw === "number" && resetsRaw > 1_000_000_000) {
+      resetAt = new Date(resetsRaw * 1000).toISOString();
+    } else if (typeof resetsRaw === "string" && Date.parse(resetsRaw) > 86_400_000) {
+      resetAt = new Date(Date.parse(resetsRaw)).toISOString();
+    }
+    windows.push({
+      label: formatCodexWindowLabel(win.window_minutes ?? win.windowMinutes, fallbackName),
+      remainingPercent,
+      ...(resetAt ? { resetAt } : {}),
+    });
+  };
+  addWindow(rl.primary, "主窗口");
+  addWindow(rl.secondary, "次窗口");
+  return windows;
+}
+
+export async function readCodexQuota(home = codexHome()) {
+  const { days } = await dateScan(home);
+  const candidates = [];
+  for (const dir of days.slice(0, 5)) {
+    const items = await entries(dir);
+    for (const entry of items) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const fullPath = path.join(dir, entry.name);
+      try {
+        const st = await fs.stat(fullPath);
+        if (st.size > 0) candidates.push({ path: fullPath, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        // Ignore racing/removed rollout files.
+      }
+    }
+    if (candidates.length >= 6) break;
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const TAIL_BYTES = 128 * 1024;
+  for (const file of candidates.slice(0, 4)) {
+    let fh;
+    try {
+      fh = await fs.open(file.path, "r");
+      const len = Math.min(file.size, TAIL_BYTES);
+      const buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, file.size - len);
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line || !line.includes("rate_limits")) continue;
+        try {
+          const parsed = JSON.parse(line);
+          const rl = parsed?.payload?.rate_limits || parsed?.rate_limits;
+          const windows = parseCodexRateLimits(rl);
+          if (windows.length) return windows;
+        } catch {
+          // Skip truncated boundary line.
+        }
+      }
+    } catch {
+      // Non-fatal read error.
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+  }
+  return [];
+}
+
+
 

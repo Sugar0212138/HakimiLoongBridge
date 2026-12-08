@@ -1,14 +1,19 @@
 {
   "name": "agy-codex-bridge",
-  "version": "0.2.2",
-  "description": "Bidirectional Antigravity <-> Codex orchestration plugin with dual-engine fallback, local Codex session reader, git worktree isolation, blackboard, and MCP App sidebar.",
+  "version": "0.3.0",
+  "description": "Bidirectional Antigravity <-> Codex orchestration plugin with dual-engine fallback, local Codex session reader, git worktree isolation, blackboard, token usage telemetry, and floating Electron HUD.",
   "license": "MIT",
   "type": "module",
+  "main": "src/desktop/main.mjs",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
+    "sync:codex-schema": "node scripts/sync-codex-schema.mjs",
+    "predesktop": "npm run build:ui",
+    "desktop": "electron .",
+    "shortcut": "node scripts/install-shortcut.mjs",
     "test": "node --test tests/backend/*.test.mjs tests/contract/*.test.mjs",
     "test:backend": "node --test tests/backend/*.test.mjs",
     "install:plugin": "node scripts/install-plugin.mjs"
@@ -19,6 +24,7 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
+    "electron": "^45.6.1",
     "esbuild": "^0.25.0"
   }
 }

@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { LIMITS } from "../shared/schemas.mjs";
+import { LIMITS, normalizeTokenUsage } from "../shared/schemas.mjs";
 import { launch, killTree } from "./capabilities.mjs";
 import { safeId } from "./storage.mjs";
 
@@ -62,7 +62,14 @@ export async function runExec(job, prompt, ctx) {
       let row;
       try { row = JSON.parse(line); } catch { throw new Error("Invalid exec JSON event"); }
       if (row.type === "thread.started") await ctx.onThread(row.thread_id);
-      if (row.type === "turn.completed") complete = true;
+      if (row.type === "turn.completed") {
+        complete = true;
+        let usage;
+        try {
+          usage = normalizeTokenUsage(row.usage || row.token_usage, { model: job.model, source: "exec", updatedAt: new Date().toISOString() });
+        } catch { /* Malformed telemetry does not invalidate a completed turn. */ }
+        if (usage) ctx.onUsage?.(usage);
+      }
       if (row.type === "turn.failed" || row.type === "error") failure = row.error?.message || row.message || row.type;
       const item = row.item;
       if (item?.type === "agent_message" && row.type === "item.completed") response = item.text;

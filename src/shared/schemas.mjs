@@ -19,13 +19,23 @@ export const APP_TOOL_NAMES = Object.freeze([
   "app_list_reverse_logs",
   "app_run_health_check",
   "app_open_terminal",
+  "app_dispatch_task",
+  "app_reply_work_order",
+  "app_overseer_send",
+  "app_overseer_abort",
+  "app_overseer_delete",
   "app_update_work_order",
   "app_approve_work_order",
+  "app_delete_work_order",
+  "app_assign_work_order_thread",
   "app_export_work_orders",
   "app_log_friction",
   "app_update_friction",
   "app_clear_friction",
   "app_export_friction",
+  "app_steer_job",
+  "app_compact_thread",
+  "app_btw_ask",
 ]);
 
 export const SANDBOX_VALUES = /** @type {const} */ ([
@@ -59,7 +69,9 @@ export const JOB_STATUS_VALUES = /** @type {const} */ ([
 export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
 
 export const SCOPE_ENUM = z.enum(["session", "all"]);
-export const TAB_ENUM = z.enum(["orders", "tasks", "history", "board", "reverse", "friction", "health"]);
+export const TAB_ENUM = z.enum(["overseer", "orders", "tasks", "history", "board", "reverse", "friction", "health"]);
+export const OVERSEER_MODE_VALUES = /** @type {const} */ (["auto", "accept-edits", "plan"]);
+export const OVERSEER_MODE_ENUM = z.enum(OVERSEER_MODE_VALUES);
 
 export const FRICTION_CATEGORY_VALUES = /** @type {const} */ ([
   "work_order_gate",
@@ -136,6 +148,7 @@ export const BOARD_MESSAGE_TYPES = /** @type {const} */ ([
 export const BOARD_MESSAGE_TYPE_ENUM = z.enum(BOARD_MESSAGE_TYPES);
 
 export const EFFORT_SCHEMA = z.string().trim().regex(/^[a-z0-9_-]{1,32}$/);
+export const OPTIONAL_EFFORT_SCHEMA = z.union([z.literal(""), EFFORT_SCHEMA]);
 export const AGENT_NAME_SCHEMA = z
   .string()
   .trim()
@@ -151,11 +164,14 @@ export const OPTIONAL_SESSION_ID = REQUIRED_SESSION_ID.optional();
 export const DEFAULT_SETTINGS = Object.freeze({
   model: "",
   reasoningEffort: "high",
+  overseerModel: "",
+  overseerEffort: "",
   sandbox: "read-only",
   engineMode: "auto",
   workOrderMode: "write-confirm",
   autoOpenTerminal: false,
   terminalMode: "watch-then-tui",
+  proxyUrl: "",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
   revision: 0,
@@ -228,14 +244,23 @@ export const BOARD_READ_FIELDS = {
   include_pins: z.boolean().optional(),
 };
 
+export const PROXY_URL_SCHEMA = z
+  .string()
+  .trim()
+  .max(256)
+  .refine((v) => !v || /^(?:https?|socks5h?):\/\/[^\s"'`]+$/i.test(v), "Invalid proxy URL (expected http://..., https://..., or socks5://...)");
+
 export const SettingsSchema = z.object({
   model: z.string(),
   reasoningEffort: EFFORT_SCHEMA,
+  overseerModel: z.string().default(""),
+  overseerEffort: OPTIONAL_EFFORT_SCHEMA.default(""),
   sandbox: SANDBOX_ENUM,
   engineMode: ENGINE_MODE_ENUM,
   workOrderMode: WORK_ORDER_MODE_ENUM.default("write-confirm"),
   autoOpenTerminal: z.boolean().default(false),
   terminalMode: TERMINAL_MODE_ENUM.default("watch-then-tui"),
+  proxyUrl: PROXY_URL_SCHEMA.default(""),
   approvalPolicy: z.literal("never"),
   maxWaitSeconds: z.number().int().min(0).max(50),
   revision: z.number().int().min(0),
@@ -250,6 +275,7 @@ export const ModelPresetSchema = z.object({
 export const ToolCapabilitySchema = z.object({
   found: z.boolean(),
   path: z.string().optional(),
+  mtimeMs: z.number().optional(),
   binaryKind: z.enum(["exe", "cmd", "script", "unknown"]).optional(),
   version: z.string().optional(),
   flags: z.record(z.string(), z.boolean()),
@@ -257,7 +283,20 @@ export const ToolCapabilitySchema = z.object({
   probedAt: z.string(),
 });
 
+export const CodexCapabilitiesSchema = z.object({
+  goal: z.boolean(),
+  forkBtw: z.boolean(),
+  steer: z.boolean(),
+  compact: z.boolean(),
+  rateLimits: z.boolean(),
+  review: z.boolean(),
+  schemaVersion: z.number().int().optional(),
+  methodCount: z.number().int().nonnegative().optional(),
+  driftWarnings: z.array(z.string()).optional(),
+});
+
 export const HealthReportSchema = z.object({
+  codexProtocol: CodexCapabilitiesSchema.optional(),
   status: z.enum(["ok", "degraded", "error"]),
   codex: ToolCapabilitySchema,
   agy: ToolCapabilitySchema,
@@ -336,14 +375,30 @@ export const ModelUsageSummarySchema = z.object({
   jobCount: z.number().int().min(0).default(0),
 });
 
+export const WorkOrderUsageSummarySchema = z.object({
+  workOrderId: z.string().min(1),
+  jobId: z.string().optional(),
+  title: z.string(),
+  status: WORK_ORDER_STATUS_ENUM,
+  model: z.string().optional(),
+  inputTokens: z.number().int().min(0).default(0),
+  cachedInputTokens: z.number().int().min(0).default(0),
+  outputTokens: z.number().int().min(0).default(0),
+  reasoningOutputTokens: z.number().int().min(0).default(0),
+  totalTokens: z.number().int().min(0).default(0),
+  updatedAt: z.string().optional(),
+});
+
 export const UsageSummarySchema = z.object({
   scopeTotal: UsageTotalsSchema,
   todayTotal: UsageTotalsSchema,
   allTotal: UsageTotalsSchema,
   byModel: z.array(ModelUsageSummarySchema).default([]),
+  byWorkOrder: z.array(WorkOrderUsageSummarySchema).default([]),
   latestContext: z
     .object({
       jobId: z.string(),
+      workOrderId: z.string().optional(),
       title: z.string(),
       lastTotalTokens: z.number().int().min(0),
       contextWindow: z.number().int().positive(),
@@ -367,10 +422,10 @@ export function normalizeTokenUsage(raw, defaults = {}) {
   const lastObj = raw.last_token_usage || raw.last || undefined;
 
   const inputTokens = nonNegInt(totalObj.inputTokens ?? totalObj.input_tokens ?? totalObj.promptTokens ?? totalObj.prompt_tokens);
-  const cachedInputTokens = nonNegInt(totalObj.cachedInputTokens ?? totalObj.cached_input_tokens ?? totalObj.cachedTokens ?? totalObj.cached_tokens);
+  const cachedInputTokens = nonNegInt(totalObj.cachedInputTokens ?? totalObj.cached_input_tokens ?? totalObj.cacheReadTokens ?? totalObj.cache_read_tokens ?? totalObj.cachedTokens ?? totalObj.cached_tokens);
   const cacheWriteInputTokens = nonNegInt(totalObj.cacheWriteInputTokens ?? totalObj.cache_write_input_tokens);
   const outputTokens = nonNegInt(totalObj.outputTokens ?? totalObj.output_tokens ?? totalObj.completionTokens ?? totalObj.completion_tokens);
-  const reasoningOutputTokens = nonNegInt(totalObj.reasoningOutputTokens ?? totalObj.reasoning_output_tokens ?? totalObj.reasoningTokens ?? totalObj.reasoning_tokens);
+  const reasoningOutputTokens = nonNegInt(totalObj.reasoningOutputTokens ?? totalObj.reasoning_output_tokens ?? totalObj.thinkingTokens ?? totalObj.thinking_tokens ?? totalObj.reasoningTokens ?? totalObj.reasoning_tokens);
   const explicitTotal = nonNegInt(totalObj.totalTokens ?? totalObj.total_tokens);
 
   if (
@@ -449,10 +504,53 @@ function sumJobUsage(jobs) {
   return acc;
 }
 
-export function buildUsageSummary(allJobs, scopedJobs = allJobs, { selectedJob = null, nowDate = new Date() } = {}) {
-  const todayJobs = allJobs.filter((j) => sameLocalDay(j.updatedAt || j.startedAt, nowDate));
+function pickPairedUsage(wo, linkedJob) {
+  const jobUsage = linkedJob?.tokenUsage;
+  const orderUsage = wo?.tokenUsage;
+  if (!jobUsage) return orderUsage;
+  if (!orderUsage) return jobUsage;
+  if (linkedJob?.status === "running") return jobUsage;
+  if ((jobUsage.totalTokens || 0) !== (orderUsage.totalTokens || 0)) {
+    return (jobUsage.totalTokens || 0) > (orderUsage.totalTokens || 0) ? jobUsage : orderUsage;
+  }
+  const jobTs = Date.parse(jobUsage.updatedAt || "");
+  const orderTs = Date.parse(orderUsage.updatedAt || "");
+  if (Number.isFinite(jobTs) && Number.isFinite(orderTs) && jobTs > orderTs) return jobUsage;
+  return orderUsage;
+}
+
+function appendOrphanWorkOrderUsage(jobs, workOrders) {
+  if (!Array.isArray(workOrders) || !workOrders.length) return jobs;
+  const coveredJobIds = new Set(jobs.map((j) => j.jobId).filter(Boolean));
+  const coveredOrderIds = new Set(jobs.map((j) => j.workOrderId).filter(Boolean));
+  const extras = [];
+  for (const wo of workOrders) {
+    if (!wo?.tokenUsage) continue;
+    if (coveredOrderIds.has(wo.id)) continue;
+    if (wo.jobId && coveredJobIds.has(wo.jobId)) continue;
+    extras.push({
+      jobId: wo.jobId || `wo:${wo.id}`,
+      workOrderId: wo.id,
+      title: wo.title,
+      model: wo.tokenUsage.model || wo.model || "default",
+      startedAt: wo.dispatchedAt || wo.createdAt,
+      updatedAt: wo.tokenUsage.updatedAt || wo.closedAt || wo.updatedAt,
+      tokenUsage: wo.tokenUsage,
+    });
+  }
+  return extras.length ? [...jobs, ...extras] : jobs;
+}
+
+export function buildUsageSummary(
+  allJobs,
+  scopedJobs = allJobs,
+  { selectedJob = null, workOrders = [], allWorkOrders = workOrders, nowDate = new Date() } = {}
+) {
+  const effectiveAll = appendOrphanWorkOrderUsage(allJobs, allWorkOrders);
+  const effectiveScoped = appendOrphanWorkOrderUsage(scopedJobs, workOrders);
+  const todayJobs = effectiveAll.filter((j) => sameLocalDay(j.updatedAt || j.startedAt, nowDate));
   const modelMap = new Map();
-  for (const job of scopedJobs) {
+  for (const job of effectiveScoped) {
     const u = job?.tokenUsage;
     if (!u) continue;
     const key = (u.model || job.model || "default").trim() || "default";
@@ -477,9 +575,38 @@ export function buildUsageSummary(allJobs, scopedJobs = allJobs, { selectedJob =
     row.jobCount += 1;
   }
   const byModel = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const jobsById = new Map(allJobs.map((j) => [j.jobId, j]));
+  const jobsByOrderId = new Map();
+  for (const j of allJobs) {
+    if (j.workOrderId && !jobsByOrderId.has(j.workOrderId)) {
+      jobsByOrderId.set(j.workOrderId, j);
+    }
+  }
+  const byWorkOrder = [];
+  for (const wo of Array.isArray(workOrders) ? workOrders : []) {
+    const linkedJob = (wo.jobId ? jobsById.get(wo.jobId) : undefined) || jobsByOrderId.get(wo.id);
+    const u = pickPairedUsage(wo, linkedJob);
+    if (!u) continue;
+    byWorkOrder.push({
+      workOrderId: wo.id,
+      ...(wo.jobId || linkedJob?.jobId ? { jobId: wo.jobId || linkedJob.jobId } : {}),
+      title: wo.title,
+      status: wo.status,
+      ...(u.model || linkedJob?.model || wo.model ? { model: u.model || linkedJob?.model || wo.model } : {}),
+      inputTokens: u.inputTokens || 0,
+      cachedInputTokens: u.cachedInputTokens || 0,
+      outputTokens: u.outputTokens || 0,
+      reasoningOutputTokens: u.reasoningOutputTokens || 0,
+      totalTokens: u.totalTokens || 0,
+      updatedAt: u.updatedAt || linkedJob?.updatedAt || wo.updatedAt,
+    });
+  }
+  byWorkOrder.sort((a, b) => b.totalTokens - a.totalTokens);
+
   const contextCandidate =
     (selectedJob?.tokenUsage?.contextWindow && selectedJob.tokenUsage.lastTotalTokens !== undefined ? selectedJob : null) ||
-    scopedJobs.find((j) => j.tokenUsage?.contextWindow && j.tokenUsage.lastTotalTokens !== undefined) ||
+    effectiveScoped.find((j) => j.tokenUsage?.contextWindow && j.tokenUsage.lastTotalTokens !== undefined) ||
     null;
 
   let latestContext;
@@ -488,6 +615,7 @@ export function buildUsageSummary(allJobs, scopedJobs = allJobs, { selectedJob =
     const contextWindow = contextCandidate.tokenUsage.contextWindow;
     latestContext = {
       jobId: contextCandidate.jobId,
+      ...(contextCandidate.workOrderId && { workOrderId: contextCandidate.workOrderId }),
       title: contextCandidate.title,
       lastTotalTokens,
       contextWindow,
@@ -496,10 +624,11 @@ export function buildUsageSummary(allJobs, scopedJobs = allJobs, { selectedJob =
   }
 
   return UsageSummarySchema.parse({
-    scopeTotal: sumJobUsage(scopedJobs),
+    scopeTotal: sumJobUsage(effectiveScoped),
     todayTotal: sumJobUsage(todayJobs),
-    allTotal: sumJobUsage(allJobs),
+    allTotal: sumJobUsage(effectiveAll),
     byModel,
+    byWorkOrder,
     ...(latestContext && { latestContext }),
   });
 }
@@ -532,9 +661,23 @@ export const JobSummarySchema = z.object({
   tokenUsage: TokenUsageSchema.optional(),
 });
 
+export const JobTurnSchema = z.object({
+  round: z.number().int().min(0),
+  prompt: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  status: JOB_STATUS_ENUM,
+  response: z.string().optional(),
+  critiqueExcerpt: z.string().optional(),
+  error: z.string().optional(),
+  eventCount: z.number().int().min(0).default(0),
+  tokenUsage: TokenUsageSchema.optional(),
+});
+
 export const JobDetailSchema = JobSummarySchema.extend({
   events: z.array(JobEventSchema),
   prompts: z.array(JobPromptSchema),
+  turns: z.array(JobTurnSchema).optional(),
   lastResponse: z.string().optional(),
   critiqueExcerpt: z.string().optional(),
   diffStat: z.string().optional(),
@@ -649,6 +792,7 @@ export const WorkOrderSchema = z.object({
   developerInstructions: z.string().optional(),
   status: WORK_ORDER_STATUS_ENUM,
   decisionNote: z.string().optional(),
+  tokenUsage: TokenUsageSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   dispatchedAt: z.string().optional(),
@@ -685,7 +829,70 @@ export const SessionSummarySchema = z.object({
   messageCount: z.number().int().min(0),
 });
 
+export const ThreadLeaseSchema = z.object({
+  leaseId: z.string().min(1),
+  threadId: z.string().min(1),
+  kind: z.enum(["bridge_job", "terminal_tui"]),
+  ownerPid: z.number().int().positive(),
+  ownerInstanceId: z.string().optional(),
+  jobId: z.string().optional(),
+  cwd: z.string().optional(),
+  label: z.string().optional(),
+  acquiredAt: z.string(),
+  pendingUntil: z.string().optional(),
+});
+
+export const OverseerTurnSchema = z.object({
+  round: z.number().int().min(0),
+  prompt: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  status: JOB_STATUS_ENUM,
+  response: z.string().optional(),
+  error: z.string().optional(),
+  steps: z.array(z.string()).default([]),
+  tokenUsage: TokenUsageSchema.optional(),
+});
+
+export const OverseerThreadSchema = z.object({
+  id: z.string().regex(/^OV-\d{3,}$/),
+  sessionId: z.string().min(1),
+  conversationId: z.string().optional(),
+  title: z.string().min(1),
+  cwd: z.string().min(1),
+  mode: OVERSEER_MODE_ENUM.default("auto"),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  status: JOB_STATUS_ENUM.default("completed"),
+  ownerPid: z.number().int().positive().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  turns: z.array(OverseerTurnSchema).default([]),
+  tokenUsage: TokenUsageSchema.optional(),
+});
+
+export const QuotaWindowSchema = z.object({
+  label: z.string(),
+  remainingPercent: z.number().min(0).max(100),
+  resetAt: z.string().optional(),
+});
+
+export const QuotaSummarySchema = z.object({
+  agy: z.array(QuotaWindowSchema).default([]),
+  codex: z.array(QuotaWindowSchema).default([]),
+  updatedAt: z.string(),
+});
+
+export const AgyConversationSummarySchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  size: z.string().optional(),
+  modifiedAt: z.string().optional(),
+  status: z.string().optional(),
+});
+
 export const SnapshotSchema = z.object({
+  codexCapabilities: CodexCapabilitiesSchema.optional(),
   engine: z.object({
     configuredMode: ENGINE_MODE_ENUM,
     activeDriver: ACTIVE_DRIVER_ENUM,
@@ -706,8 +913,10 @@ export const SnapshotSchema = z.object({
     draftWorkOrders: z.number().int().min(0).default(0),
     openFrictions: z.number().int().min(0).default(0),
     totalFrictions: z.number().int().min(0).default(0),
+    overseerRunning: z.number().int().min(0).default(0),
   }),
   models: z.array(ModelPresetSchema),
+  overseerModels: z.array(ModelPresetSchema).default([]),
   settings: SettingsSchema,
   jobs: z.array(JobSummarySchema),
   workOrders: z.array(WorkOrderSchema).default([]),
@@ -723,6 +932,11 @@ export const SnapshotSchema = z.object({
     warningCount: z.number().int().min(0),
   }),
   usageSummary: UsageSummarySchema.optional(),
+  quotaSummary: QuotaSummarySchema.optional(),
+  activeThreadLeases: z.array(ThreadLeaseSchema).default([]),
+  overseerThreads: z.array(OverseerThreadSchema).default([]),
+  agyConversations: z.array(AgyConversationSummarySchema).optional(),
+  codexThreadOwners: z.record(z.string(), z.string()).optional(),
 });
 
 export const DesktopBoundsSchema = z.object({

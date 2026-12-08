@@ -4,7 +4,8 @@ export type ActiveDriver = "app-server" | "exec" | "none";
 export type EngineState = "idle" | "starting" | "ready" | "degraded" | "error";
 export type JobStatus = "running" | "completed" | "failed" | "aborted";
 export type ScopeMode = "session" | "all";
-export type TabId = "orders" | "tasks" | "history" | "board" | "reverse" | "friction" | "health";
+export type TabId = "overseer" | "orders" | "tasks" | "history" | "board" | "reverse" | "friction" | "health";
+export type OverseerMode = "auto" | "accept-edits" | "plan";
 export type WorkOrderMode = "write-confirm" | "always-confirm" | "auto";
 export type WorkOrderStatus = "draft" | "dispatched" | "reviewing" | "rework" | "approved" | "cancelled";
 export type TerminalMode = "watch-then-tui" | "log-only" | "tui-only";
@@ -47,11 +48,14 @@ export type BoardMessageType =
 export interface Settings {
   model: string;
   reasoningEffort: string;
+  overseerModel?: string;
+  overseerEffort?: string;
   sandbox: SandboxLevel;
   engineMode: EngineMode;
   workOrderMode: WorkOrderMode;
   autoOpenTerminal: boolean;
   terminalMode: TerminalMode;
+  proxyUrl?: string;
   approvalPolicy: "never";
   maxWaitSeconds: number;
   revision: number;
@@ -64,6 +68,7 @@ export interface ModelPreset {
 }
 
 export interface ToolCapability {
+  mtimeMs?: number;
   found: boolean;
   path?: string;
   binaryKind?: "exe" | "cmd" | "script" | "unknown";
@@ -73,7 +78,20 @@ export interface ToolCapability {
   probedAt: string;
 }
 
+export interface CodexCapabilities {
+  goal: boolean;
+  forkBtw: boolean;
+  steer: boolean;
+  compact: boolean;
+  rateLimits: boolean;
+  review: boolean;
+  schemaVersion?: number;
+  methodCount?: number;
+  driftWarnings?: string[];
+}
+
 export interface HealthReport {
+  codexProtocol?: CodexCapabilities;
   status: "ok" | "degraded" | "error";
   codex: ToolCapability;
   agy: ToolCapability;
@@ -152,13 +170,29 @@ export interface ModelUsageSummary {
   jobCount: number;
 }
 
+export interface WorkOrderUsageSummary {
+  workOrderId: string;
+  jobId?: string;
+  title: string;
+  status: WorkOrderStatus;
+  model?: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  updatedAt?: string;
+}
+
 export interface UsageSummary {
   scopeTotal: UsageTotals;
   todayTotal: UsageTotals;
   allTotal: UsageTotals;
   byModel: ModelUsageSummary[];
+  byWorkOrder?: WorkOrderUsageSummary[];
   latestContext?: {
     jobId: string;
+    workOrderId?: string;
     title: string;
     lastTotalTokens: number;
     contextWindow: number;
@@ -233,9 +267,23 @@ export interface JobSummary {
   tokenUsage?: TokenUsage;
 }
 
+export interface JobTurn {
+  round: number;
+  prompt: string;
+  startedAt: string;
+  finishedAt?: string;
+  status: JobStatus;
+  response?: string;
+  critiqueExcerpt?: string;
+  error?: string;
+  eventCount: number;
+  tokenUsage?: TokenUsage;
+}
+
 export interface JobDetail extends JobSummary {
   events: JobEvent[];
   prompts: JobPrompt[];
+  turns?: JobTurn[];
   lastResponse?: string;
   critiqueExcerpt?: string;
   diffStat?: string;
@@ -276,6 +324,48 @@ export interface SessionSummary {
   jobCount: number;
   pinCount: number;
   messageCount: number;
+}
+
+export interface ThreadLease {
+  leaseId: string;
+  threadId: string;
+  kind: "bridge_job" | "terminal_tui";
+  ownerPid: number;
+  ownerInstanceId?: string;
+  jobId?: string;
+  cwd?: string;
+  label?: string;
+  acquiredAt: string;
+  pendingUntil?: string;
+}
+
+export interface OverseerTurn {
+  round: number;
+  prompt: string;
+  startedAt: string;
+  finishedAt?: string;
+  status: JobStatus;
+  response?: string;
+  error?: string;
+  steps: string[];
+  tokenUsage?: TokenUsage;
+}
+
+export interface OverseerThread {
+  id: string;
+  sessionId: string;
+  conversationId?: string;
+  title: string;
+  cwd: string;
+  mode: OverseerMode;
+  model?: string;
+  effort?: string;
+  status: JobStatus;
+  ownerPid?: number;
+  createdAt: string;
+  updatedAt: string;
+  turns: OverseerTurn[];
+  tokenUsage?: TokenUsage;
 }
 
 export interface LocalSessionSourceInfo {
@@ -358,6 +448,7 @@ export interface WorkOrder {
   developerInstructions?: string;
   status: WorkOrderStatus;
   decisionNote?: string;
+  tokenUsage?: TokenUsage;
   createdAt: string;
   updatedAt: string;
   dispatchedAt?: string;
@@ -386,7 +477,28 @@ export interface FrictionRecord {
   cwd?: string;
 }
 
+export interface QuotaWindow {
+  label: string;
+  remainingPercent: number;
+  resetAt?: string;
+}
+
+export interface QuotaSummary {
+  agy?: QuotaWindow[];
+  codex?: QuotaWindow[];
+  updatedAt?: string;
+}
+
+export interface AgyConversationSummary {
+  id: string;
+  title: string;
+  size?: string;
+  modifiedAt?: string;
+  status?: string;
+}
+
 export interface Snapshot {
+  codexCapabilities?: CodexCapabilities;
   engine: {
     configuredMode: EngineMode;
     activeDriver: ActiveDriver;
@@ -407,8 +519,10 @@ export interface Snapshot {
     draftWorkOrders: number;
     openFrictions: number;
     totalFrictions: number;
+    overseerRunning?: number;
   };
   models: ModelPreset[];
+  overseerModels?: ModelPreset[];
   settings: Settings;
   jobs: JobSummary[];
   workOrders: WorkOrder[];
@@ -424,4 +538,9 @@ export interface Snapshot {
     warningCount: number;
   };
   usageSummary?: UsageSummary;
+  quotaSummary?: QuotaSummary;
+  activeThreadLeases?: ThreadLease[];
+  overseerThreads?: OverseerThread[];
+  agyConversations?: AgyConversationSummary[];
+  codexThreadOwners?: Record<string, string>;
 }

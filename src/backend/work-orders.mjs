@@ -1,6 +1,24 @@
 import path from "node:path";
-import { LIMITS, WorkOrderSchema, WORK_ORDER_STATUS_ENUM } from "../shared/schemas.mjs";
+import { LIMITS, TokenUsageSchema, WorkOrderSchema, WORK_ORDER_STATUS_ENUM } from "../shared/schemas.mjs";
 import { atomicJSON, now, readJSON, withLock } from "./storage.mjs";
+
+function usageDiffers(prev, next) {
+  if (!next) return false;
+  if (!prev) return true;
+  return (
+    prev.totalTokens !== next.totalTokens ||
+    prev.inputTokens !== next.inputTokens ||
+    prev.cachedInputTokens !== next.cachedInputTokens ||
+    prev.cacheWriteInputTokens !== next.cacheWriteInputTokens ||
+    prev.outputTokens !== next.outputTokens ||
+    prev.reasoningOutputTokens !== next.reasoningOutputTokens ||
+    prev.lastTotalTokens !== next.lastTotalTokens ||
+    prev.contextWindow !== next.contextWindow ||
+    prev.model !== next.model ||
+    prev.source !== next.source ||
+    prev.updatedAt !== next.updatedAt
+  );
+}
 
 const MAX_WORK_ORDERS = 120;
 
@@ -51,6 +69,11 @@ export function formatWorkOrdersMarkdown(orders, jobsById = new Map()) {
       `- **Created**: ${wo.createdAt}${wo.dispatchedAt ? ` · **Dispatched**: ${wo.dispatchedAt}` : ""}${wo.closedAt ? ` · **Closed**: ${wo.closedAt}` : ""}`,
     ];
     if (wo.jobId) out.push(`- **Linked Job**: \`${wo.jobId}\`${job ? ` (\`${job.status}\`, driver=\`${job.driver}\`, whip=\`${job.whipCount}\`)` : ""}`);
+    const usage = (job?.status === "running" ? job.tokenUsage : undefined) || wo.tokenUsage || job?.tokenUsage;
+    if (usage) {
+      const { totalTokens = 0, inputTokens = 0, cachedInputTokens = 0, outputTokens = 0, reasoningOutputTokens = 0 } = usage;
+      out.push(`- **Token Usage**: total=${totalTokens} (input=${inputTokens}, cached=${cachedInputTokens}, output=${outputTokens}, reasoning=${reasoningOutputTokens})`);
+    }
     if (wo.goal) out.push("", "### Goal", wo.goal);
     if (wo.scopeFiles.length) out.push("", "### Allowed Scope", ...wo.scopeFiles.map((s) => `- \`${s}\``));
     if (wo.constraints.length) out.push("", "### Constraints", ...wo.constraints.map((c) => `- ${c}`));
@@ -82,11 +105,59 @@ export class WorkOrderStore {
   }
 
   async readState() {
-    const raw = await readJSON(this.file, { nextSeq: 1, orders: [] });
+    const raw = await readJSON(this.file, { nextSeq: 1, orders: [], threadOwners: {} });
+    const rawOwners = raw?.threadOwners && typeof raw.threadOwners === "object" && !Array.isArray(raw.threadOwners)
+      ? raw.threadOwners
+      : {};
+    const threadOwners = {};
+    for (const [tid, woId] of Object.entries(rawOwners)) {
+      if (typeof tid === "string" && tid.trim() && typeof woId === "string" && woId.trim()) {
+        threadOwners[tid.trim()] = woId.trim();
+      }
+    }
     return {
       nextSeq: Number.isSafeInteger(raw?.nextSeq) && raw.nextSeq >= 1 ? raw.nextSeq : 1,
       orders: Array.isArray(raw?.orders) ? raw.orders : [],
+      threadOwners,
     };
+  }
+
+  async getThreadOwners() {
+    const state = await this.readState();
+    const activeIds = new Set(state.orders.filter((o) => o.status !== "cancelled").map((o) => o.id));
+    const cleaned = {};
+    for (const [tid, woId] of Object.entries(state.threadOwners)) {
+      if (activeIds.has(woId)) cleaned[tid] = woId;
+    }
+    return cleaned;
+  }
+
+  async setThreadOwner(threadId, workOrderId) {
+    const tid = String(threadId || "").trim();
+    const woId = String(workOrderId || "").trim();
+    if (!tid || !woId) throw new Error("Missing threadId or workOrderId");
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const target = state.orders.find((o) => o.id === woId);
+      if (!target) throw new Error(`Work order not found: ${woId}`);
+      if (target.status === "cancelled") throw new Error(`已取消工单 ${woId} 不能占用被控对话`);
+      state.threadOwners[tid] = woId;
+      await atomicJSON(this.file, state);
+      return { ...state.threadOwners };
+    });
+  }
+
+  async clearThreadOwner(threadId, onlyIfWorkOrderId) {
+    const tid = String(threadId || "").trim();
+    if (!tid) return {};
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      if (!onlyIfWorkOrderId || state.threadOwners[tid] === onlyIfWorkOrderId) {
+        delete state.threadOwners[tid];
+        await atomicJSON(this.file, state);
+      }
+      return { ...state.threadOwners };
+    });
   }
 
   async list({ sessionId, scope = "all", status } = {}) {
@@ -178,6 +249,7 @@ export class WorkOrderStore {
       for (const k of editable) {
         if (edits[k] !== undefined) merged[k] = edits[k];
       }
+      if (merged.resumeLocalThreadId === "") delete merged.resumeLocalThreadId;
       if (edits.scopeFiles !== undefined) merged.scopeFiles = cleanList(edits.scopeFiles);
       if (edits.constraints !== undefined) merged.constraints = cleanList(edits.constraints);
       if (edits.verification !== undefined) merged.verification = cleanList(edits.verification);
@@ -243,6 +315,7 @@ export class WorkOrderStore {
         for (const k of editableDraftFields) {
           if (changes[k] !== undefined) next[k] = changes[k];
         }
+        if (next.resumeLocalThreadId === "") delete next.resumeLocalThreadId;
         if (changes.scopeFiles !== undefined) next.scopeFiles = cleanList(changes.scopeFiles);
         if (changes.constraints !== undefined) next.constraints = cleanList(changes.constraints);
         if (changes.verification !== undefined) next.verification = cleanList(changes.verification);
@@ -252,6 +325,11 @@ export class WorkOrderStore {
       if (changes.status !== undefined) {
         next.status = changes.status;
         if (["approved", "cancelled"].includes(changes.status)) next.closedAt = next.updatedAt;
+        if (changes.status === "cancelled") {
+          for (const [tid, woId] of Object.entries(state.threadOwners)) {
+            if (woId === id) delete state.threadOwners[tid];
+          }
+        }
       }
 
       const parsed = WorkOrderSchema.parse(next);
@@ -261,11 +339,27 @@ export class WorkOrderStore {
     });
   }
 
-  async syncFromJob(job) {
-    if (!job?.workOrderId) return null;
+  async delete(id, { sessionId } = {}) {
     return withLock(this.file, async () => {
       const state = await this.readState();
-      const idx = state.orders.findIndex((o) => o.id === job.workOrderId);
+      const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
+      if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
+      const [removed] = state.orders.splice(idx, 1);
+      for (const [tid, woId] of Object.entries(state.threadOwners)) {
+        if (woId === id) delete state.threadOwners[tid];
+      }
+      await atomicJSON(this.file, state);
+      return removed;
+    });
+  }
+
+  async syncFromJob(job, { preserveUpdatedAt = false } = {}) {
+    if (!job?.workOrderId && !job?.jobId) return null;
+    return withLock(this.file, async () => {
+      const state = await this.readState();
+      const idx = job.workOrderId
+        ? state.orders.findIndex((o) => o.id === job.workOrderId)
+        : state.orders.findIndex((o) => o.jobId === job.jobId);
       if (idx < 0) return null;
       const cur = state.orders[idx];
       let nextStatus = cur.status;
@@ -274,12 +368,16 @@ export class WorkOrderStore {
       } else if (["dispatched", "rework"].includes(cur.status)) {
         nextStatus = "reviewing";
       }
-      if (nextStatus === cur.status && cur.jobId === job.jobId) return cur;
+      const nextUsage = job.tokenUsage ? TokenUsageSchema.parse(job.tokenUsage) : cur.tokenUsage;
+      const statusOrLinkChanged = nextStatus !== cur.status || cur.jobId !== job.jobId;
+      const hasUsageChange = Boolean(job.tokenUsage && usageDiffers(cur.tokenUsage, nextUsage));
+      if (!statusOrLinkChanged && !hasUsageChange) return cur;
       const updated = WorkOrderSchema.parse({
         ...cur,
         jobId: job.jobId,
         status: nextStatus,
-        updatedAt: now(),
+        ...(nextUsage ? { tokenUsage: nextUsage } : {}),
+        updatedAt: preserveUpdatedAt && !statusOrLinkChanged ? cur.updatedAt : now(),
       });
       state.orders[idx] = updated;
       await atomicJSON(this.file, state);

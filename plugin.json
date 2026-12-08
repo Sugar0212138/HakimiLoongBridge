@@ -1,8 +1,8 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "0.2.2",
-  "description": "Bidirectional Antigravity <-> Codex collaboration with dual-engine fallback, local Codex history reader, git worktree isolation, blackboard, and sidebar monitor.",
+  "version": "0.3.0",
+  "description": "Bidirectional Antigravity <-> Codex collaboration with dual-engine fallback, local Codex history reader, git worktree isolation, blackboard, token usage telemetry, and floating Electron HUD.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Codex Bridge 侧边栏，查看本地 Codex 历史与版本健康状态",

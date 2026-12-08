@@ -2,16 +2,56 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { enforceSandbox, HOP_ENV_VAR, BRIDGE_CALLER_ENV_VAR, LIMITS, JobDetailSchema } from "../shared/schemas.mjs";
-import { probe, childEnvironment } from "./capabilities.mjs";
+import { applyProxyEnv, probe, childEnvironment } from "./capabilities.mjs";
 import { now, findJob, assertThreadFree } from "./storage.mjs";
 import { resolveSession } from "./board-store.mjs";
 import { createWorktree } from "./worktree.mjs";
 import { AppServer } from "./engine-appserver.mjs";
 import { runExec } from "./engine-exec.mjs";
 import { FrictionStore } from "./friction-store.mjs";
+import { readRolloutTokenUsage } from "./local-sessions.mjs";
+import { TurnControl } from "./turn-control.mjs";
+import { ThreadLeaseStore } from "./thread-leases.mjs";
 
 const boardScript = fileURLToPath(new URL("./board-mcp.mjs", import.meta.url));
 const reverseScript = fileURLToPath(new URL("./agy-server.mjs", import.meta.url));
+const usageCounters = ["inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"];
+function subtractUsage(current, base) {
+  if (!current) return undefined;
+  if (!base) return current;
+  return {
+    ...current,
+    inputTokens: Math.max(0, (current.inputTokens || 0) - (base.inputTokens || 0)),
+    cachedInputTokens: Math.max(0, (current.cachedInputTokens || 0) - (base.cachedInputTokens || 0)),
+    cacheWriteInputTokens: Math.max(0, (current.cacheWriteInputTokens || 0) - (base.cacheWriteInputTokens || 0)),
+    outputTokens: Math.max(0, (current.outputTokens || 0) - (base.outputTokens || 0)),
+    reasoningOutputTokens: Math.max(0, (current.reasoningOutputTokens || 0) - (base.reasoningOutputTokens || 0)),
+    totalTokens: Math.max(0, (current.totalTokens || 0) - (base.totalTokens || 0)),
+  };
+}
+function ensureLegacyTurns(job) {
+  if (Array.isArray(job.turns) && job.turns.length) return job.turns;
+  const legacy = [];
+  const prompts = Array.isArray(job.prompts) ? job.prompts : [];
+  for (let i = 0; i < prompts.length; i++) {
+    const p = prompts[i];
+    const isLast = i === prompts.length - 1;
+    legacy.push({
+      round: p.whipCount ?? i,
+      prompt: p.text,
+      startedAt: p.ts || job.startedAt,
+      ...(isLast && job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+      status: isLast ? job.status : "completed",
+      ...(isLast && job.lastResponse ? { response: job.lastResponse } : {}),
+      ...(isLast && job.critiqueExcerpt ? { critiqueExcerpt: job.critiqueExcerpt } : {}),
+      ...(isLast && job.error ? { error: job.error } : {}),
+      eventCount: isLast ? (job.eventCount || 0) : 0,
+      ...(isLast && job.tokenUsage ? { tokenUsage: job.tokenUsage } : {}),
+    });
+  }
+  job.turns = legacy;
+  return job.turns;
+}
 export function critiqueExcerpt(text) {
   return /^##[ \t]+(?:Plan Critique & Risks|Critique)[ \t]*\r?\n([\s\S]*?)(?=\r?\n#{1,2}[ \t]+|(?![\s\S]))/im.exec(text)?.[1].trim() || undefined;
 }
@@ -20,6 +60,10 @@ export class EngineManager {
     this.store = store; this.options = options;
     this.friction = options.friction || new FrictionStore(store.dir);
     this.app = options.app || new AppServer(options);
+    this.ownerInstanceId = options.ownerInstanceId || randomUUID();
+    this.turnControl = options.turnControl ?? new TurnControl(store.dir, this.ownerInstanceId);
+    this.threadLeases = options.threadLeases ?? new ThreadLeaseStore(store.dir);
+    this.reservations = new Set();
     this.live = new Map(); this.state = "idle"; this.driver = "none";
     this.app.on?.("lost", e => {
       if (this.driver === "app-server") { this.state = "error"; this.lastError = e.message; }
@@ -30,22 +74,37 @@ export class EngineManager {
     return { configuredMode: mode, activeDriver: this.driver, state: this.state, runningJobs, pid: this.app.child?.pid,
       fallbackReason: this.fallbackReason, lastError: this.lastError };
   }
+  startTurnControl() {
+    if (this.turnControlStarted) return;
+    this.turnControl.start(req => this.handleAbortRequest(req));
+    this.turnControlStarted = true;
+  }
+  async stopTurns(reason) {
+    if (this.reservations.size) await Promise.allSettled([...this.reservations].map(reservation => reservation.ready));
+    this.turnControl.stop();
+    this.turnControlStarted = false;
+    const entries = [...this.live.values()];
+    for (const entry of entries) entry.controller.abort(new Error(reason));
+    if (entries.length) await Promise.allSettled(entries.map(entry => entry.done));
+    this.app.stop?.();
+  }
+  dispose() {
+    return this.stopTurns("Bridge transport closed");
+  }
   async control(action) {
     if (action === "stop") {
-      const entries = [...this.live.values()];
-      for (const entry of entries) entry.controller.abort(new Error("Engine stopped by overseer"));
-      await Promise.all(entries.map(entry => entry.done));
+      await this.stopTurns("Engine stopped by overseer");
     } else if (this.live.size && action !== "connect") throw new Error("Wait for or abort active turns before switching engines");
-    if (action === "stop" || action === "reconnect" || action === "switch_exec") this.app.stop();
+    if (action === "reconnect" || action === "switch_exec") this.app.stop();
     this.fallbackReason = undefined; this.lastError = undefined;
     if (action === "stop") { this.driver = "none"; this.state = "idle"; return; }
     if (action.startsWith("switch_")) await this.store.updateSettings({ engineMode: action === "switch_exec" ? "exec" : "app-server" });
-    const { engineMode } = await this.store.settings();
+    const { engineMode, proxyUrl } = await this.store.settings();
     const cap = await this.cap(action === "reconnect");
     this.state = "starting";
     try {
       if (engineMode !== "exec") {
-        try { await this.app.connect(cap); this.driver = "app-server"; this.state = "ready"; return; }
+        try { await this.app.connect(cap, applyProxyEnv(this.options.env || process.env, proxyUrl)); this.driver = "app-server"; this.state = "ready"; return; }
         catch (e) { if (engineMode === "app-server") throw e; this.fallbackReason = e.message; }
       }
       if (!cap.flags.exec) throw new Error("Codex exec unavailable");
@@ -63,30 +122,108 @@ export class EngineManager {
       driver: mode === "exec" ? "exec" : "app-server", model: args.model ?? settings.model,
       sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded, reasoningEffort: args.reasoning_effort || settings.reasoningEffort,
       threadId, resumedFromLocalThreadId: threadId, updatedAt: stamp, startedAt: stamp,
-      events: [], prompts: [], whipCount: 0, eventCount: 0, status: "running", ownerPid: process.pid,
+      events: [], prompts: [], turns: [], whipCount: 0, eventCount: 0, status: "running", ownerPid: process.pid, ownerInstanceId: this.ownerInstanceId,
       preferWorktree: args.worktree ?? true, requireCritique: args.require_critique ?? true,
       developerInstructions: args.developer_instructions };
     if (job.sessionId && args.enable_board !== false) job.boardConfig = { command: process.execPath,
       args: [boardScript, "--data-dir", this.store.dir, "--session", job.sessionId, "--agent", job.agentName] };
     this.addPrompt(job, args.prompt);
-    await this.store.mutateJobs(jobs => {
-      assertThreadFree(jobs, threadId);
-      jobs.unshift(job);
-      // Retain any managed worktree until explicitly cleaned up.
-      for (let i = jobs.length - 1; i >= LIMITS.maxHistoryJobs; i--)
-        if (jobs[i].status !== "running" && !jobs[i].worktreePath) jobs.splice(i, 1);
+    job.turns.push({ round: 0, prompt: args.prompt.slice(0, LIMITS.maxStoredPromptChars), startedAt: stamp, status: "running", eventCount: 0 });
+    return this.reserve(job.jobId, async () => {
+      return this.store.mutateJobs(async jobs => {
+        assertThreadFree(jobs, threadId);
+        if (threadId) {
+          await this.threadLeases.acquire({
+            threadId,
+            kind: "bridge_job",
+            ownerPid: process.pid,
+            ownerInstanceId: this.ownerInstanceId,
+            jobId: job.jobId,
+            cwd: job.cwd,
+            label: job.title,
+          });
+        }
+        jobs.unshift(job);
+        // Retain any managed worktree until explicitly cleaned up.
+        for (let i = jobs.length - 1; i >= LIMITS.maxHistoryJobs; i--)
+          if (jobs[i].status !== "running" && !jobs[i].worktreePath) jobs.splice(i, 1);
+        return job;
+      });
+    }, args.prompt, args.wait_seconds, settings, async () => {
+      if (job.workOrderId) {
+        try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
+      }
+      if (grant.downgraded) {
+        await this.friction.recordSafe({
+          source: "auto",
+          category: "sandbox_downgrade",
+          severity: "medium",
+          phase: "dispatch",
+          summary: `请求沙箱 ${grant.requested} 被上限 ${grant.ceiling} 自动降级为 ${grant.sandbox}`,
+          suggestion: "如确需写入权限，请在侧边栏设置中调高沙箱上限，或在工单草稿中放行。",
+          jobId: job.jobId,
+          workOrderId: job.workOrderId,
+          sessionId: job.sessionId,
+          driver: job.driver,
+          sandbox: job.sandbox,
+          cwd: job.cwd,
+        });
+      }
     });
-    if (job.workOrderId) {
-      try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
-    }
-    if (grant.downgraded) {
+  }
+  async whip(args) {
+    childEnvironment("antigravity", this.options.env);
+    const id = args.session_id !== undefined ? resolveSession(args.session_id) : undefined;
+    const settings = await this.store.settings();
+    return this.reserve(args.job_id, () => this.store.mutateJobs(async jobs => {
+      const j = findJob(jobs, args.job_id, id);
+      if (j.status === "running") throw new Error("Job already has a running turn");
+      if (!j.threadId) throw new Error("No resumable thread");
+      assertThreadFree(jobs, j.threadId, j.jobId);
+      await this.threadLeases.acquire({
+        threadId: j.threadId,
+        kind: "bridge_job",
+        ownerPid: process.pid,
+        ownerInstanceId: this.ownerInstanceId,
+        jobId: j.jobId,
+        cwd: j.executionCwd || j.cwd,
+        label: j.title,
+        excludeJobId: j.jobId,
+      });
+      // A previous process may have exited between terminal commit and
+      // signal publication. Restore that round before advancing whipCount.
+      await this.store.ensureSignal(j);
+      ensureLegacyTurns(j);
+      const grant = enforceSandbox(args.sandbox ?? j.sandbox, settings.sandbox);
+      const stamp = now();
+      Object.assign(j, { whipCount: j.whipCount + 1, sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded,
+        model: args.model ?? j.model, reasoningEffort: args.reasoning_effort || j.reasoningEffort,
+        ownerPid: process.pid, ownerInstanceId: this.ownerInstanceId, status: "running", updatedAt: stamp });
+      for (const key of ["finishedAt","error","indeterminateMutation","critiqueExcerpt","lastResponse"]) delete j[key];
+      this.addPrompt(j, args.prompt);
+      j.turns.push({
+        round: j.whipCount,
+        prompt: args.prompt.slice(0, LIMITS.maxStoredPromptChars),
+        startedAt: stamp,
+        status: "running",
+        eventCount: 0,
+      });
+      j.turns = j.turns.slice(-LIMITS.maxPromptsPerJob);
+      return j;
+    }), args.prompt, args.wait_seconds, settings, async job => {
+      if (job.workOrderId) {
+        try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
+      }
       await this.friction.recordSafe({
         source: "auto",
-        category: "sandbox_downgrade",
-        severity: "medium",
-        phase: "dispatch",
-        summary: `请求沙箱 ${grant.requested} 被上限 ${grant.ceiling} 自动降级为 ${grant.sandbox}`,
-        suggestion: "如确需写入权限，请在侧边栏设置中调高沙箱上限，或在工单草稿中放行。",
+        category: "rework_whip",
+        severity: job.whipCount >= 2 ? "high" : "low",
+        phase: "review",
+        summary: `任务触发第 ${job.whipCount + 1} 轮追问返工 (whipCount=${job.whipCount})`,
+        detail: args.prompt.slice(0, 300),
+        suggestion: job.whipCount >= 2
+          ? "多次返工往往源于初次派单缺少验收边界或范围限制，建议把高频返工原因固化到工单约束或 SKILL 中。"
+          : "若此类返工重复出现，可将明确验证要求前置到初始任务指令。",
         jobId: job.jobId,
         workOrderId: job.workOrderId,
         sessionId: job.sessionId,
@@ -94,61 +231,34 @@ export class EngineManager {
         sandbox: job.sandbox,
         cwd: job.cwd,
       });
-    }
-    return this.schedule(job, args.prompt, args.wait_seconds, settings);
-  }
-  async whip(args) {
-    childEnvironment("antigravity", this.options.env);
-    const id = resolveSession(args.session_id);
-    const settings = await this.store.settings();
-    const job = await this.store.mutateJobs(async jobs => {
-      const j = findJob(jobs, args.job_id, id);
-      if (j.status === "running") throw new Error("Job already has a running turn");
-      if (!j.threadId) throw new Error("No resumable thread");
-      assertThreadFree(jobs, j.threadId, j.jobId);
-      // A previous process may have exited between terminal commit and
-      // signal publication. Restore that round before advancing whipCount.
-      await this.store.ensureSignal(j);
-      const grant = enforceSandbox(args.sandbox ?? j.sandbox, settings.sandbox);
-      Object.assign(j, { whipCount: j.whipCount + 1, sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded,
-        model: args.model ?? j.model, reasoningEffort: args.reasoning_effort || j.reasoningEffort,
-        ownerPid: process.pid, status: "running", updatedAt: now() });
-      for (const key of ["finishedAt","error","indeterminateMutation","critiqueExcerpt","lastResponse"]) delete j[key];
-      this.addPrompt(j, args.prompt); return j;
     });
-    if (job.workOrderId) {
-      try { await this.options.workOrders?.syncFromJob(job); } catch { /* non-fatal; schedule must still run */ }
-    }
-    await this.friction.recordSafe({
-      source: "auto",
-      category: "rework_whip",
-      severity: job.whipCount >= 2 ? "high" : "low",
-      phase: "review",
-      summary: `任务触发第 ${job.whipCount + 1} 轮追问返工 (whipCount=${job.whipCount})`,
-      detail: args.prompt.slice(0, 300),
-      suggestion: job.whipCount >= 2
-        ? "多次返工往往源于初次派单缺少验收边界或范围限制，建议把高频返工原因固化到工单约束或 SKILL 中。"
-        : "若此类返工重复出现，可将明确验证要求前置到初始任务指令。",
-      jobId: job.jobId,
-      workOrderId: job.workOrderId,
-      sessionId: job.sessionId,
-      driver: job.driver,
-      sandbox: job.sandbox,
-      cwd: job.cwd,
-    });
-    return this.schedule(job, args.prompt, args.wait_seconds, settings);
   }
   addPrompt(job, prompt) {
     job.prompts.push({ ts: now(), whipCount: job.whipCount, text: prompt.slice(0, LIMITS.maxStoredPromptChars) });
     job.prompts = job.prompts.slice(-LIMITS.maxPromptsPerJob);
   }
-  async schedule(job, prompt, wait, settings) {
+  reserve(jobId, reserveJob, prompt, wait, settings, prepare) {
+    const reservation = { jobId, aborts: new Map() };
+    this.reservations.add(reservation);
+    reservation.ready = Promise.resolve().then(reserveJob)
+      .then(job => ({ result: this.schedule(job, prompt, wait, settings, prepare, reservation.aborts.get(job.whipCount)) }))
+      .finally(() => this.reservations.delete(reservation));
+    return reservation.ready.then(({ result }) => result);
+  }
+  async schedule(job, prompt, wait, settings, prepare, abortReason) {
+    this.startTurnControl();
     const controller = new AbortController();
-    const entry = { controller };
+    if (abortReason !== undefined) controller.abort(new Error(abortReason));
+    const entry = { controller, whipCount: job.whipCount };
     this.live.set(job.jobId, entry);
-    entry.done = this.execute(job, prompt, controller.signal).finally(() => this.live.delete(job.jobId));
+    const prepared = Promise.resolve().then(() => prepare?.(job));
+    entry.done = prepared.then(() => this.execute(job, prompt, controller.signal))
+      .finally(() => {
+        if (this.live.get(job.jobId) === entry) this.live.delete(job.jobId);
+      });
     entry.done.catch(e => { this.lastError = e.message; });
-    if (settings.autoOpenTerminal && this.options.openTerminal) {
+    await prepared;
+    if (!controller.signal.aborted && settings.autoOpenTerminal && this.options.openTerminal) {
       Promise.resolve()
         .then(() => this.options.openTerminal({ dataDir: this.store.dir, mode: settings.terminalMode, job }))
         .catch((err) => this.friction.recordSafe({
@@ -193,36 +303,184 @@ export class EngineManager {
     }
     return latest;
   }
-  async abort(id, sessionId, reason = "Aborted by overseer") {
-    const job = findJob(await this.store.jobs(), id, sessionId);
-    if (job.status === "running") {
-      const entry = this.live.get(id);
-      if (!entry) throw new Error("This turn belongs to another bridge process");
-      entry.controller.abort(new Error(reason)); await entry.done;
+  async entryFor(job, reason) {
+    let entry = this.live.get(job.jobId);
+    if (entry?.whipCount === job.whipCount) return entry;
+    if (job.ownerInstanceId !== this.ownerInstanceId) return;
+    const matching = [...this.reservations].filter(reservation => reservation.jobId === job.jobId);
+    // The running job can be visible before its writer has returned from the commit.
+    for (const reservation of matching) {
+      if (!reservation.aborts.has(job.whipCount)) reservation.aborts.set(job.whipCount, reason);
     }
-    return JobDetailSchema.parse(findJob(await this.store.jobs(), id));
+    await Promise.allSettled(matching.map(reservation => reservation.ready));
+    entry = this.live.get(job.jobId);
+    return entry?.whipCount === job.whipCount ? entry : undefined;
+  }
+  async handleAbortRequest(req) {
+    const find = async () => (await this.store.jobs()).find(job => job.jobId === req.jobId);
+    const classify = job => {
+      if (!job) return { status: "already_finished" };
+      if (job.whipCount !== req.whipCount) return { status: "stale_round", message: "The job has advanced to a different turn" };
+      if (job.status !== "running") return { status: "already_finished" };
+      if (job.ownerInstanceId !== this.ownerInstanceId) return { status: "rejected", message: "This bridge no longer owns the turn" };
+    };
+    const job = await find();
+    const result = classify(job);
+    if (result) return result;
+    const entry = await this.entryFor(job, req.reason);
+    if (!entry) return classify(await find()) ?? { status: "rejected", message: "Owning bridge has no active controller for this turn" };
+    entry.controller.abort(new Error(req.reason));
+    let timer;
+    try {
+      return await Promise.race([
+        entry.done.then(() => ({ status: "aborted" })),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ status: "pending" }), 250).unref(); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+  async abort(id, sessionId, reason = "Aborted by overseer") {
+    const latest = async () => findJob(await this.store.jobs(), id, sessionId);
+    const job = await latest();
+    if (job.status !== "running") return JobDetailSchema.parse(job);
+    const entry = await this.entryFor(job, reason);
+    if (entry) {
+      entry.controller.abort(new Error(reason));
+      await entry.done;
+    } else if (!job.ownerInstanceId) {
+      throw new Error("This turn belongs to a legacy bridge process without an owner instance ID");
+    } else if (job.ownerInstanceId === this.ownerInstanceId) {
+      const current = await latest();
+      if (current.status === "running" && current.whipCount === job.whipCount) {
+        throw new Error("Owning bridge has no active controller for this turn");
+      }
+      return JobDetailSchema.parse(current);
+    } else {
+      const ack = await this.turnControl.requestAbort({
+        ownerInstanceId: job.ownerInstanceId, ownerPid: job.ownerPid, jobId: id, whipCount: job.whipCount, reason,
+      });
+      if (!["aborted", "already_finished", "pending"].includes(ack.status)) {
+        throw new Error(`Unable to abort turn (${ack.status}): ${ack.message || "Owning bridge rejected the request"}`);
+      }
+    }
+    return JobDetailSchema.parse(await latest());
+  }
+  async steer(jobId, prompt, sessionId) {
+    const job = findJob(await this.store.jobs(), jobId, sessionId);
+    if (job.status !== "running") return { steered: false, reason: "Job is not running" };
+    if (!this.live.has(jobId) || job.driver !== "app-server" || typeof this.app?.steer !== "function") {
+      return { steered: false, reason: "Native turn/steer is only available on a local app-server turn" };
+    }
+    const res = await this.app.steer(jobId, prompt);
+    if (res.steered) {
+      const event = { ts: now(), type: "system", text: `已通过 Codex 原生 turn/steer 无中断注入引导：${String(prompt).trim().slice(0, 140)}` };
+      await this.store.mutateJobs((jobs) => {
+        const current = jobs.find((j) => j.jobId === jobId);
+        if (!current) return;
+        current.events.push(event);
+        current.events = current.events.slice(-LIMITS.maxEventsPerJob);
+        current.eventCount = (current.eventCount || 0) + 1;
+        current.lastEventText = event.text;
+        current.updatedAt = event.ts;
+      }).catch(() => {});
+    }
+    return res;
+  }
+  async compactThread({ threadId, cwd, sandbox = "read-only", jobId } = {}) {
+    if (!threadId) throw new Error("缺少可压缩的 Codex threadId");
+    const jobs = await this.store.jobs();
+    const busy = jobs.find((j) => j.threadId === threadId && j.status === "running");
+    if (busy) throw new Error("该线程当前有正在运行的任务，请等待完成或停止后再压缩");
+    const conflict = await this.threadLeases.findConflict(threadId);
+    if (conflict) throw new Error(formatLeaseConflict(conflict));
+    const cap = await this.cap();
+    const liveSettings = await this.store.settings().catch(() => null);
+    const baseEnv = applyProxyEnv(this.options.env || process.env, liveSettings?.proxyUrl);
+    const res = await this.app.compactThread({
+      threadId,
+      cwd: cwd || process.cwd(),
+      sandbox,
+      cap,
+      env: baseEnv,
+      dir: this.store.dir,
+      platform: this.options.platform,
+    });
+    if (jobId) {
+      const event = { ts: now(), type: "system", text: "已完成 Codex 原生上下文压缩 (thread/compact/start)" };
+      await this.store.mutateJobs((all) => {
+        const current = all.find((j) => j.jobId === jobId);
+        if (!current) return;
+        current.events.push(event);
+        current.events = current.events.slice(-LIMITS.maxEventsPerJob);
+        current.eventCount = (current.eventCount || 0) + 1;
+        current.lastEventText = event.text;
+        current.updatedAt = event.ts;
+      }).catch(() => {});
+    }
+    return res;
+  }
+  async askBtw({ threadId, prompt, cwd, model, effort } = {}) {
+    const cap = await this.cap();
+    const liveSettings = await this.store.settings().catch(() => null);
+    const baseEnv = applyProxyEnv(this.options.env || process.env, liveSettings?.proxyUrl);
+    return this.app.askBtw({
+      threadId,
+      prompt,
+      cwd: cwd || process.cwd(),
+      model: model !== undefined ? model : (liveSettings?.model || undefined),
+      effort: effort || "medium",
+      cap,
+      env: baseEnv,
+      dir: this.store.dir,
+      platform: this.options.platform,
+    });
   }
   async execute(job, prompt, signal) {
     const originalThread = job.threadId;
+    const baseline = job.whipCount > 0 ? job.tokenUsage : undefined;
+    let tokenUsage, pendingUsage;
     let submitted = false, changes, unloadWarning;
     const buffer = [];
-    let count = 0, flushing = Promise.resolve(), timer;
+    let count = 0, roundEvents = 0, flushing = Promise.resolve(), timer;
     const flush = () => {
-      if (!count) return;
-      const batch = buffer.splice(0), n = count;
+      if (!count && !pendingUsage) return;
+      const batch = buffer.splice(0), n = count, usage = pendingUsage;
       count = 0;
+      pendingUsage = undefined;
       flushing = flushing.then(() => this.store.updateTurn(job, j => {
-        j.events = [...j.events, ...batch].slice(-LIMITS.maxEventsPerJob); j.eventCount += n;
-        j.lastEventText = batch.at(-1).text; j.updatedAt = now();
+        if (n) {
+          j.events = [...j.events, ...batch].slice(-LIMITS.maxEventsPerJob); j.eventCount += n;
+          j.lastEventText = batch.at(-1).text;
+        }
+        if (usage) j.tokenUsage = usage;
+        if (Array.isArray(j.turns)) {
+          const turn = j.turns.find(t => t.round === j.whipCount);
+          if (turn) {
+            if (n) turn.eventCount = (turn.eventCount || 0) + n;
+            if (usage) turn.tokenUsage = subtractUsage(usage, baseline);
+          }
+        }
+        j.updatedAt = now();
       }));
       flushing.catch(() => {});
+    };
+    const scheduleFlush = () => {
+      timer ??= setTimeout(() => { timer = undefined; flush(); }, 150).unref();
     };
     const onEvent = (type, value) => {
       const text = String(value).slice(0, 4000);
       if (type === "system" && /did not confirm thread unload/i.test(text)) unloadWarning = text;
-      buffer.push({ type, text, ts: now() }); count++;
+      buffer.push({ type, text, ts: now() }); count++; roundEvents++;
       if (buffer.length > LIMITS.maxEventsPerJob) buffer.shift();
-      timer ??= setTimeout(() => { timer = undefined; flush(); }, 150);
+      scheduleFlush();
+    };
+    const onUsage = usage => {
+      tokenUsage = usage;
+      if (job.driver === "exec" && baseline) {
+        tokenUsage = { ...usage, lastInputTokens: usage.inputTokens, lastOutputTokens: usage.outputTokens, lastTotalTokens: usage.totalTokens };
+        for (const key of usageCounters) tokenUsage[key] += baseline[key] ?? 0;
+      }
+      pendingUsage = tokenUsage;
+      scheduleFlush();
     };
     const save = async data => {
       await this.store.updateTurn(job, (j, jobs) => {
@@ -231,6 +489,7 @@ export class EngineManager {
       Object.assign(job, data);
     };
     try {
+      signal.throwIfAborted();
       if (job.sandbox === "workspace-write" && job.preferWorktree && !job.worktreePath) {
         const tree = await (this.options.createWorktree || createWorktree)(this.store.dir, job);
         if (tree) {
@@ -253,15 +512,27 @@ export class EngineManager {
         }
       }
       const cap = await this.cap();
-      const inherited = childEnvironment("antigravity", this.options.env);
+      const liveSettings = await this.store.settings().catch(() => null);
+      const baseEnv = applyProxyEnv(this.options.env || process.env, liveSettings?.proxyUrl);
+      const inherited = childEnvironment("antigravity", baseEnv);
       // Codex stdio MCP servers filter their inherited environment. Pin these
       // two values on the reverse server itself so the hop survives that filter.
       const mcpServers = { antigravity: { command: process.execPath, args: [reverseScript, "--data-dir", this.store.dir],
         env: { [HOP_ENV_VAR]: inherited[HOP_ENV_VAR], [BRIDGE_CALLER_ENV_VAR]: inherited[BRIDGE_CALLER_ENV_VAR] } } };
       if (job.boardConfig) mcpServers.bridge_board = job.boardConfig;
-      const ctx = { ...this.options, cap, signal, dir: this.store.dir, mcpServers, onEvent, onSubmitted: v => { submitted = v; },
+      const ctx = { ...this.options, env: baseEnv, cap, signal, dir: this.store.dir, mcpServers, onEvent, onUsage, onSubmitted: v => { submitted = v; },
         onThread: async id => {
           if (typeof id !== "string" || !id || (originalThread && id !== originalThread)) throw new Error("Unexpected thread id");
+          await this.threadLeases.acquire({
+            threadId: id,
+            kind: "bridge_job",
+            ownerPid: process.pid,
+            ownerInstanceId: this.ownerInstanceId,
+            jobId: job.jobId,
+            cwd: job.executionCwd || job.cwd,
+            label: job.title,
+            excludeJobId: job.jobId,
+          });
           await save({ threadId: id });
           if (job.driver === "app-server") this.state = "ready";
         } };
@@ -351,9 +622,32 @@ export class EngineManager {
       });
     }
     clearTimeout(timer); flush(); await flushing;
+    if (!tokenUsage && job.threadId) {
+      try {
+        const rollout = await readRolloutTokenUsage(job.threadId, this.options.home);
+        if (rollout) {
+          const previousUpdate = Date.parse(baseline?.updatedAt);
+          const rolloutUpdate = Date.parse(rollout.updatedAt);
+          if (!Number.isFinite(previousUpdate) || !Number.isFinite(rolloutUpdate) || rolloutUpdate >= previousUpdate) tokenUsage = rollout;
+        }
+      } catch { /* Rollout telemetry is best-effort. */ }
+    }
+    if (tokenUsage) changes.tokenUsage = tokenUsage;
+    changes.turnEventCount = roundEvents;
+    if (tokenUsage) changes.turnTokenUsage = subtractUsage(tokenUsage, baseline);
     await this.store.finish(job, changes);
+    await this.threadLeases.release({ jobId: job.jobId }).catch(() => {});
     if (job.workOrderId) {
       try { await this.options.workOrders?.syncFromJob({ ...job, ...changes }); } catch { /* non-fatal */ }
+    }
+  }
+
+  async archiveThread(threadId) {
+    if (!threadId) return { ok: false, reason: "missing_thread_id" };
+    try {
+      return await this.app.archiveThread(threadId);
+    } catch (e) {
+      return { ok: false, reason: e.message };
     }
   }
 }

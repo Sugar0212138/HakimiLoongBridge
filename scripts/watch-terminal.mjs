@@ -4,8 +4,9 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { buildResumeArgs, cleanTerminalEnv, TerminalSpecSchema } from "../src/backend/terminal-launcher.mjs";
+import { buildNewSessionArgs, buildResumeArgs, cleanTerminalEnv, TerminalSpecSchema } from "../src/backend/terminal-launcher.mjs";
 import { isMain, ownerExited, Storage } from "../src/backend/storage.mjs";
+import { ThreadLeaseStore } from "../src/backend/thread-leases.mjs";
 
 const kindColor = { cmd: 36, patch: 32, tool: 35, search: 34, reasoning: 2, sandbox: 33, error: 31, system: 2 };
 const plainText = value => String(value ?? "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
@@ -42,18 +43,14 @@ export async function watchTerminal(spec, {
     return code;
   };
   const store = new Storage(spec.dataDir);
+  const leases = new ThreadLeaseStore(spec.dataDir);
 
-  async function resume(threadId, cwd, sandbox) {
-    if (!useTTY) return fail("codex resume requires terminal input and output (TTY).");
-    if (!spec.codex) return fail(spec.resumeError || "codex resume is unavailable. Check bridge_health.");
-    // Recheck the whole store because a whip or another job may have acquired
-    // the thread while this window was displaying the previous round.
-    if ((await store.jobs()).some(job => job.threadId === threadId && job.status === "running")) {
-      return fail("This thread has a running bridge turn. Open the terminal again after it finishes.");
-    }
+  async function runNewSession(cwd, sandbox) {
+    if (!useTTY) return fail("codex interactive mode requires terminal input and output (TTY).");
+    if (!spec.codex) return fail(spec.resumeError || "codex CLI is unavailable. Check bridge_health.");
     const { command, prefixArgs, flags } = spec.codex;
-    const args = buildResumeArgs({ threadId, cwd, sandbox }, flags);
-    print("\n正在打开 Codex CLI…", "1;36");
+    const args = buildNewSessionArgs({ cwd, sandbox }, flags);
+    print("\n正在该目录启动全新 Codex CLI…", "1;36");
     const result = spawnImpl(command, [...prefixArgs, ...args], {
       cwd, stdio: "inherit", shell: false, env: cleanTerminalEnv(env),
     });
@@ -63,12 +60,52 @@ export async function watchTerminal(spec, {
     return 0;
   }
 
+  async function resume(threadId, cwd, sandbox) {
+    if (!useTTY) return fail("codex resume requires terminal input and output (TTY).");
+    if (!spec.codex) return fail(spec.resumeError || "codex resume is unavailable. Check bridge_health.");
+    // Recheck the whole store because a whip or another job may have acquired
+    // the thread while this window was displaying the previous round.
+    if ((await store.jobs()).some(job => job.threadId === threadId && job.status === "running")) {
+      return fail("This thread has a running bridge turn. Open the terminal again after it finishes.");
+    }
+    let claimed;
+    try {
+      claimed = await leases.claim({
+        threadId,
+        leaseId: spec.leaseId || undefined,
+        kind: "terminal_tui",
+        ownerPid: process.pid,
+        cwd,
+        label: spec.title,
+      });
+    } catch (err) {
+      return fail(err.message);
+    }
+    const { command, prefixArgs, flags } = spec.codex;
+    const args = buildResumeArgs({ threadId, cwd, sandbox }, flags);
+    print("\n正在打开 Codex CLI…（已锁定该对话，防止其他窗口重复占用）", "1;36");
+    try {
+      const result = spawnImpl(command, [...prefixArgs, ...args], {
+        cwd, stdio: "inherit", shell: false, env: cleanTerminalEnv(env),
+      });
+      if (result.error) return await fail(result.error.message);
+      if (result.signal) return await fail(`Codex CLI stopped by ${result.signal}.`, result.signal === "SIGINT" ? 130 : 1);
+      if (result.status !== 0) return await fail(`Codex CLI exited with code ${result.status}.`, result.status ?? 1);
+      return 0;
+    } finally {
+      await leases.release({ threadId, leaseId: claimed.leaseId }).catch(() => {});
+    }
+  }
+
   try {
     if (output.isTTY) output.write(`\x1b]0;Codex Bridge · ${plainText(spec.title).replace(/[\n\t]/g, " ")}\x07`);
     print("Codex Bridge Standalone Terminal", 1);
     print(`任务 ${spec.title}\n目录 ${spec.cwd}`, 2);
     if (spec.mode === "tui-only" && !useTTY) return await fail("codex resume requires terminal input and output (TTY).");
-    if (!spec.jobId) return await resume(spec.threadId, spec.cwd, spec.sandbox);
+    if (!spec.jobId) {
+      if (spec.newSession) return await runNewSession(spec.cwd, spec.sandbox);
+      return await resume(spec.threadId, spec.cwd, spec.sandbox);
+    }
 
     let printedTotal = 0;
     let startedAt;

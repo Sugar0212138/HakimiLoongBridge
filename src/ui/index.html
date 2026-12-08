@@ -7,34 +7,198 @@
   <!--__APP_STYLES__-->
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Header -->
+  <!-- Compact Floating Pill Mode (Desktop HUD Collapsed State) -->
+  <div id="desktop-pill-bar" class="desktop-pill-bar" aria-label="Bridge Floating Status">
+    <div class="desktop-pill-grip">
+      <span id="pill-status-dot" class="status-dot" title="Bridge status"></span>
+      <span id="pill-status-text" class="desktop-pill-title truncate">Bridge 待命</span>
+      <span id="pill-draft-badge" class="badge badge-amber desktop-pill-chip" style="display:none" title="点击展开审核待审工单">0 待审</span>
+      <span id="pill-token-badge" class="badge badge-mono badge-quiet desktop-pill-chip" title="今日累计 Token 消耗">0 tok</span>
+    </div>
+    <div class="desktop-pill-actions">
+      <button id="btn-pill-pin" class="btn btn-icon btn-ghost desktop-btn" title="切换始终置顶 (Pin)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+      <button id="btn-pill-expand" class="btn btn-xs btn-primary desktop-btn" title="展开完整监控面板">展开</button>
+      <button id="btn-pill-tray" class="btn btn-icon btn-ghost desktop-btn" title="最小化到系统托盘">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+      </button>
+      <button id="btn-pill-close" class="btn btn-icon btn-ghost desktop-btn btn-close-win" title="关闭并退出浮窗">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Minimalist Native Studio Frontend (F2 toggles Studio <-> Classic) -->
+  <div id="studio-shell" class="studio-shell" aria-label="Bridge Studio"></div>
+
+  <div id="classic-shell" class="app-shell">
+    <!-- Single-Row Lean Header -->
     <header class="topbar">
       <div class="topbar-row">
         <div class="brand">
+          <span class="brand-mark" title="按住顶栏任意空白处即可自由拖拽">
+            <svg class="ico ico-brand" viewBox="0 0 24 24"><path d="M4 16c0-4.5 3.6-8 8-8s8 3.5 8 8"/><path d="M2 16h20"/><path d="M8 16v-3.5"/><path d="M16 16v-3.5"/><circle cx="12" cy="8" r="1.5" fill="currentColor" stroke="none"/></svg>
+          </span>
           <span id="engine-dot" class="status-dot" title="Engine status"></span>
-          <span class="brand-title">Codex Bridge</span>
+          <span class="brand-title">Bridge</span>
           <span id="preview-badge" class="badge badge-amber" style="display:none">Preview</span>
+          <span id="desktop-badge" style="display:none"></span>
+          <span id="pill-running" class="badge badge-sky" style="display:none">0 running</span>
+          <button id="pill-drafts" class="badge badge-amber" style="display:none; cursor:pointer" title="点击前往审查待审工单">0 待审</button>
+          <button id="pill-tokens" class="badge badge-mono badge-quiet" style="cursor:pointer" title="点击展开今日/累计与分模型 Token 消耗明细">0 tok</button>
+          <button id="pill-friction" class="badge badge-rose" style="display:none; cursor:pointer" title="点击查看派发与执行卡顿记录">0 卡顿</button>
         </div>
+        <div class="topbar-drag-spacer" title="按住此处自由拖拽窗口"></div>
         <div class="topbar-actions">
-          <button id="btn-toggle-settings" class="btn btn-xs" title="引擎与安全设置">设置</button>
-          <button id="btn-theme" class="btn btn-icon btn-ghost" title="切换浅色/深色">◐</button>
-          <button id="btn-refresh" class="btn btn-icon btn-ghost" title="刷新状态">↻</button>
+          <button id="btn-open-dispatch" class="btn btn-primary btn-xs btn-pill" title="直接在界面新建或续接 Codex 对话干活">
+            <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            <span>派活</span>
+          </button>
+          <button id="btn-switch-studio" class="btn btn-xs btn-ghost mono" title="切换到极简原生界面（快捷键 F2）">极简 F2</button>
+          <button id="btn-toggle-settings" class="btn btn-icon btn-ghost" title="引擎与安全设置">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+          </button>
+          <button id="btn-style" class="btn btn-icon btn-ghost" title="切换界面风格（Apple 轻盈 / Linear 石墨 / Vercel 极客）">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+          </button>
+          <button id="btn-theme" class="btn btn-icon btn-ghost" title="切换浅色 / 深色">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          </button>
+          <button id="btn-refresh" class="btn btn-icon btn-ghost" title="刷新状态">
+            <span class="refresh-glyph"><svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></span>
+          </button>
+          <span class="topbar-sep desktop-only-btn"></span>
+          <button id="btn-desktop-width" class="btn btn-icon btn-ghost desktop-only-btn" title="切换宽屏左右分栏 / 窄窗贴边">
+            <svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M9 3v18"/></svg>
+          </button>
+          <button id="btn-desktop-pin" class="btn btn-icon btn-ghost desktop-only-btn" title="切换始终置顶 (Always on Top)">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+          </button>
+          <button id="btn-desktop-collapse" class="btn btn-icon btn-ghost desktop-only-btn" title="折叠成可拖拽迷你悬浮条">
+            <svg class="ico" viewBox="0 0 24 24"><rect width="18" height="8" x="3" y="8" rx="4"/><circle cx="8" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button id="btn-desktop-tray" class="btn btn-icon btn-ghost desktop-only-btn" title="最小化到系统托盘">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+          </button>
+          <button id="btn-desktop-close" class="btn btn-icon btn-ghost desktop-only-btn btn-close-win" title="关闭并退出浮窗">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="refresh-bar" class="refresh-bar" aria-hidden="true"></div>
+    </header>
+
+    <!-- Collapsible Token Usage Drawer -->
+    <section id="token-drawer" class="token-drawer hidden" aria-label="Token Usage Summary"></section>
+
+    <!-- Collapsible Direct Dispatch Studio (New / Resume + Folder Picker + Single-Occupant Lock) -->
+    <section id="dispatch-drawer" class="dispatch-drawer hidden" aria-label="Direct Dispatch Studio">
+      <div class="row-between">
+        <div class="row" style="gap:8px">
+          <span class="card-title">派活工作台</span>
+          <div class="dispatch-mode-switch" role="tablist">
+            <button id="btn-disp-mode-new" class="dispatch-mode-btn active" type="button" data-disp-mode="new">新建对话</button>
+            <button id="btn-disp-mode-resume" class="dispatch-mode-btn" type="button" data-disp-mode="resume">续接已有 Resume</button>
+          </div>
+        </div>
+        <button id="btn-close-dispatch" class="btn btn-icon btn-ghost" title="收起派活工作台">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Working Folder Selector -->
+      <div class="dispatch-field">
+        <div class="row-between">
+          <label class="field-label" for="inp-dispatch-cwd" style="margin:0">干活文件夹（Codex 执行目录）</label>
+          <button id="btn-dispatch-filter-cwd" class="btn btn-xs btn-ghost" style="display:none" type="button">按此目录筛已有对话</button>
+        </div>
+        <div class="row" style="gap:6px">
+          <input id="inp-dispatch-cwd" class="input grow mono" placeholder="例如 D:\my-project" />
+          <button id="btn-dispatch-browse" class="btn btn-xs desktop-only-btn" type="button" title="打开系统文件夹选择框">浏览…</button>
+        </div>
+        <div id="dispatch-recent-cwds" class="row-wrap" style="margin-top:4px"></div>
+      </div>
+
+      <!-- Resume Thread Selector (shown in resume mode) -->
+      <div id="dispatch-resume-panel" class="dispatch-field hidden">
+        <div class="row-between">
+          <label class="field-label" style="margin:0">选择要续接的本地 Codex 对话（🔒 占用中不可重复占用）</label>
+          <div class="row" style="gap:5px">
+            <input id="inp-dispatch-thread-search" class="input input-compact" style="width:150px" placeholder="搜标题 / 目录 / ID" />
+            <button id="btn-dispatch-reload-threads" class="btn btn-icon btn-ghost" type="button" title="刷新本地对话列表">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="dispatch-thread-list" class="dispatch-thread-list"></div>
+        <div id="dispatch-selected-thread-info" class="muted mono"></div>
+      </div>
+
+      <!-- Prompt & Title -->
+      <div class="dispatch-grid">
+        <div class="full-span">
+          <label class="field-label" for="inp-dispatch-prompt">任务指令（若仅在终端手动交互，可留空）</label>
+          <textarea id="inp-dispatch-prompt" class="textarea" style="min-height:66px" placeholder="描述你想让 Codex 做的事（评审、改代码、跑测试）..."></textarea>
+        </div>
+        <div>
+          <label class="field-label" for="inp-dispatch-title">简短标题（可选）</label>
+          <input id="inp-dispatch-title" class="input input-compact" placeholder="留空自动从指令提取" />
+        </div>
+        <div>
+          <label class="field-label" for="sel-dispatch-sandbox">执行沙箱</label>
+          <select id="sel-dispatch-sandbox" class="select select-compact">
+            <option value="read-only">read-only (只读)</option>
+            <option value="workspace-write">workspace-write (可写)</option>
+            <option value="danger-full-access">danger-full-access (慎用)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="sel-dispatch-model">本次 Codex 模型（临时覆盖）</label>
+          <select id="sel-dispatch-model" class="select select-compact"></select>
+        </div>
+        <div>
+          <label class="field-label" for="sel-dispatch-effort">本次推理强度</label>
+          <select id="sel-dispatch-effort" class="select select-compact"></select>
+        </div>
+        <div class="full-span">
+          <label class="field-label" for="sel-dispatch-overseer">归属主控对话（连接新工单到指定对话）</label>
+          <select id="sel-dispatch-overseer" class="select select-compact"></select>
         </div>
       </div>
 
-      <div class="pill-strip">
-        <span id="pill-driver" class="badge badge-mono">driver: --</span>
-        <span id="pill-sandbox" class="badge">sandbox: read-only</span>
-        <span id="pill-health" class="badge">health: --</span>
-        <button id="pill-drafts" class="badge badge-amber" style="display:none; cursor:pointer" title="点击前往工单面板审核">0 待审工单</button>
-        <button id="pill-friction" class="badge badge-rose" style="display:none; cursor:pointer" title="点击查看派发与执行卡顿记录，便于后续优化">0 卡顿待优化</button>
-        <span id="pill-running" class="badge badge-sky" style="display:none">0 running</span>
+      <div class="row-wrap" style="gap:12px">
+        <label class="check-row"><input id="chk-dispatch-worktree" type="checkbox" checked /> 独立 Git Worktree 隔离（可写推荐）</label>
+        <label class="check-row"><input id="chk-dispatch-critique" type="checkbox" checked /> 要求方案质疑</label>
+        <label class="check-row"><input id="chk-dispatch-raise" type="checkbox" checked /> 超上限时自动放行沙箱</label>
       </div>
-    </header>
+
+      <div class="row-between" style="padding-top:4px; border-top:1px solid var(--border)">
+        <div class="row" style="gap:6px">
+          <button id="btn-dispatch-terminal" class="btn btn-xs" type="button" title="直接在该文件夹以独立终端打开 Codex TUI（若选了 Resume 则锁定该对话防重开）">在终端启动 Codex</button>
+          <button id="btn-dispatch-draft" class="btn btn-xs btn-ghost" type="button">存为草稿</button>
+        </div>
+        <button id="btn-dispatch-run" class="btn btn-primary btn-xs" type="button">立即派给 Codex</button>
+      </div>
+    </section>
 
     <!-- Collapsible Settings Drawer -->
     <section id="settings-drawer" class="settings-drawer hidden" aria-label="Settings">
+      <div class="full-span row-between" style="padding-bottom:8px; border-bottom:1px solid var(--border); gap:8px; flex-wrap:wrap">
+        <div class="row-wrap">
+          <span id="pill-sandbox" class="badge">sandbox: read-only</span>
+          <span id="pill-driver" class="badge badge-mono">driver: --</span>
+          <span id="pill-health" class="badge">health: --</span>
+        </div>
+        <div class="row" style="gap:6px">
+          <span class="muted" style="font-size:11.5px">界面风格</span>
+          <div class="dispatch-mode-switch" role="group" aria-label="UI Style Preset">
+            <button type="button" class="dispatch-mode-btn style-opt" data-ui-style="apple">Apple 轻盈</button>
+            <button type="button" class="dispatch-mode-btn style-opt" data-ui-style="linear">Linear 石墨</button>
+            <button type="button" class="dispatch-mode-btn style-opt" data-ui-style="vercel">Vercel 极客</button>
+          </div>
+        </div>
+      </div>
       <div>
         <label class="field-label" for="sel-sandbox">沙箱上限（默认只读）</label>
         <select id="sel-sandbox" class="select">
@@ -52,17 +216,27 @@
         </select>
       </div>
       <div>
-        <label class="field-label" for="sel-model">Codex 模型</label>
+        <label class="field-label" for="sel-model">Codex 默认模型</label>
         <select id="sel-model" class="select"></select>
       </div>
       <div>
-        <label class="field-label" for="sel-effort">推理强度</label>
+        <label class="field-label" for="sel-effort">Codex 推理强度</label>
         <select id="sel-effort" class="select">
           <option value="low">low</option>
           <option value="medium">medium</option>
           <option value="high">high</option>
           <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+          <option value="ultra">ultra</option>
         </select>
+      </div>
+      <div>
+        <label class="field-label" for="sel-ov-model">Antigravity 主控模型</label>
+        <select id="sel-ov-model" class="select"></select>
+      </div>
+      <div>
+        <label class="field-label" for="sel-ov-tier">主控推理强度 / 档位</label>
+        <select id="sel-ov-tier" class="select"></select>
       </div>
       <div class="full-span">
         <label class="field-label" for="sel-wo-mode">工单审批模式</label>
@@ -86,6 +260,14 @@
           <span>派活自动弹终端</span>
         </label>
       </div>
+      <div class="full-span">
+        <label class="field-label" for="inp-proxy-url">HTTP / HTTPS 代理（唤起 agy 与 codex 前自动注入 HTTP_PROXY / HTTPS_PROXY）</label>
+        <div class="row" style="gap:6px">
+          <input id="inp-proxy-url" class="input grow mono" placeholder="留空继承当前终端环境，例如 http://127.0.0.1:7890" />
+          <button id="btn-proxy-7890" class="btn btn-xs btn-ghost mono" type="button" title="一键填入 http://127.0.0.1:7890">127.0.0.1:7890</button>
+          <button id="btn-proxy-save" class="btn btn-xs" type="button">保存</button>
+        </div>
+      </div>
       <div class="full-span row-between">
         <div class="grow">
           <label class="field-label" for="sel-session">绑定会话 / 范围</label>
@@ -97,94 +279,118 @@
       </div>
     </section>
 
-    <!-- Segmented Tabs -->
+    <!-- Primary + Secondary Single-Row Navigation -->
     <nav class="tabs-wrap" aria-label="Main Sections">
-      <div class="tabs-list" role="tablist">
-        <button class="tab-trigger" role="tab" data-tab="orders" aria-selected="true">
-          工单 <span id="cnt-orders" class="tab-count">0</span>
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="tasks" aria-selected="false">
-          任务 <span id="cnt-tasks" class="tab-count">0</span>
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="history" aria-selected="false">
-          历史
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="board" aria-selected="false">
-          黑板 <span id="cnt-board" class="tab-count">0</span>
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="reverse" aria-selected="false">
-          反向 <span id="cnt-reverse" class="tab-count">0</span>
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="friction" aria-selected="false">
-          卡顿 <span id="cnt-friction" class="tab-count">0</span>
-        </button>
-        <button class="tab-trigger" role="tab" data-tab="health" aria-selected="false">
-          健康
-        </button>
+      <div class="nav-row">
+        <div class="tabs-list tabs-primary" role="tablist">
+          <button class="tab-trigger" role="tab" data-tab="overseer" aria-selected="true">
+            主控 <span id="cnt-overseer" class="tab-count">0</span>
+          </button>
+          <button class="tab-trigger" role="tab" data-tab="orders" aria-selected="false">
+            审查 <span id="cnt-orders" class="tab-count">0</span>
+          </button>
+          <button class="tab-trigger" role="tab" data-tab="tasks" aria-selected="false">
+            任务 <span id="cnt-tasks" class="tab-count">0</span>
+          </button>
+          <button class="tab-trigger" role="tab" data-tab="history" aria-selected="false">
+            历史
+          </button>
+          <button class="tab-trigger" role="tab" data-tab="friction" aria-selected="false">
+            卡顿 <span id="cnt-friction" class="tab-count">0</span>
+          </button>
+        </div>
+        <div class="tabs-secondary" role="tablist" aria-label="Utility Sections">
+          <button class="tab-trigger tab-secondary" role="tab" data-tab="board" aria-selected="false">
+            黑板 <span id="cnt-board" class="tab-count">0</span>
+          </button>
+          <button class="tab-trigger tab-secondary" role="tab" data-tab="reverse" aria-selected="false">
+            反向 <span id="cnt-reverse" class="tab-count">0</span>
+          </button>
+          <button class="tab-trigger tab-secondary" role="tab" data-tab="health" aria-selected="false">
+            健康
+          </button>
+        </div>
       </div>
     </nav>
 
     <!-- Main Scrollable Content -->
     <main class="main-content">
-      <!-- TAB 0: WORK ORDERS -->
-      <section id="panel-orders" class="tab-panel" data-panel="orders">
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title">工单中心（记录派活内容 · 自选审单与导出）</span>
-            <select id="sel-wo-mode-inline" class="select" style="width:auto; height:28px; font-size:12px; padding:2px 8px">
-              <option value="write-confirm">写任务审单</option>
-              <option value="always-confirm">全部审单</option>
-              <option value="auto">全部直派</option>
-            </select>
-          </div>
-          <div class="card-body">
-            <div class="row-between">
-              <span id="wo-selection-info" class="muted">勾选任意工单可批量导出 Markdown</span>
-              <div class="row">
+      <!-- TAB -1: ANTIGRAVITY OVERSEER ORCHESTRATION (You -> Antigravity -> Codex) -->
+      <section id="panel-overseer" class="tab-panel panel-split" data-panel="overseer">
+        <div class="split-layout">
+          <aside class="split-sidebar">
+            <div class="list-toolbar">
+              <span class="muted" style="font-weight:600; color:var(--foreground)">Antigravity 主控</span>
+              <button id="btn-overseer-new" class="btn btn-primary btn-xs" type="button">+ 新对话</button>
+            </div>
+            <div class="muted list-subbar">你 → 主控拆解编排 → Codex 执行与核查</div>
+            <div id="overseer-list" class="list-stack split-list-scroll"></div>
+          </aside>
+          <div id="overseer-detail-container" class="split-detail"></div>
+        </div>
+      </section>
+
+      <!-- TAB 0: REVIEW & WORK ORDERS (Responsive Split-Pane) -->
+      <section id="panel-orders" class="tab-panel panel-split hidden" data-panel="orders">
+        <div class="split-layout">
+          <aside class="split-sidebar">
+            <div class="list-toolbar">
+              <select id="sel-wo-mode-inline" class="select select-compact" title="工单审批策略">
+                <option value="write-confirm">写任务审单</option>
+                <option value="always-confirm">全部审单</option>
+                <option value="auto">全部直派</option>
+              </select>
+              <div class="row" style="gap:4px">
                 <button id="btn-wo-select-all" class="btn btn-xs btn-ghost">全选</button>
-                <button id="btn-wo-export-selected" class="btn btn-xs">导出已选 MD</button>
+                <button id="btn-wo-export-selected" class="btn btn-xs">导出</button>
               </div>
             </div>
-          </div>
+            <div id="wo-selection-info" class="muted list-subbar">勾选可批量导出 Markdown</div>
+            <div id="orders-list" class="list-stack split-list-scroll"></div>
+          </aside>
+          <div id="order-detail-container" class="split-detail"></div>
         </div>
-        <div id="orders-list" class="list-stack"></div>
-        <div id="order-detail-container"></div>
       </section>
 
-      <!-- TAB 1: TASKS -->
-      <section id="panel-tasks" class="tab-panel hidden" data-panel="tasks">
-        <div class="row-between">
-          <span id="tasks-heading" class="muted">本会话任务</span>
-          <div class="row-wrap">
-            <label class="switch-wrap" title="开启后，派发任务时按设置中的模式打开独立终端">
-              <input id="chk-auto-terminal-quick" class="switch-input" type="checkbox" />
-              <span class="muted" style="color:var(--foreground)">自动弹终端</span>
-            </label>
-            <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理已结束</button>
-          </div>
-        </div>
-        <div id="jobs-list" class="list-stack"></div>
-        <div id="job-detail-container"></div>
-      </section>
-
-      <!-- TAB 2: LOCAL HISTORY -->
-      <section id="panel-history" class="tab-panel hidden" data-panel="history">
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title">本地 Codex 历史对话（只读）</span>
-            <button id="btn-history-refresh" class="btn btn-xs">扫描</button>
-          </div>
-          <div class="card-body">
-            <div class="row">
-              <input id="inp-history-query" class="input grow" placeholder="搜索标题 / ID..." />
-              <input id="inp-history-cwd" class="input" style="max-width: 130px" placeholder="目录过滤..." />
-              <button id="btn-history-search" class="btn btn-primary btn-xs" style="height:34px">查</button>
+      <!-- TAB 1: TASKS (Responsive Split-Pane) -->
+      <section id="panel-tasks" class="tab-panel panel-split hidden" data-panel="tasks">
+        <div class="split-layout">
+          <aside class="split-sidebar">
+            <div class="list-toolbar">
+              <span id="tasks-heading" class="muted" style="font-weight:600; color:var(--foreground)">全部任务</span>
+              <button id="btn-clear-history" class="btn btn-xs btn-ghost">清理</button>
             </div>
-            <div id="history-source-info" class="muted"></div>
-          </div>
+            <div class="list-subbar">
+              <label class="switch-wrap" title="开启后，派发任务时按设置中的模式打开独立终端">
+                <input id="chk-auto-terminal-quick" class="switch-input" type="checkbox" />
+                <span class="muted">派活自动弹终端</span>
+              </label>
+            </div>
+            <div id="jobs-list" class="list-stack split-list-scroll"></div>
+          </aside>
+          <div id="job-detail-container" class="split-detail"></div>
         </div>
-        <div id="history-list" class="list-stack"></div>
-        <div id="history-detail-container"></div>
+      </section>
+
+      <!-- TAB 2: LOCAL HISTORY (Responsive Split-Pane) -->
+      <section id="panel-history" class="tab-panel panel-split hidden" data-panel="history">
+        <div class="split-layout">
+          <aside class="split-sidebar">
+            <div class="list-toolbar" style="flex-direction:column; align-items:stretch; gap:6px">
+              <div class="row" style="gap:5px">
+                <input id="inp-history-query" class="input input-compact grow" placeholder="搜索标题 / ID..." />
+                <button id="btn-history-search" class="btn btn-primary btn-xs">查</button>
+                <button id="btn-history-refresh" class="btn btn-icon btn-ghost" title="重新扫描">
+                  <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+              </div>
+              <input id="inp-history-cwd" class="input input-compact" placeholder="按目录过滤（可选）..." />
+            </div>
+            <div id="history-source-info" class="muted list-subbar truncate"></div>
+            <div id="history-list" class="list-stack split-list-scroll"></div>
+          </aside>
+          <div id="history-detail-container" class="split-detail"></div>
+        </div>
       </section>
 
       <!-- TAB 3: BLACKBOARD -->
@@ -341,7 +547,7 @@
       <section id="panel-health" class="tab-panel hidden" data-panel="health">
         <div class="card">
           <div class="card-header">
-            <span class="card-title">引擎控制与版本探测</span>
+            <span id="health-engine-title" class="card-title">引擎控制与版本探测</span>
             <button id="btn-health-reprobe" class="btn btn-primary btn-xs">重新探测</button>
           </div>
           <div class="card-body">

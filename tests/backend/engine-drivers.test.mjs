@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
-import { AppServer } from "../../src/backend/engine-appserver.mjs";
+import { AppServer, extractSlashGoal } from "../../src/backend/engine-appserver.mjs";
 import { execArgs, runExec } from "../../src/backend/engine-exec.mjs";
 
 function child() {
@@ -113,5 +113,197 @@ test("app-server sends turn/interrupt to the accepted turn on abort", async () =
   });
   await assert.rejects(app.run(job, "p", { cap: { flags: { "app-server": true } }, signal: controller.signal, onThread(){}, onSubmitted(){}, onEvent(){} }), /interrupted/);
   assert.ok(methods.includes("turn/interrupt")); app.stop();
+});
+
+test("app-server wires native thread/goal/set for /goal prompts and falls back cleanly when unsupported", async () => {
+  assert.equal(extractSlashGoal("ordinary review prompt"), null);
+  assert.deepEqual(
+    extractSlashGoal("/goal Fix all LaTeX table overflows\n\n## Approved Work Order (WO-009)\n- Goal: Fix tables"),
+    { action: "set", objective: "Fix all LaTeX table overflows" }
+  );
+  assert.deepEqual(extractSlashGoal("/goal clear"), { action: "clear" });
+
+  // 1) Native thread/goal/set succeeds + thread/goal/updated status change surfaces as system event
+  {
+    const p = child(), sent = [], events = [];
+    const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
+    const app = new AppServer({ launch: async () => p });
+    createInterface({ input: p.stdin }).on("line", line => {
+      const msg = JSON.parse(line); sent.push(msg);
+      if (msg.id === undefined) return;
+      if (msg.method === "thread/start") return write({ id: msg.id, result: { thread: { id: "t-goal" } } });
+      if (msg.method === "thread/goal/set") {
+        assert.deepEqual(msg.params, { threadId: "t-goal", objective: "Fix all tables", status: "active", origin: "user" });
+        return write({ id: msg.id, result: { goal: { threadId: "t-goal", objective: "Fix all tables", status: "active" } } });
+      }
+      if (msg.method === "turn/start") {
+        write({ id: msg.id, result: { turn: { id: "r-1" } } });
+        write({ method: "thread/goal/updated", params: { threadId: "t-goal", goal: { status: "complete", objective: "Fix all tables" } } });
+        write({ method: "item/completed", params: { threadId: "t-goal", turnId: "r-1", item: { type: "agentMessage", text: "all done" } } });
+        write({ method: "turn/completed", params: { threadId: "t-goal", turn: { id: "r-1", status: "completed" } } });
+        return;
+      }
+      if (msg.method === "thread/unsubscribe") return write({ id: msg.id, result: { status: "notLoaded" } });
+      write({ id: msg.id, result: {} });
+    });
+    const out = await app.run(job, "/goal Fix all tables\n\n## Approved Work Order (WO-001)\n- Goal: Fix all tables", {
+      cap: { flags: { "app-server": true } },
+      signal: new AbortController().signal,
+      onThread() {},
+      onSubmitted() {},
+      onEvent(...ev) { events.push(ev); },
+    });
+    assert.equal(out, "all done");
+    const goalIdx = sent.findIndex(m => m.method === "thread/goal/set");
+    const turnIdx = sent.findIndex(m => m.method === "turn/start");
+    assert.ok(goalIdx > 0 && turnIdx > goalIdx);
+    assert.ok(events.some(([k, txt]) => k === "system" && txt.includes("已启用 Codex 原生 Goal")));
+    assert.ok(events.some(([k, txt]) => k === "system" && txt.includes("complete")));
+    app.stop();
+  }
+
+  // 2) Older Codex rejects thread/goal/set -> falls back cleanly to turn/start
+  {
+    const p = child(), events = [];
+    const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
+    const app = new AppServer({ launch: async () => p });
+    createInterface({ input: p.stdin }).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.id === undefined) return;
+      if (msg.method === "thread/start") return write({ id: msg.id, result: { thread: { id: "t-old" } } });
+      if (msg.method === "thread/goal/set") {
+        return write({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+      }
+      if (msg.method === "turn/start") {
+        write({ id: msg.id, result: { turn: { id: "r-2" } } });
+        write({ method: "item/completed", params: { threadId: "t-old", turnId: "r-2", item: { type: "agentMessage", text: "fallback ok" } } });
+        write({ method: "turn/completed", params: { threadId: "t-old", turn: { id: "r-2", status: "completed" } } });
+        return;
+      }
+      if (msg.method === "thread/unsubscribe") return write({ id: msg.id, result: { status: "notLoaded" } });
+      write({ id: msg.id, result: {} });
+    });
+    const out = await app.run(job, "/goal Keep polishing", {
+      cap: { flags: { "app-server": true } },
+      signal: new AbortController().signal,
+      onThread() {},
+      onSubmitted() {},
+      onEvent(...ev) { events.push(ev); },
+    });
+    assert.equal(out, "fallback ok");
+    assert.ok(events.some(([k, txt]) => k === "system" && txt.includes("不可用") && txt.includes("Method not found")));
+    app.stop();
+  }
+});
+
+test("app-server supports native turn/steer, thread/compact/start, and ephemeral thread/fork /btw with fallback", async () => {
+  // 1) Live turn/steer without interrupting the running turn
+  {
+    const p = child(), steeredParams = [];
+    const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
+    let turnStarted;
+    const ready = new Promise(r => { turnStarted = r; });
+    const app = new AppServer({ launch: async () => p });
+    createInterface({ input: p.stdin }).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.id === undefined) return;
+      if (msg.method === "thread/start") return write({ id: msg.id, result: { thread: { id: "t-steer" } } });
+      if (msg.method === "turn/start") {
+        write({ id: msg.id, result: { turn: { id: "r-live" } } });
+        turnStarted();
+        return;
+      }
+      if (msg.method === "turn/steer") {
+        steeredParams.push(msg.params);
+        write({ id: msg.id, result: { turnId: "r-live" } });
+        write({ method: "item/completed", params: { threadId: "t-steer", turnId: "r-live", item: { type: "agentMessage", text: "steered result" } } });
+        write({ method: "turn/completed", params: { threadId: "t-steer", turn: { id: "r-live", status: "completed" } } });
+        return;
+      }
+      if (msg.method === "thread/unsubscribe") return write({ id: msg.id, result: { status: "notLoaded" } });
+      write({ id: msg.id, result: {} });
+    });
+    const runPromise = app.run({ ...job, jobId: "job-steer" }, "initial prompt", {
+      cap: { flags: { "app-server": true } },
+      signal: new AbortController().signal,
+      onThread() {},
+      onSubmitted() {},
+      onEvent() {},
+    });
+    await ready;
+    await new Promise(r => setImmediate(r));
+    const steerRes = await app.steer("job-steer", "focus on section 3");
+    assert.deepEqual(steerRes, { steered: true, threadId: "t-steer", turnId: "r-live" });
+    assert.deepEqual(steeredParams[0], { threadId: "t-steer", expectedTurnId: "r-live", input: [{ type: "text", text: "focus on section 3" }] });
+    assert.equal(await runPromise, "steered result");
+    // After completion, active turn is cleared cleanly
+    assert.equal((await app.steer("job-steer", "too late")).steered, false);
+    app.stop();
+  }
+
+  // 2) Native thread/compact/start resumes, compacts on notification, and unloads
+  {
+    const p = child(), methods = [];
+    const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
+    const app = new AppServer({ launch: async () => p });
+    createInterface({ input: p.stdin }).on("line", line => {
+      const msg = JSON.parse(line); methods.push(msg.method);
+      if (msg.id === undefined) return;
+      if (msg.method === "thread/resume") return write({ id: msg.id, result: { thread: { id: "t-cmp" } } });
+      if (msg.method === "thread/compact/start") {
+        assert.deepEqual(msg.params, { threadId: "t-cmp" });
+        write({ id: msg.id, result: {} });
+        write({ method: "thread/compacted", params: { threadId: "t-cmp" } });
+        return;
+      }
+      if (msg.method === "thread/unsubscribe") return write({ id: msg.id, result: { status: "notLoaded" } });
+      write({ id: msg.id, result: {} });
+    });
+    const cmp = await app.compactThread({ threadId: "t-cmp", cwd: process.cwd(), cap: { flags: { "app-server": true } }, env: {} });
+    assert.deepEqual(cmp, { compacted: true, threadId: "t-cmp" });
+    assert.ok(methods.includes("thread/compact/start") && methods.includes("thread/unsubscribe"));
+    app.stop();
+  }
+
+  // 3) Native ephemeral thread/fork for /btw + fallback to thread/start when fork fails
+  {
+    const p = child();
+    const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
+    let forkFails = false;
+    const app = new AppServer({ launch: async () => p });
+    createInterface({ input: p.stdin }).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.id === undefined) return;
+      if (msg.method === "thread/fork") {
+        if (forkFails) return write({ id: msg.id, error: { code: -32601, message: "fork unavailable" } });
+        assert.equal(msg.params.ephemeral, true);
+        assert.equal(msg.params.sandbox, "read-only");
+        assert.equal(msg.params.threadId, "t-main");
+        return write({ id: msg.id, result: { thread: { id: "t-fork-1" }, model: "gpt-6.2-sol" } });
+      }
+      if (msg.method === "thread/start") {
+        return write({ id: msg.id, result: { thread: { id: "t-fresh-1" }, model: "gpt-6.2-sol" } });
+      }
+      if (msg.method === "turn/start") {
+        const tid = msg.params.threadId;
+        assert.equal(msg.params.sandboxPolicy.type, "readOnly");
+        write({ id: msg.id, result: { turn: { id: "btw-r1" } } });
+        write({ method: "item/completed", params: { threadId: tid, turnId: "btw-r1", item: { type: "agentMessage", text: `side answer from ${tid}` } } });
+        write({ method: "turn/completed", params: { threadId: tid, turn: { id: "btw-r1", status: "completed" } } });
+        return;
+      }
+      if (msg.method === "thread/unsubscribe") return write({ id: msg.id, result: { status: "notLoaded" } });
+      write({ id: msg.id, result: {} });
+    });
+    const forked = await app.askBtw({ threadId: "t-main", prompt: "what is alpha?", cwd: process.cwd(), cap: { flags: { "app-server": true } }, env: {} });
+    assert.equal(forked.mode, "codex-fork-ephemeral");
+    assert.equal(forked.answer, "side answer from t-fork-1");
+
+    forkFails = true;
+    const fallback = await app.askBtw({ threadId: "t-main", prompt: "fallback q", cwd: process.cwd(), cap: { flags: { "app-server": true } }, env: {} });
+    assert.equal(fallback.mode, "codex-ephemeral");
+    assert.equal(fallback.answer, "side answer from t-fresh-1");
+    app.stop();
+  }
 });
 

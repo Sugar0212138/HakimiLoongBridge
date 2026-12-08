@@ -19,9 +19,10 @@ function spliceSlot(documentHtml, slotToken, replacement) {
 }
 
 async function bundleSidebar() {
-  const [templateHtml, rawCss, compiled] = await Promise.all([
+  const [templateHtml, rawCss, studioCss, compiled] = await Promise.all([
     readFile(fromRoot("src/ui/index.html"), "utf8"),
     readFile(fromRoot("src/ui/styles.css"), "utf8"),
+    readFile(fromRoot("src/ui/studio.css"), "utf8"),
     esbuild.build({
       entryPoints: [fromRoot("src/ui/app.ts")],
       bundle: true,
@@ -39,10 +40,11 @@ async function bundleSidebar() {
     throw new Error("esbuild produced no JavaScript output");
   }
 
+  const combinedCss = `${rawCss}\n\n${studioCss}`;
   const styledHtml = spliceSlot(
     templateHtml,
     "<!--__APP_STYLES__-->",
-    `<style>\n${escapeTagClose(rawCss, "style")}\n</style>`
+    `<style>\n${escapeTagClose(combinedCss, "style")}\n</style>`
   );
   const assembledHtml = spliceSlot(
     styledHtml,

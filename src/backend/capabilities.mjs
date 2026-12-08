@@ -4,6 +4,19 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { BRIDGE_CALLER_ENV_VAR, HOP_ENV_VAR, LIMITS, parseHopDepth, ToolCapabilitySchema, HealthReportSchema } from "../shared/schemas.mjs";
 import { sessionHealth } from "./local-sessions.mjs";
+import { loadOrProbeCodexProtocol } from "./codex-protocol.mjs";
+
+export function applyProxyEnv(env = process.env, proxyUrl = "") {
+  const clean = String(proxyUrl || "").trim();
+  if (!clean) return env;
+  return {
+    ...env,
+    HTTP_PROXY: clean,
+    HTTPS_PROXY: clean,
+    http_proxy: clean,
+    https_proxy: clean,
+  };
+}
 
 export function childEnvironment(caller = "antigravity", env = process.env) {
   const hop = parseHopDepth(env[HOP_ENV_VAR]);
@@ -130,7 +143,7 @@ export async function probe(name, { env = process.env, refresh = false, caller =
   const result = { found: !!binary, flags, warnings, probedAt: new Date().toISOString() };
   if (!binary) warnings.push(name + " executable not found");
   else {
-    Object.assign(result, { path: binary.path, binaryKind: binary.binaryKind });
+    Object.assign(result, binary);
     const help = async args => {
       try {
         const out = await run(binary, args, { env, caller });
@@ -161,10 +174,17 @@ export async function healthReport(store, engine, options = {}) {
     get("codex", options), get("agy", options), sessionHealth(options.home), store.reverseLogs(0),
   ]);
   const hop = parseHopDepth((options.env || process.env)[HOP_ENV_VAR]);
+  let protocol;
+  if (codex.found && codex.flags["app-server"]) {
+    protocol = await loadOrProbeCodexProtocol(store.dir, codex, { ...options, background: !options.refresh });
+  }
   const status = !codex.found && !agy.found ? "error" :
     (!codex.found || !agy.found || !localSessions.readable || codex.warnings.length || agy.warnings.length ||
+      protocol?.drift?.missingRequired.length ||
       engine.state === "error" || engine.state === "degraded" || !agy.flags["--mode"] || !agy.flags["--disable-slash-commands"]) ? "degraded" : "ok";
-  return HealthReportSchema.parse({ status, codex, agy, engine, localSessions, checkedAt: new Date().toISOString(),
+  const warnings = [...codex.warnings, ...(protocol?.drift?.warnings || [])];
+  return HealthReportSchema.parse({ status, codex: { ...codex, warnings }, codexProtocol: protocol?.capabilities,
+    agy, engine, localSessions, checkedAt: new Date().toISOString(),
     reverseBridge: { dataDir: store.dir, logEntries: logs.total, currentHop: hop.depth, maxHopDepth: LIMITS.maxHopDepth } });
 }
 

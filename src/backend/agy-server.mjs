@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { EFFORT_SCHEMA, HOP_ENV_VAR, LIMITS, parseHopDepth, ReverseCallRecordSchema } from "../shared/schemas.mjs";
-import { collect, healthReport, probe } from "./capabilities.mjs";
+import { EFFORT_SCHEMA, HOP_ENV_VAR, LIMITS, normalizeTokenUsage, parseHopDepth, ReverseCallRecordSchema } from "../shared/schemas.mjs";
+import { applyProxyEnv, collect, healthReport, probe } from "./capabilities.mjs";
 import { Storage, now, isMain } from "./storage.mjs";
 import { register } from "./board-mcp.mjs";
 import { FrictionStore } from "./friction-store.mjs";
@@ -30,13 +30,19 @@ export async function consult(args, { store = new Storage(), env = process.env, 
       if (args.model) argv.push("--model", args.model);
       if (args.effort) argv.push("--effort", args.effort);
       argv.push("--print", args.prompt);
-      const out = await run(cap, argv, { env, caller: "codex", cwd: record.cwd, timeout: (args.timeout_seconds ?? 120) * 1000 });
+      const settings = await store.settings().catch(() => null);
+      const effectiveEnv = applyProxyEnv(env, settings?.proxyUrl);
+      const out = await run(cap, argv, { env: effectiveEnv, caller: "codex", cwd: record.cwd, timeout: (args.timeout_seconds ?? 120) * 1000 });
       const data = JSON.parse(out.stdout);
       if (data?.is_error || data?.error) throw new Error(String(data.error?.message || data.error || data.result || "agy failed"));
       reply = data?.result ?? data?.response ?? data?.text ?? data;
       if (typeof reply !== "string") reply = JSON.stringify(reply);
       const conversation = data?.conversation_id ?? data?.conversationId ?? data?.session_id;
       if (typeof conversation === "string") record.conversationId = conversation;
+      try {
+        const usage = normalizeTokenUsage(data?.usage || data?.token_usage, { model: args.model, source: "agy", updatedAt: now() });
+        if (usage) record.tokenUsage = usage;
+      } catch { /* AGY can return a successful reply with unusable telemetry. */ }
       record.replyPreview = reply.slice(0, 1000); record.status = "ok";
     } catch (e) { record.status = "error"; record.error = e.message; }
   }

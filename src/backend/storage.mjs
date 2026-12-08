@@ -16,7 +16,7 @@ export function dataDirectory(argv = process.argv.slice(2), env = process.env) {
 }
 
 export async function readJSON(file, fallback) {
-  try { return JSON.parse(await fs.readFile(file, "utf8")); }
+  try { return JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, "")); }
   catch (e) { if (e.code === "ENOENT") return fallback; throw e; }
 }
 
@@ -131,7 +131,21 @@ export class Storage {
   }
   async finish(job, changes) {
     const signal = await this.updateTurn(job, current => {
-      Object.assign(current, changes, { finishedAt: now(), updatedAt: now() });
+      const stamp = now();
+      const { turnTokenUsage, turnEventCount, ...jobChanges } = changes;
+      Object.assign(current, jobChanges, { finishedAt: stamp, updatedAt: stamp });
+      if (Array.isArray(current.turns)) {
+        const turn = current.turns.find(t => t.round === current.whipCount);
+        if (turn) {
+          turn.status = current.status;
+          turn.finishedAt = stamp;
+          if (current.lastResponse !== undefined) turn.response = current.lastResponse;
+          if (current.critiqueExcerpt !== undefined) turn.critiqueExcerpt = current.critiqueExcerpt;
+          if (current.error !== undefined) turn.error = current.error;
+          if (typeof turnEventCount === "number") turn.eventCount = turnEventCount;
+          if (turnTokenUsage) turn.tokenUsage = turnTokenUsage;
+        }
+      }
       return signalFor(current);
     });
     await atomicJSON(signalFile(this.dir, signal.jobId, signal.whipCount), signal);

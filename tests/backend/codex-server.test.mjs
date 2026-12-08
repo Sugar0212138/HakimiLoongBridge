@@ -17,8 +17,10 @@ const agents = ["open_bridge_monitor","codex_dispatch","codex_list_work_orders",
   "codex_log_friction","codex_list_friction","codex_export_friction","board_read","board_post","board_pin","board_clear"];
 const apps = ["app_get_snapshot","app_update_settings","app_control_engine","app_abort_job","app_delete_job","app_clear_history",
   "app_board_post","app_board_pin","app_board_unpin","app_board_clear","app_list_local_sessions","app_read_local_session",
-  "app_list_reverse_logs","app_run_health_check","app_open_terminal","app_update_work_order","app_approve_work_order",
-  "app_export_work_orders","app_log_friction","app_update_friction","app_clear_friction","app_export_friction"];
+  "app_list_reverse_logs","app_run_health_check","app_open_terminal","app_dispatch_task","app_reply_work_order",
+  "app_overseer_send","app_overseer_abort","app_overseer_delete","app_update_work_order","app_approve_work_order",
+  "app_delete_work_order","app_assign_work_order_thread","app_export_work_orders","app_log_friction","app_update_friction","app_clear_friction","app_export_friction",
+  "app_steer_job","app_compact_thread","app_btw_ask"];
 async function connection(t, factory = createCodexServer) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-test-"));
   const store = new Storage(dir);

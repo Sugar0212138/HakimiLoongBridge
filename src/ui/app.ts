@@ -1,4 +1,99 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+import { createStudioFrontend } from "./studio.js";
+import { openDeleteOverseerModal, openDeleteWorkOrderModal } from "./delete-order-modal.js";
+import {
+  assignSharedThreadOwner,
+  bindSharedThreadBanner,
+  findOrdersUsingThread,
+  getSharedThreadForOrder,
+  openSharedThreadChooserModal,
+  renderSharedThreadBannerHtml,
+  renderSharedThreadSidebarBadgeHtml,
+  setLocalThreadOwner,
+  sharedThreadSignature,
+} from "./shared-thread.js";
+import { mountOrUpdateTurnRail, type TurnOutlineItem } from "./turn-rail.js";
+import {
+  cancelResetRetry,
+  dismissQuotaWarning,
+  isQuotaError,
+  renderQuotaBannerHtml,
+  scheduledRetrySignature,
+  scheduleResetRetry,
+} from "./quota-guard.js";
+import {
+  buildCarryNewPrompt,
+  dismissThreadAdvice,
+  evaluateThreadSwitchAdvice,
+  getThreadAdviceBadge,
+  isThreadAdviceExpanded,
+  renderThreadAdviceHtml,
+  setThreadAdviceExpanded,
+  stripThreadSuggestionMarker,
+  type SiblingThreadCandidate,
+} from "./thread-advisor.js";
+import { createBtwDrawerController, extractSlashBtw, type BtwContext } from "./btw-drawer.js";
+import {
+  attachSlashMenu,
+  extractSlashSteer,
+  fillSlashCommandText,
+  type SlashCommandItem,
+} from "./slash-menu.js";
+import { diagnoseQuota } from "./quota-guard.js";
+import {
+  executeLinkedHandoff,
+  extractSwitchIntent,
+  filterUnmountedAgyConversations,
+  handoffLinksSignature,
+  renderHandoffLinksBarHtml,
+  renderInlineHandoffCardHtml,
+  type HandoffDraftState,
+} from "./handoff-card.js";
+import {
+  clearGoal,
+  getAllGoalKeys,
+  getGoal,
+  goalKeyForOrder,
+  goalKeyForOverseer,
+  goalSignature,
+  isGoalEnabled,
+  parseGoalMarkers,
+  patchGoal,
+  saveGoal,
+  toggleGoalEnabled,
+  wrapPromptWithGoal,
+} from "./goal-store.js";
+import {
+  clearQueue,
+  drainAllQueue,
+  enqueueMessage,
+  getAllQueuedKeys,
+  getQueue,
+  getQueuePauseReason,
+  getQueueSendMode,
+  mergeQueuedItems,
+  pauseQueue,
+  queueKeyForOrder,
+  queueKeyForOverseer,
+  queueSignature,
+  removeQueuedMessage,
+  resumeQueue,
+  setQueueSendMode,
+  takeNextDispatchBatch,
+  unshiftQueueBatch,
+  type QueuedMessage,
+} from "./message-queue.js";
+import {
+  cacheLocalOverseerPrefs,
+  getCodexEfforts,
+  getCodexModels,
+  getSavedOverseerModel,
+  groupOverseerModels,
+  pickTierInFamily,
+  renderEffortOptionsHtml,
+  renderModelOptionsHtml,
+  resolveOverseerSelection,
+} from "./model-presets.js";
 import {
   MOCK_HEALTH,
   MOCK_LOCAL_DETAIL,
@@ -8,6 +103,8 @@ import {
 } from "./mock-snapshot.js";
 import type {
   BoardMessageType,
+  DesktopSummary,
+  DesktopWindowState,
   EngineMode,
   FrictionCategory,
   FrictionPhase,
@@ -15,9 +112,12 @@ import type {
   FrictionSeverity,
   HealthReport,
   JobDetail,
+  JobTurn,
   LocalSessionDetail,
   LocalSessionSourceInfo,
   LocalSessionSummary,
+  OverseerMode,
+  OverseerThread,
   ReverseCallRecord,
   SandboxLevel,
   ScopeMode,
@@ -25,10 +125,35 @@ import type {
   Snapshot,
   TabId,
   TerminalMode,
+  ThreadLease,
+  TokenUsage,
   ToolCapability,
+  UsageSummary,
   WorkOrder,
   WorkOrderMode,
 } from "./types.js";
+
+interface DesktopBridgeApi {
+  platform: "desktop";
+  invokeTool: <T = unknown>(name: string, args?: Record<string, unknown>) => Promise<T>;
+  getDesktopSummary: () => Promise<DesktopSummary>;
+  getWindowState: () => Promise<DesktopWindowState>;
+  setAlwaysOnTop: (value: boolean) => Promise<DesktopWindowState>;
+  setCollapsed: (value: boolean) => Promise<DesktopWindowState>;
+  toggleCompactWidth: () => Promise<DesktopWindowState>;
+  pickDirectory: (defaultPath?: string) => Promise<{ canceled: boolean; path: string | null }>;
+  minimizeToTray: () => Promise<{ ok: boolean }>;
+  quitApp: () => Promise<{ ok: boolean }>;
+  onWindowStateChange: (cb: (state: DesktopWindowState) => void) => () => void;
+  onSummaryChange: (cb: (summary: DesktopSummary) => void) => () => void;
+  onNavigateTab: (cb: (tab: TabId) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    codexBridgeDesktop?: DesktopBridgeApi;
+  }
+}
 
 interface ToolCallEnvelope<T = unknown> {
   isError?: boolean;
@@ -36,21 +161,70 @@ interface ToolCallEnvelope<T = unknown> {
   content?: Array<{ type: string; text?: string }>;
 }
 
-const app = new App({ name: "agy-codex-bridge-monitor", version: "0.2.2" }, {});
+const app = new App({ name: "agy-codex-bridge-monitor", version: "0.3.0" }, {});
 
+let desktopBridge: DesktopBridgeApi | null = null;
+let isDesktopMode = false;
+let desktopWindowState: DesktopWindowState | null = null;
+let desktopSummary: DesktopSummary | null = null;
+let snapshotReqSeq = 0;
 let standalonePreview = false;
 let canSendMessage = false;
-let activeTab: TabId = "orders";
+type FrontendMode = "studio" | "classic";
+let frontendMode: FrontendMode = "studio";
+let studioFrontend: ReturnType<typeof createStudioFrontend> | null = null;
+
+let activeTab: TabId = "overseer";
+let activeReviewSubtab: "summary" | "diff" | "trace" | "spec" = "summary";
 let activeJobSubtab: "overview" | "trace" | "prompts" | "diff" = "overview";
 let activeSessionId: string | undefined;
 let scope: ScopeMode = "session";
 let selectedJobId: string | null = null;
 let selectedOrderId: string | null = null;
+let selectedOverseerId: string | null = null;
+let overseerDraftMode = false;
+let classicResumeAgyConv: { id: string; title: string; cwd?: string } | null = null;
+let classicLocalAgyQuery = "";
+let classicLocalAgyShowAll = false;
+let renderedOverseerKey: string | null = null;
+const overseerDraftByThread = new Map<string, string>();
+let overseerSending = false;
 let dirtyOrderId: string | null = null;
 let renderedOrderKey: string | null = null;
 const checkedOrderIds = new Set<string>();
+const FOLDER_OVERRIDES_STORAGE_KEY = "bridge-classic-folders-v1";
+const folderToggleOverrides = new Map<string, boolean>();
+try {
+  const rawFo = localStorage.getItem(FOLDER_OVERRIDES_STORAGE_KEY);
+  if (rawFo) {
+    const parsed = JSON.parse(rawFo);
+    if (parsed && typeof parsed === "object") {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "boolean") folderToggleOverrides.set(k, v);
+      }
+    }
+  }
+} catch {
+  // ignore storage errors
+}
+function persistFolderOverrides(): void {
+  try {
+    const obj: Record<string, boolean> = {};
+    for (const [k, v] of folderToggleOverrides.entries()) obj[k] = v;
+    localStorage.setItem(FOLDER_OVERRIDES_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage errors
+  }
+}
+let lastClassicOvListSig = "";
+const composerDraftByOrder = new Map<string, string>();
+const composerSandboxByOrder = new Map<string, SandboxLevel>();
+let replyingOrderId: string | null = null;
 let selectedLocalThreadId: string | null = null;
 let frictionFilter: "all" | "open" | "high" = "all";
+let dispatchMode: "new" | "resume" = "new";
+let dispatchSelectedThread: LocalSessionSummary | null = null;
+let dispatchThreads: LocalSessionSummary[] = [];
 
 let currentSnapshot: Snapshot | null = null;
 let pendingSettings: Partial<Settings> | null = null;
@@ -86,6 +260,21 @@ function fmtRelTime(iso?: string): string {
   return `${Math.floor(ms / 86_400_000)}d 前`;
 }
 
+function fmtResetCountdown(iso?: string): string {
+  if (!iso) return "";
+  const diff = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(diff) || diff <= 0) return "";
+  if (diff < 60_000) return "即将重置";
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${mins}m后重置`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `${hrs}h${remMins}m后重置` : `${hrs}h后重置`;
+  const days = Math.floor(hrs / 24);
+  const remHrs = hrs % 24;
+  return remHrs > 0 ? `${days}天${remHrs}h后重置` : `${days}天后重置`;
+}
+
 function fmtDurationMs(ms: number): string {
   const safe = Math.max(0, Number.isFinite(ms) ? ms : 0);
   if (safe < 1000) return `${Math.round(safe)}ms`;
@@ -114,6 +303,636 @@ function fmtWallClock(iso?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "--:--:--";
   return d.toTimeString().slice(0, 8);
+}
+
+function fmtTokens(count?: number): string {
+  const n = Math.max(0, Number(count) || 0);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 100_000) return `${(n / 1_000).toFixed(0)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function fmtCacheRate(u?: { inputTokens?: number; cachedInputTokens?: number }): string {
+  const inp = Number(u?.inputTokens) || 0;
+  const cached = Number(u?.cachedInputTokens) || 0;
+  if (inp <= 0 || cached <= 0) return "0%";
+  return `${Math.min(100, Math.round((cached / inp) * 100))}%`;
+}
+
+function getPairedWorkOrderUsage(
+  wo: WorkOrder,
+  linkedJob?: { status?: string; tokenUsage?: TokenUsage } | null,
+  linkedSummary?: { status?: string; tokenUsage?: TokenUsage } | null
+): TokenUsage | undefined {
+  const liveJob = linkedJob?.status === "running" ? linkedJob.tokenUsage : linkedSummary?.status === "running" ? linkedSummary.tokenUsage : undefined;
+  if (liveJob) return liveJob;
+  const candidates = [wo.tokenUsage, linkedJob?.tokenUsage, linkedSummary?.tokenUsage].filter((u): u is TokenUsage => Boolean(u));
+  if (!candidates.length) return undefined;
+  return candidates.reduce((best, cur) => ((cur.totalTokens || 0) > (best.totalTokens || 0) ? cur : best));
+}
+
+function fmtUsageTooltip(u?: TokenUsage): string {
+  if (!u) return "";
+  const num = (n?: number) => Math.max(0, Number(n) || 0).toLocaleString("en-US");
+  return `总计 ${num(u.totalTokens)} · 输入 ${num(u.inputTokens)} · 缓存 ${num(u.cachedInputTokens)} (${fmtCacheRate(u)}) · 输出 ${num(u.outputTokens)}${u.reasoningOutputTokens ? ` · 推理 ${num(u.reasoningOutputTokens)}` : ""}`;
+}
+
+function jumpToWorkOrder(workOrderId: string): void {
+  $("token-drawer")?.classList.add("hidden");
+  selectedOrderId = workOrderId;
+  dirtyOrderId = null;
+  renderedOrderKey = null;
+  activeReviewSubtab = "summary";
+  switchTab("orders");
+  const snap = currentSnapshot;
+  if (!snap) return;
+  const wo = (snap.workOrders || []).find((o) => o.id === workOrderId);
+  if (wo?.jobId && wo.jobId !== selectedJobId) {
+    selectedJobId = wo.jobId;
+    void fetchSnapshot(true);
+  }
+  renderWorkOrders(snap, false);
+}
+
+function formatInlineMarkdown(escapedLine: string): string {
+  let s = escapedLine;
+  const codeSlots: string[] = [];
+  s = s.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, target) => {
+    const convMatch = /^conversation:\/\/([a-zA-Z0-9._-]+)$/.exec(String(target || "").trim());
+    if (convMatch) {
+      const convId = convMatch[1];
+      const plainLabel = String(label).replace(/\u0000CODE(\d+)\u0000/g, (_c: string, idx: string) =>
+        (codeSlots[Number(idx)] || "").replace(/<\/?code>/g, "")
+      );
+      return `<button type="button" class="md-conv-jump" data-resume-agy-conv="${convId}" data-resume-agy-title="${plainLabel}" title="点击在 Bridge 中接续此 Antigravity 对话 (${convId})"><span class="md-conv-jump-ico" aria-hidden="true">↗</span><span>${label}</span><span class="md-conv-jump-tag">接续对话</span></button>`;
+    }
+    return `<span class="md-link-chip" title="${target}">${label}</span>`;
+  });
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeSlots[Number(idx)] || "");
+  return s;
+}
+
+function renderMarkdown(raw: string): string {
+  if (!raw || !raw.trim()) return "";
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    if (/^```/.test(line.trim())) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line.trim());
+    if (heading) {
+      const level = Math.min(4, Math.max(2, heading[1].length));
+      out.push(`<h${level}>${formatInlineMarkdown(esc(heading[2].trim()))}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const parseCells = (row: string) =>
+        row
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => formatInlineMarkdown(esc(c.trim())));
+      const headers = parseCells(line);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        bodyRows.push(parseCells(lines[i]));
+        i++;
+      }
+      out.push(
+        `<div class="md-table-wrap"><table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${bodyRows
+          .map((r) => `<tr>${headers.map((_h, idx) => `<td>${r[idx] || ""}</td>`).join("")}</tr>`)
+          .join("")}</tbody></table></div>`
+      );
+      continue;
+    }
+
+    if (/^>\s?/.test(line.trim())) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(formatInlineMarkdown(esc(lines[i].trim().replace(/^>\s?/, ""))));
+        i++;
+      }
+      out.push(`<blockquote>${qLines.join("<br/>")}</blockquote>`);
+      continue;
+    }
+
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${formatInlineMarkdown(esc(lines[i].replace(/^\s*[-*]\s+/, "")))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${formatInlineMarkdown(esc(lines[i].replace(/^\s*\d+\.\s+/, "")))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    const pLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^#{1,4}\s+/.test(lines[i].trim()) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^>\s?/.test(lines[i].trim()) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
+    ) {
+      pLines.push(formatInlineMarkdown(esc(lines[i])));
+      i++;
+    }
+    out.push(`<p>${pLines.join("<br/>")}</p>`);
+  }
+
+  return `<div class="md-prose">${out.join("")}</div>`;
+}
+
+function stripCritiqueSection(text: string): string {
+  return text
+    .replace(/\r?\n?##[ \t]+(?:Plan Critique & Risks|Critique)[ \t]*\r?\n[\s\S]*?(?=\r?\n#{1,2}[ \t]+|(?![\s\S]))/i, "")
+    .trim();
+}
+
+function cleanPlainLine(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^\s*(?:[-*]|\d+\.)\s+/, "")
+    .replace(/^>\s?/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractLeadSentence(md: string, maxChars = 150): string {
+  if (!md || !md.trim()) return "";
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  let inCode = false;
+  for (const rawLine of lines) {
+    const t = rawLine.trim();
+    if (/^```/.test(t)) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode || !t || /^#{1,6}\s+/.test(t) || /^\|?[\s:-]+\|[\s|:-]*$/.test(t)) continue;
+    if (t.startsWith("|") && t.includes("|")) {
+      const cells = t.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => cleanPlainLine(c)).filter(Boolean);
+      if (cells.length >= 2 && !/^(area|owner|field|字段|参数|模式)$/i.test(cells[0])) {
+        const joined = cells.slice(0, 2).join("：");
+        return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
+      }
+      continue;
+    }
+    const plain = cleanPlainLine(t);
+    if (!plain) continue;
+    const sent = /^(.+?[。！？.!?])(?:\s|$)/.exec(plain)?.[1] || plain;
+    return sent.length > maxChars ? `${sent.slice(0, maxChars - 1)}…` : sent;
+  }
+  return "";
+}
+
+function extractSectionTldr(body: string): string {
+  const lines = body.replace(/\r\n?/g, "\n").split("\n");
+  const tableKeys: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const cur = lines[i].trim();
+    if (cur.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        const first = lines[i].trim().replace(/^\|/, "").split("|")[0];
+        const key = cleanPlainLine(first);
+        if (key) tableKeys.push(key);
+        i++;
+      }
+      break;
+    }
+  }
+  const lead = extractLeadSentence(body, 130);
+  if (tableKeys.length >= 2) {
+    const preview = tableKeys.slice(0, 4).join("、") + (tableKeys.length > 4 ? ` 等 ${tableKeys.length} 项` : "");
+    return `涵盖 ${tableKeys.length} 项（${preview}）`;
+  }
+  return lead || "点击展开查看本节详情";
+}
+
+function splitMarkdownSections(md: string): { lead: string; sections: Array<{ title: string; tldr: string; body: string }> } {
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  const leadLines: string[] = [];
+  const sections: Array<{ title: string; bodyLines: string[] }> = [];
+  let inCode = false;
+  let current: { title: string; bodyLines: string[] } | null = null;
+
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) inCode = !inCode;
+    const m = !inCode ? /^#{2,3}\s+(.+)$/.exec(line.trim()) : null;
+    if (m) {
+      current = { title: cleanPlainLine(m[1]), bodyLines: [] };
+      sections.push(current);
+    } else if (current) {
+      current.bodyLines.push(line);
+    } else {
+      leadLines.push(line);
+    }
+  }
+
+  return {
+    lead: leadLines.join("\n").trim(),
+    sections: sections
+      .map((s) => {
+        const body = s.bodyLines.join("\n").trim();
+        return { title: s.title, tldr: extractSectionTldr(body), body };
+      })
+      .filter((s) => s.title && s.body),
+  };
+}
+
+function extractCritiqueHighlights(md: string): string[] {
+  const items: string[] = [];
+  for (const line of md.replace(/\r\n?/g, "\n").split("\n")) {
+    if (/^\s*(?:[-*]|\d+\.)\s+/.test(line)) {
+      const boldLead = /^\s*(?:[-*]|\d+\.)\s+\*\*([^*]+)\*\*/.exec(line)?.[1];
+      if (boldLead) {
+        items.push(cleanPlainLine(boldLead));
+      } else {
+        const plain = cleanPlainLine(line);
+        if (plain) items.push(plain.length > 110 ? `${plain.slice(0, 109)}…` : plain);
+      }
+    }
+  }
+  if (!items.length) {
+    const lead = extractLeadSentence(md, 140);
+    if (lead) items.push(lead);
+  }
+  return items.slice(0, 5);
+}
+
+function summarizeDirs(paths: string[]): string {
+  if (!paths.length) return "未限定特定文件";
+  const counts = new Map<string, number>();
+  for (const p of paths) {
+    const norm = p.replaceAll("\\", "/");
+    const parts = norm.split("/");
+    const dir = parts.length >= 2 ? parts.slice(0, 2).join("/") : parts[0];
+    counts.set(dir, (counts.get(dir) || 0) + 1);
+  }
+  const top = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([d, n]) => `${d} (${n})`);
+  return top.join(" · ");
+}
+
+function summarizeTraceEvents(job: JobDetail): string {
+  const events = job.events || [];
+  if (!events.length) return "暂无执行轨迹事件";
+  const counts: Record<string, number> = {};
+  for (const ev of events) counts[ev.type] = (counts[ev.type] || 0) + 1;
+  const startMs = Date.parse(job.startedAt);
+  const endMs = job.status === "running" ? Date.now() : Date.parse(job.finishedAt || job.updatedAt || job.startedAt);
+  let slowestMs = 0;
+  let slowestLabel = "";
+  for (let i = 0; i < events.length; i++) {
+    const t0 = Date.parse(events[i].ts);
+    const t1 = i < events.length - 1 ? Date.parse(events[i + 1].ts) : endMs;
+    const dt = Number.isFinite(t1 - t0) ? Math.max(0, t1 - t0) : 0;
+    if (dt > slowestMs) {
+      slowestMs = dt;
+      slowestLabel = events[i].type;
+    }
+  }
+  const parts = [`共 ${events.length} 步`];
+  if (counts.cmd) parts.push(`命令 ${counts.cmd}`);
+  if (counts.patch) parts.push(`改文件 ${counts.patch}`);
+  if (counts.search) parts.push(`检索 ${counts.search}`);
+  if (counts.tool) parts.push(`工具 ${counts.tool}`);
+  if (counts.error) parts.push(`报错 ${counts.error}`);
+  if (Number.isFinite(endMs - startMs)) parts.push(`总耗时 ${fmtDurationMs(endMs - startMs)}`);
+  if (slowestMs >= 1000) parts.push(`最慢单步 ${fmtDurationMs(slowestMs)} (${slowestLabel})`);
+  return parts.join(" · ");
+}
+
+function renderTraceTimelineHtml(job: JobDetail): string {
+  const events = job.events || [];
+  const jobStartMs = Date.parse(job.startedAt);
+  const isRunning = job.status === "running";
+  const endMs = isRunning ? Date.now() : Date.parse(job.finishedAt || job.updatedAt || job.startedAt);
+  const totalMs = Math.max(1, Number.isFinite(endMs - jobStartMs) ? endMs - jobStartMs : 1);
+
+  const parsed = events.map((ev, idx) => {
+    const tsMs = Date.parse(ev.ts);
+    const safeTs = Number.isFinite(tsMs) ? tsMs : jobStartMs;
+    const offsetMs = Math.max(0, safeTs - jobStartMs);
+    const nextTs = idx < events.length - 1 ? Date.parse(events[idx + 1].ts) : endMs;
+    const safeNext = Number.isFinite(nextTs) ? nextTs : safeTs;
+    const stepMs = Math.max(0, safeNext - safeTs);
+    const isLiveStep = isRunning && idx === events.length - 1;
+    return { ev, safeTs, offsetMs, stepMs, isLiveStep };
+  });
+
+  return `
+    <div class="trace-summary">
+      <div class="row">
+        <span class="badge ${isRunning ? "badge-sky" : "badge-emerald"}">${isRunning ? "实时计时中" : "已结束"}</span>
+        <span class="trace-elapsed"${isRunning ? ` data-live-since="${jobStartMs}" data-live-prefix="总耗时 "` : ""}>总耗时 ${fmtDurationMs(totalMs)}</span>
+      </div>
+      <div class="muted mono">${fmtWallClock(job.startedAt)} → ${isRunning ? "进行中" : fmtWallClock(job.finishedAt || job.updatedAt)} · ${events.length} 步</div>
+    </div>
+    ${
+      parsed.length
+        ? `<div class="trace-timeline">
+            ${parsed
+              .map(({ ev, safeTs, offsetMs, stepMs, isLiveStep }) => {
+                const pct = Math.min(100, Math.max(4, Math.round((stepMs / totalMs) * 100)));
+                const isSlow = !isLiveStep && stepMs >= 15_000;
+                const deltaCls = isLiveStep ? "trace-delta live" : isSlow ? "trace-delta slow" : "trace-delta";
+                const barCls = isLiveStep ? "trace-bar-fill live" : isSlow ? "trace-bar-fill slow" : "trace-bar-fill";
+                return `
+                <div class="trace-node">
+                  <span class="trace-dot type-${esc(ev.type)}${isLiveStep ? " active" : ""}"></span>
+                  <div class="trace-node-head">
+                    <span class="trace-offset">${fmtOffsetMs(offsetMs)}</span>
+                    <span class="badge badge-outline badge-mono">${esc(ev.type)}</span>
+                    <span class="${deltaCls}"${isLiveStep ? ` data-live-since="${safeTs}" data-live-prefix="进行中 "` : ""}>${isLiveStep ? `进行中 ${fmtDurationMs(stepMs)}` : `耗时 ${fmtDurationMs(stepMs)}`}</span>
+                    <span class="trace-wall">${fmtWallClock(ev.ts)}</span>
+                  </div>
+                  <div class="trace-text">${esc(ev.text)}</div>
+                  <div class="trace-bar-track" title="该步骤占总耗时约 ${pct}%">
+                    <div class="${barCls}" style="width:${pct}%"></div>
+                  </div>
+                </div>`;
+              })
+              .join("")}
+          </div>`
+        : `<div class="empty-state">暂无执行事件</div>`
+    }
+  `;
+}
+
+function renderTokenCardHtml(u: TokenUsage | undefined, heading = "Token 消耗与上下文"): string {
+  if (!u) return "";
+  const ctxPct =
+    u.contextWindow && u.lastTotalTokens !== undefined
+      ? Math.min(100, Math.round((u.lastTotalTokens / u.contextWindow) * 1000) / 10)
+      : null;
+  const barCls = ctxPct !== null && ctxPct >= 85 ? "ctx-bar-fill danger" : ctxPct !== null && ctxPct >= 65 ? "ctx-bar-fill warn" : "ctx-bar-fill";
+  return `
+    <div class="token-card">
+      <div class="row-between">
+        <span class="field-label" style="margin:0">${esc(heading)}</span>
+        <span class="badge badge-mono">${fmtTokens(u.totalTokens)} total${u.model ? ` · ${esc(u.model)}` : ""}</span>
+      </div>
+      <div class="token-stats-row">
+        <span class="badge badge-outline">In ${fmtTokens(u.inputTokens)}</span>
+        <span class="badge badge-emerald">Cached ${fmtTokens(u.cachedInputTokens)} (${fmtCacheRate(u)})</span>
+        <span class="badge badge-outline">Out ${fmtTokens(u.outputTokens)}</span>
+        ${u.reasoningOutputTokens > 0 ? `<span class="badge badge-sky">Reason ${fmtTokens(u.reasoningOutputTokens)}</span>` : ""}
+        ${u.source ? `<span class="badge badge-outline">${esc(u.source)}</span>` : ""}
+      </div>
+      ${
+        ctxPct !== null && u.contextWindow
+          ? `<div>
+              <div class="row-between muted mono" style="margin-bottom:4px">
+                <span>上下文占用 ${fmtTokens(u.lastTotalTokens)} / ${fmtTokens(u.contextWindow)}</span>
+                <span>${ctxPct}%</span>
+              </div>
+              <div class="ctx-bar-track"><div class="${barCls}" style="width:${ctxPct}%"></div></div>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderTokenDrawer(usage?: UsageSummary): void {
+  const drawer = $("token-drawer");
+  if (!usage) {
+    drawer.innerHTML = `<div class="muted">暂无 Token 消耗记录（任务执行或读取本地历史后自动统计）。</div>`;
+    return;
+  }
+  const t = usage.todayTotal;
+  const s = usage.scopeTotal;
+  const a = usage.allTotal;
+  const lc = usage.latestContext;
+  const byWorkOrder = usage.byWorkOrder || [];
+  const lcBarCls = lc && lc.percent >= 85 ? "ctx-bar-fill danger" : lc && lc.percent >= 65 ? "ctx-bar-fill warn" : "ctx-bar-fill";
+  const ovTotalTok = (currentSnapshot?.overseerThreads || []).reduce((sum, th) => sum + (th.tokenUsage?.totalTokens || 0), 0);
+  const q = currentSnapshot?.quotaSummary;
+  const quotaHtml = `
+    <div class="token-section">
+      <div class="token-section-head">
+        <span>账号剩余额度（Antigravity + Codex）</span>
+        <span class="muted">${q?.updatedAt ? fmtRelTime(q.updatedAt) : "读取中"}</span>
+      </div>
+      ${
+        q && ((q.agy && q.agy.length) || (q.codex && q.codex.length))
+          ? `<div class="token-model-list">
+              ${[...(q.agy || []), ...(q.codex || [])]
+                .map((w) => {
+                  const pct = Math.max(0, Math.min(100, Math.round(w.remainingPercent)));
+                  const tone = pct <= 15 ? "err" : pct <= 35 ? "warn" : "ok";
+                  const countdown = fmtResetCountdown(w.resetAt);
+                  const resetNote = countdown ? ` · ${countdown}` : "";
+                  return `<div class="st-quota-row">
+                    <div class="st-quota-line"><span>${esc(w.label)}</span><span class="mono">剩余 ${pct}%${esc(resetNote)}</span></div>
+                    <div class="st-meter"><div class="st-meter-fill ${tone}" style="width:${pct}%"></div></div>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : `<div class="muted" style="font-size:11.5px">主控累计已用 ${fmtTokens(ovTotalTok)} tok · 正在采集本地额度（agy 5h/周限额 + Codex 周限额），重启新版后端或完成一轮对话后自动显示。</div>`
+      }
+    </div>
+  `;
+  drawer.innerHTML = `
+    ${quotaHtml}
+    <div class="token-kpi-grid">
+      <div class="token-kpi">
+        <span class="token-kpi-label">今日消耗 (${t.jobCount} 任务)</span>
+        <span class="token-kpi-val">${fmtTokens(t.totalTokens)}</span>
+        <span class="token-kpi-sub">缓存 ${fmtCacheRate(t)} · Out ${fmtTokens(t.outputTokens)}</span>
+      </div>
+      <div class="token-kpi">
+        <span class="token-kpi-label">当前视图 (${s.jobsWithUsage}/${s.jobCount})</span>
+        <span class="token-kpi-val">${fmtTokens(s.totalTokens)}</span>
+        <span class="token-kpi-sub">In ${fmtTokens(s.inputTokens)} · Out ${fmtTokens(s.outputTokens)}</span>
+      </div>
+      <div class="token-kpi">
+        <span class="token-kpi-label">全部累计 (${a.jobsWithUsage}/${a.jobCount})</span>
+        <span class="token-kpi-val">${fmtTokens(a.totalTokens)}</span>
+        <span class="token-kpi-sub">Reason ${fmtTokens(a.reasoningOutputTokens)}</span>
+      </div>
+    </div>
+    ${
+      lc
+        ? `<div>
+            <div class="row-between muted mono" style="margin-bottom:4px">
+              <span class="truncate">上下文 · ${lc.workOrderId ? `${esc(lc.workOrderId)} ` : ""}${esc(lc.title)}</span>
+              <span>${fmtTokens(lc.lastTotalTokens)} / ${fmtTokens(lc.contextWindow)} (${lc.percent}%)</span>
+            </div>
+            <div class="ctx-bar-track"><div class="${lcBarCls}" style="width:${lc.percent}%"></div></div>
+          </div>`
+        : ""
+    }
+    ${
+      byWorkOrder.length
+        ? `<div class="token-section">
+            <div class="token-section-head">
+              <span>按工单消耗 (${byWorkOrder.length})</span>
+              <span class="muted">点击跳转审查</span>
+            </div>
+            <div class="token-model-list">
+              ${byWorkOrder
+                .slice(0, 8)
+                .map(
+                  (w) => `
+                <button type="button" class="token-model-row token-wo-row mono" data-jump-wo="${esc(w.workOrderId)}" title="${esc(w.workOrderId)} · ${esc(w.title)}&#10;总计 ${w.totalTokens.toLocaleString("en-US")} · In ${w.inputTokens.toLocaleString("en-US")} · Cached ${w.cachedInputTokens.toLocaleString("en-US")} · Out ${w.outputTokens.toLocaleString("en-US")}">
+                  <span class="row grow" style="min-width:0; gap:6px">
+                    <span class="badge badge-mono badge-outline" style="font-size:10.5px; padding:0 5px">${esc(w.workOrderId)}</span>
+                    <span class="truncate" style="font-family:var(--font-sans)">${esc(w.title)}</span>
+                  </span>
+                  <span style="flex:0 0 auto"><strong>${fmtTokens(w.totalTokens)}</strong> <span class="muted">(缓存 ${fmtCacheRate(w)})</span></span>
+                </button>`
+                )
+                .join("")}
+            </div>
+          </div>`
+        : ""
+    }
+    ${
+      usage.byModel.length
+        ? `<div class="token-section">
+            <div class="token-section-head"><span>按模型汇总</span></div>
+            <div class="token-model-list">
+              ${usage.byModel
+                .slice(0, 5)
+                .map(
+                  (m) => `
+                <div class="token-model-row mono">
+                  <span class="truncate"><strong>${esc(m.model)}</strong> · ${m.jobCount} 任务</span>
+                  <span>${fmtTokens(m.totalTokens)} (缓存 ${fmtCacheRate(m)})</span>
+                </div>`
+                )
+                .join("")}
+            </div>
+          </div>`
+        : ""
+    }
+  `;
+  drawer.querySelectorAll<HTMLElement>("[data-jump-wo]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.jumpWo;
+      if (id) jumpToWorkOrder(id);
+    });
+  });
+}
+
+function applyDesktopWindowState(st: DesktopWindowState | null): void {
+  if (!st || !isDesktopMode) return;
+  desktopWindowState = st;
+  document.documentElement.dataset.desktopCollapsed = st.collapsed ? "true" : "false";
+  const widthBtn = $("btn-desktop-width");
+  if (widthBtn) {
+    const isWide = (st.expandedBounds?.width ?? 860) >= 680;
+    widthBtn.classList.toggle("pinned", isWide);
+    widthBtn.title = isWide ? "当前宽屏分栏（点击切回 460px 贴边窄窗）" : "当前贴边窄窗（点击切换 860px 宽屏分栏）";
+  }
+  const pinBtn = $("btn-desktop-pin");
+  const pillPinBtn = $("btn-pill-pin");
+  if (pinBtn) {
+    pinBtn.classList.toggle("pinned", Boolean(st.alwaysOnTop));
+    pinBtn.title = st.alwaysOnTop ? "已始终置顶（点击取消置顶）" : "点击始终置顶 (Always on Top)";
+  }
+  if (pillPinBtn) {
+    pillPinBtn.classList.toggle("pinned", Boolean(st.alwaysOnTop));
+    pillPinBtn.title = st.alwaysOnTop ? "已置顶（点击取消置顶）" : "点击始终置顶";
+  }
+  studioFrontend?.syncDesktopState();
+  syncDesktopPolling();
+}
+
+function renderDesktopPill(summary: DesktopSummary | null): void {
+  if (!isDesktopMode) return;
+  const s = summary || desktopSummary;
+  const dot = $("pill-status-dot");
+  const txt = $("pill-status-text");
+  const draftEl = $("pill-draft-badge");
+  const tokEl = $("pill-token-badge");
+  if (!s) {
+    dot.className = "status-dot idle";
+    txt.textContent = "Bridge 待命";
+    draftEl.style.display = "none";
+    tokEl.textContent = "0 tok";
+    return;
+  }
+  const hasRunning = s.runningJobs > 0;
+  const hasDrafts = s.draftWorkOrders > 0;
+  dot.className = `status-dot ${hasRunning ? "running" : hasDrafts ? "degraded" : s.engineState}`;
+  if (hasRunning) {
+    txt.textContent = s.activeJobTitle ? `运行 · ${s.activeJobTitle}` : `运行中 (${s.runningJobs})`;
+    txt.title = s.activeJobTitle || `${s.runningJobs} running`;
+  } else {
+    txt.textContent = "Bridge 待命";
+    txt.title = `${s.sandbox} · ${s.totalJobs} 任务`;
+  }
+  if (hasDrafts) {
+    draftEl.style.display = "inline-flex";
+    draftEl.textContent = `${s.draftWorkOrders} 待审`;
+  } else {
+    draftEl.style.display = "none";
+  }
+  const tokCount = hasRunning && s.activeJobTokens ? s.activeJobTokens : s.todayTokens || s.allTokens;
+  tokEl.textContent = `${fmtTokens(tokCount)} tok`;
+  tokEl.title = `今日 ${fmtTokens(s.todayTokens)} tok · 全部 ${fmtTokens(s.allTokens)} tok`;
+}
+
+function syncDesktopPolling(): void {
+  if (!isDesktopMode) return;
+  const shouldPollExpanded = !desktopWindowState?.collapsed && desktopWindowState?.visible !== false;
+  if (shouldPollExpanded && !pollTimer) {
+    pollTimer = window.setInterval(() => void fetchSnapshot(true), 2500);
+  } else if (!shouldPollExpanded && pollTimer) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
 }
 
 function updateLiveTimers(): void {
@@ -151,8 +970,60 @@ function showToast(msg: string, isError = false): void {
   toastTimer = window.setTimeout(() => el.classList.remove("visible"), 2600);
 }
 
+type UiStylePreset = "apple" | "linear" | "vercel";
+const UI_STYLE_ORDER: UiStylePreset[] = ["apple", "linear", "vercel"];
+const UI_STYLE_LABELS: Record<UiStylePreset, string> = {
+  apple: "Apple 轻盈",
+  linear: "Linear 石墨",
+  vercel: "Vercel 极客",
+};
+
+function applyFrontendMode(mode: FrontendMode, persist = false): void {
+  frontendMode = mode === "classic" ? "classic" : "studio";
+  document.documentElement.setAttribute("data-frontend", frontendMode);
+  if (persist) {
+    try { window.localStorage.setItem("bridge-frontend", frontendMode); } catch { /* ignore */ }
+  }
+  if (currentSnapshot) {
+    if (frontendMode === "studio") {
+      studioFrontend?.render(currentSnapshot, false);
+    } else {
+      renderedOverseerKey = null;
+      renderedOrderKey = null;
+      renderTopbar(currentSnapshot);
+      renderSettings(currentSnapshot);
+      renderOverseer(currentSnapshot, false);
+      renderWorkOrders(currentSnapshot, false);
+      renderTasks(currentSnapshot);
+      renderBoard(currentSnapshot);
+      renderFrictions(currentSnapshot);
+    }
+  }
+}
+
+function toggleFrontendMode(): void {
+  const next: FrontendMode = frontendMode === "studio" ? "classic" : "studio";
+  applyFrontendMode(next, true);
+  showToast(next === "studio" ? "已切到极简原生版（F2 / Alt+V 切换）" : "已切到完整监控版（F2 / Alt+V 切换）");
+}
+
 function applyTheme(theme: "light" | "dark"): void {
   document.documentElement.setAttribute("data-theme", theme);
+}
+
+function applyUiStyle(style: UiStylePreset, persist = false): void {
+  const safe: UiStylePreset = UI_STYLE_ORDER.includes(style) ? style : "apple";
+  document.documentElement.setAttribute("data-style", safe);
+  document.querySelectorAll<HTMLButtonElement>("[data-ui-style]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.uiStyle === safe);
+  });
+  const styleBtn = $("btn-style");
+  if (styleBtn) {
+    styleBtn.title = `当前风格：${UI_STYLE_LABELS[safe]}（点击切换下一套风格）`;
+  }
+  if (persist) {
+    try { window.localStorage.setItem("bridge-ui-style", safe); } catch { /* ignore */ }
+  }
 }
 
 function applyHostTheme(ctx: Record<string, unknown> | undefined): void {
@@ -170,6 +1041,9 @@ function applyHostTheme(ctx: Record<string, unknown> | undefined): void {
 }
 
 async function callServer<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (desktopBridge) {
+    return desktopBridge.invokeTool<T>(name, args);
+  }
   if (standalonePreview) {
     return mockServerCall(name, args) as T;
   }
@@ -312,6 +1186,90 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
     currentSnapshot = snap;
     return snap;
   }
+  if (name === "app_overseer_send") {
+    const prompt = String(args.prompt || "").trim();
+    const stamp = new Date().toISOString();
+    const threads = snap.overseerThreads || (snap.overseerThreads = []);
+    if (args.thread_id) {
+      const hit = threads.find((t) => t.id === args.thread_id);
+      if (hit && prompt) {
+        hit.turns.push({
+          round: hit.turns.length,
+          prompt,
+          startedAt: stamp,
+          finishedAt: stamp,
+          status: "completed",
+          response: `已收到追问：「${prompt.slice(0, 80)}」。\n\n在真实桌面端中，Antigravity 主控会继续复用会话并编排 Codex 更新对应工单。`,
+          steps: ["分析上下文", "检查关联工单状态"],
+        });
+        hit.status = "completed";
+        hit.updatedAt = stamp;
+      }
+    } else if (prompt) {
+      const id = `OV-${String(threads.length + 1).padStart(3, "0")}`;
+      threads.unshift({
+        id,
+        sessionId: "demo-conv-001",
+        conversationId: `conv-mock-${Date.now().toString().slice(-4)}`,
+        title: String(args.title || prompt).slice(0, 80),
+        cwd: String(args.cwd || "D:\\agy-codex-bridge"),
+        mode: (args.mode as OverseerMode) || "auto",
+        status: "completed",
+        createdAt: stamp,
+        updatedAt: stamp,
+        turns: [
+          {
+            round: 0,
+            prompt,
+            startedAt: stamp,
+            finishedAt: stamp,
+            status: "completed",
+            response: `我是 Antigravity 主控（预览模式）。收到你的任务：\n\n> ${prompt}\n\n实际运行中，我会在此目录规划步骤、调用 \`codex_dispatch\` 下发工单，并把生成的 \`WO-xxx\` 实时关联到上方工单栏。`,
+            steps: ["读取目录上下文", "规划拆分任务", "关联 Codex 工单"],
+          },
+        ],
+      });
+    }
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_overseer_abort") {
+    const hit = (snap.overseerThreads || []).find((t) => t.id === args.thread_id);
+    if (hit) hit.status = "aborted";
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_overseer_delete") {
+    snap.overseerThreads = (snap.overseerThreads || []).filter((t) => t.id !== args.thread_id);
+    currentSnapshot = snap;
+    return snap;
+  }
+  if (name === "app_reply_work_order") {
+    const wo = snap.workOrders.find((o) => o.id === args.work_order_id);
+    const prompt = String(args.prompt || "").trim();
+    if (wo && prompt && snap.selectedJob && snap.selectedJob.jobId === wo.jobId) {
+      const nextRound = (snap.selectedJob.whipCount || 0) + 1;
+      const stamp = new Date().toISOString();
+      snap.selectedJob.whipCount = nextRound;
+      snap.selectedJob.updatedAt = stamp;
+      snap.selectedJob.prompts.push({ whipCount: nextRound, ts: stamp, text: prompt });
+      const turns = snap.selectedJob.turns || [];
+      turns.push({
+        round: nextRound,
+        prompt,
+        startedAt: stamp,
+        finishedAt: stamp,
+        status: "completed",
+        response: `已收到你的追问：「${prompt.slice(0, 80)}」。\n\n### 预览模式回复\n实际运行中，Codex 会复用原线程 \`${snap.selectedJob.threadId || "thread"}\` 继续执行并更新本轮 Diff 与 Token。`,
+        eventCount: 2,
+      });
+      snap.selectedJob.turns = turns;
+      wo.status = "reviewing";
+      wo.updatedAt = stamp;
+    }
+    currentSnapshot = snap;
+    return snap;
+  }
   if (name === "app_approve_work_order") {
     const wo = snap.workOrders.find((o) => o.id === args.work_order_id);
     if (wo) {
@@ -417,7 +1375,9 @@ function mockServerCall(name: string, args: Record<string, unknown>): unknown {
 async function openTerminal(params: {
   job_id?: string;
   thread_id?: string;
+  new_session?: boolean;
   cwd?: string;
+  sandbox?: SandboxLevel;
   mode?: TerminalMode;
 }): Promise<void> {
   try {
@@ -501,10 +1461,37 @@ function renderTopbar(snap: Snapshot): void {
   healthEl.className =
     hs.status === "ok" ? "badge badge-emerald" : hs.status === "degraded" ? "badge badge-amber" : "badge badge-rose";
 
+  const tokEl = $("pill-tokens");
+  const u = snap.usageSummary;
+  const qAgy = snap.quotaSummary?.agy?.[0];
+  const qCx = snap.quotaSummary?.codex?.[0];
+  if (qAgy || qCx) {
+    tokEl.textContent =
+      qAgy && qCx
+        ? `额度 · 主控 ${Math.round(qAgy.remainingPercent)}% · Codex ${Math.round(qCx.remainingPercent)}%`
+        : qAgy
+          ? `额度 · 主控 ${Math.round(qAgy.remainingPercent)}%`
+          : `额度 · Codex ${Math.round(qCx!.remainingPercent)}%`;
+    tokEl.title = u
+      ? `鼠标划过预览，点击固定额度与用量面板（今日 ${fmtTokens(u.todayTotal.totalTokens)} · 累计 ${fmtTokens(u.allTotal.totalTokens)}）`
+      : "鼠标划过预览，点击固定额度与用量面板";
+  } else if (u) {
+    const today = u.todayTotal.totalTokens;
+    const all = u.allTotal.totalTokens;
+    const pct = u.latestContext?.percent;
+    const tokNum = today > 0 ? fmtTokens(today) : fmtTokens(all);
+    tokEl.textContent = pct !== undefined ? `额度 · ${tokNum} · ${Math.round(pct)}%` : `额度 · ${tokNum}`;
+    tokEl.title = `鼠标划过预览，点击固定额度与用量面板（今日 ${fmtTokens(today)} · 累计 ${fmtTokens(all)}）`;
+  } else {
+    tokEl.textContent = "额度 · 0";
+    tokEl.title = "鼠标划过预览，点击固定额度与用量面板";
+  }
+  renderTokenDrawer(u);
+
   const draftEl = $("pill-drafts");
   if ((snap.counts.draftWorkOrders || 0) > 0) {
     draftEl.style.display = "inline-flex";
-    draftEl.textContent = `${snap.counts.draftWorkOrders} 待审工单`;
+    draftEl.textContent = `${snap.counts.draftWorkOrders} 待审`;
   } else {
     draftEl.style.display = "none";
   }
@@ -513,19 +1500,26 @@ function renderTopbar(snap: Snapshot): void {
   const openFr = snap.counts.openFrictions || 0;
   if (openFr > 0) {
     frEl.style.display = "inline-flex";
-    frEl.textContent = `${openFr} 卡顿待优化`;
+    frEl.textContent = `${openFr} 卡顿`;
   } else {
     frEl.style.display = "none";
   }
 
   const runEl = $("pill-running");
-  if (snap.engine.runningJobs > 0) {
+  const totalRunning = snap.engine.runningJobs + (snap.counts.overseerRunning || 0);
+  if (totalRunning > 0) {
     runEl.style.display = "inline-flex";
-    runEl.textContent = `${snap.engine.runningJobs} running`;
+    runEl.textContent =
+      (snap.counts.overseerRunning || 0) > 0 && snap.engine.runningJobs > 0
+        ? `主控 ${snap.counts.overseerRunning} · Codex ${snap.engine.runningJobs}`
+        : (snap.counts.overseerRunning || 0) > 0
+          ? `主控思考中`
+          : `${snap.engine.runningJobs} running`;
   } else {
     runEl.style.display = "none";
   }
 
+  $("cnt-overseer").textContent = String((snap.overseerThreads || []).length);
   $("cnt-orders").textContent = String(snap.counts.workOrders || snap.workOrders?.length || 0);
   $("cnt-tasks").textContent = String(snap.scope === "all" ? snap.counts.all : snap.counts.session);
   $("cnt-board").textContent = String(snap.board ? snap.board.messages.length : 0);
@@ -545,27 +1539,60 @@ function renderSettings(snap: Snapshot): void {
   const autoTerminal = Boolean(settings.autoOpenTerminal);
   ($("chk-auto-terminal") as HTMLInputElement).checked = autoTerminal;
   ($("chk-auto-terminal-quick") as HTMLInputElement).checked = autoTerminal;
+  const proxyInput = $("inp-proxy-url") as HTMLInputElement | null;
+  if (proxyInput && document.activeElement !== proxyInput) {
+    proxyInput.value = settings.proxyUrl || "";
+  }
 
   const modelSel = $("sel-model") as HTMLSelectElement;
-  const models = snap.models || [];
-  const options = [
-    `<option value="">(Codex 默认模型)</option>`,
-    ...models.map((m) => `<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`),
-  ];
-  if (settings.model && !models.some((m) => m.id === settings.model)) {
-    options.push(`<option value="${esc(settings.model)}">${esc(settings.model)}</option>`);
-  }
-  modelSel.innerHTML = options.join("");
+  const models = getCodexModels(snap, settings.model);
+  modelSel.innerHTML = renderModelOptionsHtml(models, settings.model || "", "(Codex 默认模型)", esc);
   modelSel.value = settings.model || "";
 
-  const sessSel = $("sel-session") as HTMLSelectElement;
-  const sessOpts = snap.sessions.map(
-    (s) => `<option value="${esc(s.sessionId)}">${esc(s.label)} (${s.jobCount})</option>`
-  );
-  if (activeSessionId && !snap.sessions.some((s) => s.sessionId === activeSessionId)) {
-    sessOpts.unshift(`<option value="${esc(activeSessionId)}">${esc(activeSessionId.slice(0, 16))}</option>`);
+  const effortSel = $("sel-effort") as HTMLSelectElement;
+  const efforts = getCodexEfforts(snap, settings.model, settings.reasoningEffort);
+  effortSel.innerHTML = efforts.map((e) => `<option value="${esc(e)}"${e === settings.reasoningEffort ? " selected" : ""}>${esc(e)}</option>`).join("");
+  effortSel.value = settings.reasoningEffort;
+
+  const ovModelSel = $("sel-ov-model") as HTMLSelectElement | null;
+  const ovTierSel = $("sel-ov-tier") as HTMLSelectElement | null;
+  const savedOvModel = pendingSettings?.overseerModel ?? getSavedOverseerModel(snap);
+  if (ovModelSel && ovTierSel) {
+    syncOverseerFamilySelects(snap, ovModelSel, ovTierSel, savedOvModel, "(Antigravity 默认模型)");
   }
-  sessSel.innerHTML = sessOpts.length ? sessOpts.join("") : `<option value="">未绑定会话</option>`;
+
+  const sessSel = $("sel-session") as HTMLSelectElement;
+  const sessionCwd = new Map<string, string>();
+  for (const t of snap.overseerThreads || []) {
+    if (t.sessionId && t.cwd && !sessionCwd.has(t.sessionId)) sessionCwd.set(t.sessionId, t.cwd);
+  }
+  for (const wo of snap.workOrders || []) {
+    if (wo.sessionId && wo.cwd && !sessionCwd.has(wo.sessionId)) sessionCwd.set(wo.sessionId, wo.cwd);
+  }
+  for (const j of snap.jobs || []) {
+    if (j.sessionId && j.cwd && !sessionCwd.has(j.sessionId)) sessionCwd.set(j.sessionId, j.cwd);
+  }
+  const allSessions = [...snap.sessions];
+  if (activeSessionId && !allSessions.some((s) => s.sessionId === activeSessionId)) {
+    allSessions.unshift({ sessionId: activeSessionId, label: activeSessionId.slice(0, 16), jobCount: 0, pinCount: 0, messageCount: 0 });
+  }
+  if (!allSessions.length) {
+    sessSel.innerHTML = `<option value="">未绑定会话</option>`;
+  } else {
+    const sessGroups = groupByFolder(
+      allSessions,
+      (s) => sessionCwd.get(s.sessionId),
+      () => undefined
+    );
+    sessSel.innerHTML = sessGroups
+      .map(
+        (grp) =>
+          `<optgroup label="${esc(grp.name)}${grp.key !== "__unknown__" ? ` — ${esc(grp.path)}` : ""}">${grp.items
+            .map((s) => `<option value="${esc(s.sessionId)}">${esc(s.label)} (${s.jobCount})</option>`)
+            .join("")}</optgroup>`
+      )
+      .join("");
+  }
   if (activeSessionId) sessSel.value = activeSessionId;
 
   $("btn-scope").textContent = scope === "all" ? "全部会话" : "本会话";
@@ -656,6 +1683,2087 @@ async function exportWorkOrders(ids?: string[]): Promise<void> {
   }
 }
 
+interface FolderGroup<T> {
+  key: string;
+  path: string;
+  name: string;
+  isPreferred: boolean;
+  latestMs: number;
+  latestIso?: string;
+  items: T[];
+}
+
+function normalizeFolderKey(cwd?: string): string {
+  const clean = (cwd || "").trim().replace(/[\\/]+$/, "");
+  if (!clean) return "__unknown__";
+  return clean.replaceAll("/", "\\").toLowerCase();
+}
+
+function folderBasename(cwd?: string): string {
+  const clean = (cwd || "").trim().replace(/[\\/]+$/, "");
+  if (!clean) return "未记录目录";
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+function groupByFolder<T>(
+  items: T[],
+  getCwd: (item: T) => string | undefined,
+  getUpdatedAt: (item: T) => string | undefined,
+  preferredCwd?: string
+): FolderGroup<T>[] {
+  const prefKey = preferredCwd ? normalizeFolderKey(preferredCwd) : "";
+  const map = new Map<string, FolderGroup<T>>();
+  for (const item of items) {
+    const rawPath = (getCwd(item) || "").trim();
+    const key = normalizeFolderKey(rawPath);
+    const tsIso = getUpdatedAt(item);
+    const tsMs = tsIso ? Date.parse(tsIso) || 0 : 0;
+    let grp = map.get(key);
+    if (!grp) {
+      grp = {
+        key,
+        path: rawPath || "未记录目录",
+        name: folderBasename(rawPath),
+        isPreferred: Boolean(prefKey && prefKey !== "__unknown__" && key === prefKey),
+        latestMs: tsMs,
+        latestIso: tsIso,
+        items: [],
+      };
+      map.set(key, grp);
+    }
+    grp.items.push(item);
+    if (tsMs > grp.latestMs) {
+      grp.latestMs = tsMs;
+      grp.latestIso = tsIso;
+    }
+  }
+  return [...map.values()].sort((a, b) => {
+    if (a.isPreferred !== b.isPreferred) return a.isPreferred ? -1 : 1;
+    if (a.key === "__unknown__" && b.key !== "__unknown__") return 1;
+    if (b.key === "__unknown__" && a.key !== "__unknown__") return -1;
+    return b.latestMs - a.latestMs;
+  });
+}
+
+function isFolderGroupOpen(
+  scopeId: string,
+  grp: FolderGroup<unknown>,
+  index: number,
+  defaultOpen: boolean,
+  forceSearchOpen = false
+): boolean {
+  if (forceSearchOpen) return true;
+  const key = `${scopeId}::${grp.key}`;
+  if (folderToggleOverrides.has(key)) return Boolean(folderToggleOverrides.get(key));
+  return defaultOpen || grp.isPreferred || index < 3;
+}
+
+function syncFolderGroupsFromDom(container: HTMLElement, scopeId: string): void {
+  container.querySelectorAll<HTMLDetailsElement>("details.folder-group[data-folder-key]").forEach((el) => {
+    const k = el.dataset.folderKey;
+    if (k) folderToggleOverrides.set(`${scopeId}::${k}`, el.open);
+  });
+}
+
+function bindFolderGroupToggles(container: HTMLElement, scopeId: string): void {
+  container.querySelectorAll<HTMLElement>(".folder-group[data-folder-key]").forEach((el) => {
+    const k = el.dataset.folderKey;
+    if (!k) return;
+    if (el.tagName === "DETAILS") {
+      el.addEventListener("toggle", () => {
+        folderToggleOverrides.set(`${scopeId}::${k}`, (el as HTMLDetailsElement).open);
+        persistFolderOverrides();
+      });
+    } else {
+      const head = el.querySelector<HTMLElement>(".folder-group-head");
+      head?.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = el.dataset.open !== "true";
+        el.dataset.open = next ? "true" : "false";
+        head.setAttribute("aria-expanded", next ? "true" : "false");
+        folderToggleOverrides.set(`${scopeId}::${k}`, next);
+        persistFolderOverrides();
+      });
+    }
+  });
+}
+
+const FOLDER_ICON_SVG = `<svg class="ico folder-ico" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`;
+const OVERSEER_ICON_SVG = `<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>`;
+const CODEX_ICON_SVG = `<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`;
+
+function collectRecentDirectories(snap: Snapshot | null): string[] {
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  const add = (dir?: string) => {
+    const clean = dir?.trim();
+    if (!clean) return;
+    const key = clean.replace(/[\\/]+$/, "").toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(clean);
+  };
+  for (const t of snap?.overseerThreads || []) add(t.cwd);
+  for (const wo of snap?.workOrders || []) add(wo.cwd);
+  for (const j of snap?.jobs || []) add(j.cwd);
+  for (const s of dispatchThreads) add(s.cwd);
+  for (const s of localSessions) add(s.cwd);
+  return dirs.slice(0, 6);
+}
+
+function overseerStatusLabel(status: string): string {
+  if (status === "running") return "思考编排中";
+  if (status === "completed") return "就绪";
+  if (status === "aborted") return "已中断";
+  return "报错";
+}
+
+function overseerModeLabel(mode: string): string {
+  if (mode === "auto") return "auto 编排";
+  if (mode === "accept-edits") return "accept-edits";
+  return "plan 只读";
+}
+
+function syncOverseerFamilySelects(
+  snap: Snapshot | null,
+  famSel: HTMLSelectElement,
+  tierSel: HTMLSelectElement,
+  modelId: string,
+  defaultLabel: string
+): void {
+  const families = groupOverseerModels(snap, modelId);
+  const sel = resolveOverseerSelection(families, modelId);
+  famSel.innerHTML = [
+    `<option value=""${!sel.family ? " selected" : ""}>${esc(defaultLabel)}</option>`,
+    ...families.map((g) => `<option value="${esc(g.family)}"${g.family === sel.family ? " selected" : ""}>${esc(g.family)}</option>`),
+  ].join("");
+  famSel.value = sel.family;
+  const group = families.find((g) => g.family === sel.family);
+  if (group) {
+    tierSel.disabled = false;
+    tierSel.innerHTML = group.tiers
+      .map((t) => `<option value="${esc(t.id)}"${t.id === sel.id ? " selected" : ""}>${esc(t.tier)}</option>`)
+      .join("");
+    tierSel.value = sel.id;
+  } else {
+    tierSel.disabled = true;
+    tierSel.innerHTML = `<option value="">跟随默认</option>`;
+    tierSel.value = "";
+  }
+}
+
+function handleOverseerFamilyChange(
+  snap: Snapshot | null,
+  famSel: HTMLSelectElement,
+  tierSel: HTMLSelectElement
+): string {
+  const famName = famSel.value;
+  if (!famName) {
+    tierSel.disabled = true;
+    tierSel.innerHTML = `<option value="">跟随默认</option>`;
+    tierSel.value = "";
+    return "";
+  }
+  const families = groupOverseerModels(snap);
+  const group = families.find((g) => g.family === famName);
+  if (!group) return "";
+  const prevTier = tierSel.options[tierSel.selectedIndex]?.textContent || "";
+  const picked = pickTierInFamily(group, prevTier);
+  tierSel.disabled = false;
+  tierSel.innerHTML = group.tiers
+    .map((t) => `<option value="${esc(t.id)}"${t.id === picked.id ? " selected" : ""}>${esc(t.tier)}</option>`)
+    .join("");
+  tierSel.value = picked.id;
+  return picked.id;
+}
+
+const GOAL_ICON_SVG = `<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`;
+let classicNewOvGoalOn = false;
+let classicNewOvGoalText = "";
+let classicAdvisorTimer = 0;
+let activeClassicHandoffDraft: HandoffDraftState | null = null;
+
+function bindClassicHandoffLinks(container: HTMLElement): void {
+  container.querySelectorAll<HTMLElement>("[data-hoff-jump-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.hoffJumpId || "";
+      const kind = btn.dataset.hoffJumpKind;
+      if (!targetId) return;
+      if (kind === "codex") {
+        selectedOrderId = targetId;
+        activeReviewSubtab = "summary";
+        renderedOrderKey = null;
+        switchTab("orders");
+      } else {
+        overseerDraftMode = false;
+        selectedOverseerId = targetId;
+        renderedOverseerKey = null;
+        switchTab("overseer");
+      }
+      rerenderActiveFrontend();
+    });
+  });
+}
+
+function renderAndBindClassicHandoff(slotEl: HTMLElement | null, sourceKey: string, snap: Snapshot): void {
+  if (!slotEl) return;
+  const draft = activeClassicHandoffDraft && activeClassicHandoffDraft.sourceKey === sourceKey ? activeClassicHandoffDraft : null;
+  slotEl.innerHTML = renderInlineHandoffCardHtml(draft, snap, esc);
+  if (!draft) return;
+
+  slotEl.querySelector("[data-hoff-cancel]")?.addEventListener("click", () => {
+    activeClassicHandoffDraft = null;
+    slotEl.innerHTML = "";
+  });
+  slotEl.querySelectorAll<HTMLElement>("[data-hoff-split-mode]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      if (!activeClassicHandoffDraft || activeClassicHandoffDraft.sourceKey !== sourceKey) return;
+      activeClassicHandoffDraft.splitMode = tab.dataset.hoffSplitMode === "with-work-order" ? "with-work-order" : "overseer-only";
+      renderAndBindClassicHandoff(slotEl, sourceKey, currentSnapshot || snap);
+    });
+  });
+  slotEl.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-hoff-field]").forEach((el) => {
+    const field = el.dataset.hoffField;
+    const onChange = () => {
+      if (!activeClassicHandoffDraft || activeClassicHandoffDraft.sourceKey !== sourceKey) return;
+      if (field === "title") activeClassicHandoffDraft.title = el.value;
+      else if (field === "prompt") activeClassicHandoffDraft.prompt = el.value;
+      else if (field === "carryContext") activeClassicHandoffDraft.carryContext = (el as HTMLInputElement).checked;
+      else if (field === "resumeAgyConversationId") {
+        activeClassicHandoffDraft.resumeAgyConversationId = el.value;
+        const hit = (currentSnapshot?.agyConversations || snap.agyConversations || []).find((c) => c.id === el.value);
+        if (hit && !activeClassicHandoffDraft.title.trim()) activeClassicHandoffDraft.title = hit.title;
+        renderAndBindClassicHandoff(slotEl, sourceKey, currentSnapshot || snap);
+      } else if (field === "policy") activeClassicHandoffDraft.policy = el.value as HandoffDraftState["policy"];
+      else if (field === "model") {
+        activeClassicHandoffDraft.model = el.value;
+        const effSel = slotEl.querySelector<HTMLSelectElement>('[data-hoff-field="effort"]');
+        if (effSel) {
+          const effList = getCodexEfforts(currentSnapshot || snap, el.value, activeClassicHandoffDraft.effort);
+          const nextEff = effList.includes(activeClassicHandoffDraft.effort) ? activeClassicHandoffDraft.effort : effList.includes("high") ? "high" : effList[0] || "high";
+          activeClassicHandoffDraft.effort = nextEff;
+          effSel.innerHTML = renderEffortOptionsHtml(effList, nextEff, esc);
+          effSel.value = nextEff;
+        }
+      } else if (field === "effort") activeClassicHandoffDraft.effort = el.value;
+      else if (field === "targetOverseer") activeClassicHandoffDraft.targetOverseer = el.value;
+      else if (field === "resumeThreadId") activeClassicHandoffDraft.resumeThreadId = el.value;
+    };
+    el.addEventListener("input", onChange);
+    el.addEventListener("change", onChange);
+  });
+
+  slotEl.querySelectorAll<HTMLElement>("[data-hoff-submit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!activeClassicHandoffDraft || activeClassicHandoffDraft.submitting) return;
+      const rawMode = btn.dataset.hoffSubmit;
+      const mode: "overseer" | "draft" | "dispatch" =
+        rawMode === "overseer" ? "overseer" : rawMode === "dispatch" ? "dispatch" : "draft";
+      activeClassicHandoffDraft.submitting = true;
+      renderAndBindClassicHandoff(slotEl, sourceKey, currentSnapshot || snap);
+      try {
+        const latestSnap = currentSnapshot || snap;
+        const res = await executeLinkedHandoff({
+          draft: activeClassicHandoffDraft,
+          mode,
+          snap: latestSnap,
+          scope,
+          callServer,
+          overseerModel: getSavedOverseerModel(latestSnap) || undefined,
+        });
+        activeClassicHandoffDraft = null;
+        slotEl.innerHTML = "";
+        if (res.newOverseerId) {
+          overseerDraftMode = false;
+          selectedOverseerId = res.newOverseerId;
+          renderedOverseerKey = null;
+          switchTab("overseer");
+        } else if (res.newWorkOrderId) {
+          selectedOrderId = res.newWorkOrderId;
+          activeReviewSubtab = "summary";
+          renderedOrderKey = null;
+          switchTab("orders");
+        }
+        applySnapshot(res.snapshot);
+        const parts = [res.newOverseerId ? `新对话 ${res.newOverseerId}` : "", res.newWorkOrderId ? `关联工单 ${res.newWorkOrderId}` : ""].filter(Boolean);
+        showToast(`✨ 已分出并连接：${parts.join(" · ")}`);
+      } catch (err) {
+        if (activeClassicHandoffDraft) activeClassicHandoffDraft.submitting = false;
+        showToast(String(err), true);
+        renderAndBindClassicHandoff(slotEl, sourceKey, currentSnapshot || snap);
+      }
+    });
+  });
+}
+
+function openClassicHandoffCard(opts: {
+  slotEl: HTMLElement | null;
+  sourceKey: string;
+  sourceLabel: string;
+  cwd: string;
+  title?: string;
+  prompt?: string;
+  splitMode?: "overseer-only" | "with-work-order";
+  targetOverseer?: string;
+  resumeThreadId?: string;
+  snap: Snapshot;
+}): void {
+  activeClassicHandoffDraft = {
+    sourceKey: opts.sourceKey,
+    sourceLabel: opts.sourceLabel,
+    cwd: opts.cwd || "",
+    title: (opts.title || "").trim(),
+    prompt: (opts.prompt || "").trim(),
+    splitMode: opts.splitMode || (opts.sourceKey.startsWith("OV:") ? "overseer-only" : "with-work-order"),
+    carryContext: true,
+    resumeAgyConversationId: "",
+    policy: opts.snap.settings.sandbox === "read-only" ? "read-only" : "write-worktree",
+    model: opts.snap.settings.model || "",
+    effort: opts.snap.settings.reasoningEffort || "high",
+    targetOverseer: opts.targetOverseer || "__new__",
+    resumeThreadId: opts.resumeThreadId || "",
+    submitting: false,
+  };
+  renderAndBindClassicHandoff(opts.slotEl, opts.sourceKey, opts.snap);
+  const focusEl =
+    opts.slotEl?.querySelector<HTMLElement>(activeClassicHandoffDraft.title ? '[data-hoff-field="prompt"]' : '[data-hoff-field="title"]');
+  focusEl?.focus();
+}
+
+let btwDrawerCtrl: ReturnType<typeof createBtwDrawerController> | null = null;
+
+function getBtwDrawer() {
+  if (!btwDrawerCtrl) {
+    btwDrawerCtrl = createBtwDrawerController({
+      callServer,
+      getActiveSessionId: () => activeSessionId,
+      getScope: () => scope,
+      esc,
+      fmtTokens,
+      renderMarkdown,
+      showToast,
+      onPromoteToNewThread(btwCtx, entry) {
+        const carry = [
+          `基于 /btw 侧栏讨论展开正式任务：`,
+          `问题：${entry.prompt}`,
+          ...(entry.answer ? [`侧栏参考结论：${entry.answer.slice(0, 600)}`] : []),
+          "",
+          "请在此基础上继续推进：",
+        ].join("\n");
+        if (frontendMode === "studio" && studioFrontend) {
+          studioFrontend.openNewWithDraft(btwCtx.target === "overseer" ? "overseer" : "codex", btwCtx.cwd, carry);
+          showToast("已将 /btw 内容转为新对话草稿");
+          return;
+        }
+        if (btwCtx.target === "overseer") {
+          overseerDraftMode = true;
+          overseerDraftByThread.set("__new__", carry);
+          renderedOverseerKey = null;
+          switchTab("overseer");
+          rerenderActiveFrontend();
+          ($("ov-new-prompt") as HTMLTextAreaElement | null)?.focus();
+        } else {
+          openDispatchStudio({ mode: "new", cwd: btwCtx.cwd || undefined });
+          const dispEl = $("inp-dispatch-prompt") as HTMLTextAreaElement | null;
+          if (dispEl) {
+            dispEl.value = carry;
+            dispEl.focus();
+          }
+        }
+        showToast("已将 /btw 内容转为新对话草稿");
+      },
+    });
+  }
+  return btwDrawerCtrl;
+}
+
+async function compactWorkOrder(woId: string): Promise<void> {
+  const snap = currentSnapshot;
+  const wo = snap?.workOrders?.find((o) => o.id === woId);
+  if (!snap || !wo) return;
+  showToast(`正在调用 Codex 原生压缩 ${wo.id} 上下文…`);
+  try {
+    const res = await callServer<{ compacted: boolean; snapshot?: Snapshot }>("app_compact_thread", {
+      session_id: wo.sessionId || activeSessionId,
+      scope,
+      selected_job_id: wo.jobId || selectedJobId || undefined,
+      work_order_id: wo.id,
+    });
+    if (res?.snapshot) applySnapshot(res.snapshot);
+    showToast(`✨ ${wo.id} 上下文已完成原生压缩，可继续对话`);
+  } catch (err) {
+    showToast(`压缩失败: ${String(err)}`, true);
+  }
+}
+
+function buildClassicSiblings(snap: Snapshot, role: "overseer" | "codex"): SiblingThreadCandidate[] {
+  if (role === "overseer") {
+    return (snap.overseerThreads || []).map((t) => ({
+      id: t.id,
+      kind: "overseer" as const,
+      title: t.title,
+      cwd: t.cwd,
+      corpusText: [t.turns[0]?.prompt || "", t.turns[t.turns.length - 1]?.prompt || ""].join("\n"),
+    }));
+  }
+  return (snap.workOrders || [])
+    .filter((o) => o.status !== "cancelled" && o.status !== "draft")
+    .map((o) => ({
+      id: o.id,
+      kind: "codex" as const,
+      title: o.title,
+      cwd: o.cwd,
+      corpusText: [o.goal || "", o.prompt.slice(0, 400)].join("\n"),
+    }));
+}
+
+function updateClassicAdvisor(opts: {
+  slotEl: HTMLElement | null;
+  role: "overseer" | "codex";
+  snap: Snapshot;
+  currentId: string;
+  currentTitle: string;
+  currentCwd: string;
+  currentCorpusText: string;
+  turnCount: number;
+  totalTokens?: number;
+  contextPercent?: number;
+  canCompact?: boolean;
+  lastAssistantResponse?: string | null;
+  draftText: string;
+}): void {
+  const { slotEl } = opts;
+  if (!slotEl) return;
+  const advKey = `${opts.role}:${opts.currentId}`;
+  const evalInput = {
+    role: opts.role,
+    currentId: opts.currentId,
+    currentTitle: opts.currentTitle,
+    currentCwd: opts.currentCwd,
+    currentCorpusText: opts.currentCorpusText,
+    turnCount: opts.turnCount,
+    totalTokens: opts.totalTokens,
+    contextPercent: opts.contextPercent,
+    canCompact: opts.canCompact,
+    lastAssistantResponse: opts.lastAssistantResponse,
+    draftText: opts.draftText,
+    siblings: buildClassicSiblings(opts.snap, opts.role),
+  };
+  const advice = evaluateThreadSwitchAdvice(evalInput, { manualOpen: isThreadAdviceExpanded(advKey) });
+  const badge = getThreadAdviceBadge(evalInput);
+  const toggleBtn = $(opts.role === "overseer" ? "btn-cl-ov-adv" : "btn-cl-wo-adv") as HTMLButtonElement | null;
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("has-notice", badge.hasNotice);
+    toggleBtn.classList.toggle("active", Boolean(advice));
+    toggleBtn.setAttribute("aria-expanded", advice ? "true" : "false");
+    toggleBtn.title = badge.title;
+    toggleBtn.innerHTML = `${badge.hasNotice ? `<span class="st-adv-dot" aria-hidden="true"></span>` : ""}<span>${esc(badge.label)}</span>`;
+  }
+  slotEl.innerHTML = renderThreadAdviceHtml(advice, esc);
+  slotEl.querySelectorAll<HTMLElement>("[data-tadv-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.tadvAction;
+      const inputEl = $(opts.role === "overseer" ? "ov-reply-input" : "wo-reply-input") as HTMLTextAreaElement | null;
+      const draftMap = opts.role === "overseer" ? overseerDraftByThread : composerDraftByOrder;
+      const curDraft = (inputEl?.value ?? draftMap.get(opts.currentId) ?? "").trim();
+      if (action === "dismiss") {
+        setThreadAdviceExpanded(advKey, false);
+        if (btn.dataset.tadvDismiss) dismissThreadAdvice(btn.dataset.tadvDismiss);
+        slotEl.innerHTML = "";
+        if (toggleBtn) {
+          toggleBtn.classList.remove("active");
+          toggleBtn.setAttribute("aria-expanded", "false");
+        }
+      } else if (action === "ask-btw") {
+        const q = extractSlashBtw(curDraft) || curDraft;
+        if (!q) return;
+        setThreadAdviceExpanded(advKey, false);
+        if (toggleBtn) {
+          toggleBtn.classList.remove("active");
+          toggleBtn.setAttribute("aria-expanded", "false");
+        }
+        if (inputEl) {
+          inputEl.value = "";
+          inputEl.style.height = "44px";
+        }
+        draftMap.set(opts.currentId, "");
+        slotEl.innerHTML = "";
+        const latestSnap = currentSnapshot || opts.snap;
+        if (opts.role === "overseer") {
+          getBtwDrawer().open(
+            {
+              key: `OV:${opts.currentId}`,
+              target: "overseer",
+              title: `${opts.currentId} · ${opts.currentTitle}`,
+              overseerThreadId: opts.currentId,
+              cwd: opts.currentCwd,
+            },
+            q,
+            true
+          );
+        } else {
+          const woHit = latestSnap.workOrders.find((o) => o.id === opts.currentId);
+          const jobHit = woHit?.jobId ? latestSnap.jobs.find((j) => j.jobId === woHit.jobId) : undefined;
+          getBtwDrawer().open(
+            {
+              key: `WO:${opts.currentId}`,
+              target: "codex",
+              title: `${opts.currentId} · ${opts.currentTitle}`,
+              workOrderId: opts.currentId,
+              threadId: jobHit?.threadId || woHit?.resumeLocalThreadId,
+              cwd: opts.currentCwd,
+              supportsNativeFork: latestSnap.codexCapabilities?.forkBtw,
+            },
+            q,
+            true
+          );
+        }
+      } else if (action === "compact-thread") {
+        if (opts.role === "codex") void compactWorkOrder(opts.currentId);
+      } else if (action === "switch-existing") {
+        const targetId = btn.dataset.tadvTarget || "";
+        if (!targetId) return;
+        if (curDraft) {
+          draftMap.set(opts.currentId, "");
+          const prev = (draftMap.get(targetId) || "").trim();
+          draftMap.set(targetId, prev ? `${prev}\n${curDraft}` : curDraft);
+        }
+        if (opts.role === "overseer") {
+          overseerDraftMode = false;
+          selectedOverseerId = targetId;
+          renderedOverseerKey = null;
+          switchTab("overseer");
+        } else {
+          selectedOrderId = targetId;
+          activeReviewSubtab = "summary";
+          renderedOrderKey = null;
+          switchTab("orders");
+        }
+        rerenderActiveFrontend();
+        showToast(curDraft ? `已带着草稿切换到 ${targetId}` : `已切换到 ${targetId}`);
+      } else if (action === "open-new") {
+        const carry = buildCarryNewPrompt({
+          currentId: opts.currentId,
+          currentTitle: opts.currentTitle,
+          draftText: curDraft,
+          suggestedTitle: btn.dataset.tadvTitle || undefined,
+        });
+        if (curDraft) {
+          draftMap.set(opts.currentId, "");
+          if (inputEl) {
+            inputEl.value = "";
+            inputEl.style.height = "44px";
+          }
+        }
+        const hSlot = $(opts.role === "overseer" ? "cl-ov-handoff" : "cl-wo-handoff") as HTMLElement | null;
+        openClassicHandoffCard({
+          slotEl: hSlot,
+          sourceKey: `${opts.role === "overseer" ? "OV" : "WO"}:${opts.currentId}`,
+          sourceLabel: `${opts.currentId} · ${opts.currentTitle}`,
+          cwd: opts.currentCwd,
+          title: btn.dataset.tadvTitle || (curDraft ? curDraft.split(/\r?\n/)[0].slice(0, 72) : ""),
+          prompt: curDraft || carry,
+          snap: currentSnapshot || opts.snap,
+        });
+        setThreadAdviceExpanded(advKey, false);
+        if (toggleBtn) {
+          toggleBtn.classList.remove("active");
+          toggleBtn.setAttribute("aria-expanded", "false");
+        }
+        slotEl.innerHTML = "";
+      }
+    });
+  });
+}
+
+function extractClassicSlashGoal(rawPrompt: string): { goalText: string; prompt: string } | null {
+  const m = /^\/(?:goal|目标)(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
+  if (!m) return null;
+  const body = (m[1] || "").trim();
+  if (!body) return null;
+  return { goalText: body.split(/\r?\n/)[0].trim().slice(0, 220), prompt: body };
+}
+
+function renderClassicGoalDockHtml(enabled: boolean, goalText: string, inputId: string, closeAttr: string): string {
+  if (!enabled) return "";
+  return `
+    <div class="st-goal-dock">
+      <span class="st-goal-dock-tag">/goal</span>
+      <input id="${esc(inputId)}" type="text" class="st-goal-dock-input" value="${esc(goalText)}" placeholder="可选：补充固定目标；留空则自动汇总你说的话以 /goal 派给 Codex" />
+      <button type="button" class="st-q-btn danger" ${closeAttr} title="关闭 Goal 模式">×</button>
+    </div>
+  `;
+}
+
+function renderOverseer(snap: Snapshot, preserveDetail = false): void {
+  const listEl = $("overseer-list");
+  const detailEl = $("overseer-detail-container");
+  if (!listEl || !detailEl) return;
+
+  const threads = snap.overseerThreads || [];
+  const allOrders = snap.workOrders || [];
+  const unmountedAgy = filterUnmountedAgyConversations(snap);
+  if (threads.length && !overseerDraftMode && (!selectedOverseerId || !threads.some((t) => t.id === selectedOverseerId))) {
+    selectedOverseerId = threads[0].id;
+  }
+  const clOvSig = [
+    selectedOverseerId || "",
+    overseerDraftMode ? "1" : "0",
+    classicLocalAgyQuery,
+    classicLocalAgyShowAll ? "1" : "0",
+    threads.map((t) => `${t.id}:${t.status}:${t.updatedAt}:${t.title}:${t.tokenUsage?.totalTokens || 0}`).join("|"),
+    allOrders.map((o) => `${o.id}:${o.sessionId || ""}:${o.status}`).join(","),
+    unmountedAgy.map((c) => `${c.id}:${c.modifiedAt || ""}:${c.title}`).join("|"),
+  ].join("::");
+  if (preserveDetail && lastClassicOvListSig === clOvSig && listEl.children.length > 0) {
+    const active = overseerDraftMode ? null : threads.find((t) => t.id === selectedOverseerId) || null;
+    renderOverseerDetail(active, snap, preserveDetail);
+    return;
+  }
+  const prevListScroll = listEl.scrollTop;
+  const filterClassicLocalAgy = (q: string) => {
+    const terms = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return unmountedAgy;
+    return unmountedAgy.filter((c) => {
+      const hay = `${c.title} ${c.id} ${c.modifiedAt || ""}`.toLowerCase();
+      return terms.every((term) => hay.includes(term));
+    });
+  };
+  const renderClassicLocalAgyItems = (q: string) => {
+    const matched = filterClassicLocalAgy(q);
+    if (!matched.length) {
+      return `<div class="st-local-agy-empty">未找到匹配「${esc(q.trim())}」的本机对话</div>`;
+    }
+    const limit = q.trim() || classicLocalAgyShowAll ? matched.length : 8;
+    const rows = matched
+      .slice(0, limit)
+      .map(
+        (c) => `
+        <div class="item-row" data-resume-agy-conv="${esc(c.id)}" data-resume-agy-title="${esc(c.title)}" style="cursor:pointer" title="点击接续：${esc(c.title)} (${esc(c.id)})">
+          <div class="item-row-top">
+            <div class="row grow" style="min-width:0; gap:6px">
+              <span class="st-local-conv-badge">↗</span>
+              <span class="item-title">${esc(c.title)}</span>
+            </div>
+            <span class="badge badge-outline" style="font-size:10.5px; padding:1px 6px">接续</span>
+          </div>
+          <div class="item-meta">
+            <span>${esc(c.modifiedAt || "")}</span>
+            ${c.size ? `<span class="mono">${esc(c.size)}</span>` : ""}
+          </div>
+        </div>`
+      )
+      .join("");
+    const moreBtn =
+      !q.trim() && matched.length > 8
+        ? `<button type="button" id="cl-local-agy-more" class="st-local-agy-more">${
+            classicLocalAgyShowAll ? "收起列表" : `展开全部 ${matched.length} 条对话 ▾`
+          }</button>`
+        : "";
+    return `${rows}${moreBtn}`;
+  };
+
+  const existingClSearch = listEl.querySelector("#cl-local-agy-search") as HTMLInputElement | null;
+  const existingClItems = listEl.querySelector("#cl-local-agy-items") as HTMLElement | null;
+  const existingClCount = listEl.querySelector("#cl-local-agy-count") as HTMLElement | null;
+  const bindClassicLocalSearch = () => {
+    const bindMore = () => {
+      listEl.querySelector("#cl-local-agy-more")?.addEventListener("click", () => {
+        classicLocalAgyShowAll = !classicLocalAgyShowAll;
+        const box = listEl.querySelector("#cl-local-agy-items") as HTMLElement | null;
+        if (box) {
+          box.innerHTML = renderClassicLocalAgyItems(classicLocalAgyQuery);
+          bindMore();
+        }
+      });
+    };
+    bindMore();
+    const inp = listEl.querySelector("#cl-local-agy-search") as HTMLInputElement | null;
+    const clr = listEl.querySelector("#cl-local-agy-clear") as HTMLElement | null;
+    const sync = (nextQ: string) => {
+      classicLocalAgyQuery = nextQ;
+      clr?.classList.toggle("hidden", !classicLocalAgyQuery);
+      const box = listEl.querySelector("#cl-local-agy-items") as HTMLElement | null;
+      const cnt = listEl.querySelector("#cl-local-agy-count") as HTMLElement | null;
+      const matched = filterClassicLocalAgy(classicLocalAgyQuery);
+      if (box) {
+        box.innerHTML = renderClassicLocalAgyItems(classicLocalAgyQuery);
+        bindMore();
+      }
+      if (cnt) {
+        cnt.textContent = classicLocalAgyQuery.trim()
+          ? `${matched.length}/${unmountedAgy.length}`
+          : String(unmountedAgy.length);
+      }
+    };
+    inp?.addEventListener("input", () => sync(inp.value));
+    clr?.addEventListener("click", () => {
+      if (inp) {
+        inp.value = "";
+        inp.focus();
+      }
+      sync("");
+    });
+  };
+
+  if (existingClSearch && document.activeElement === existingClSearch && existingClItems) {
+    const matched = filterClassicLocalAgy(classicLocalAgyQuery);
+    existingClItems.innerHTML = renderClassicLocalAgyItems(classicLocalAgyQuery);
+    if (existingClCount) {
+      existingClCount.textContent = classicLocalAgyQuery.trim()
+        ? `${matched.length}/${unmountedAgy.length}`
+        : String(unmountedAgy.length);
+    }
+    existingClItems.querySelector("#cl-local-agy-more")?.addEventListener("click", () => {
+      classicLocalAgyShowAll = !classicLocalAgyShowAll;
+      if (currentSnapshot) renderOverseer(currentSnapshot, true);
+    });
+    const active = overseerDraftMode ? null : threads.find((t) => t.id === selectedOverseerId) || null;
+    renderOverseerDetail(active, snap, preserveDetail);
+    return;
+  }
+
+  const initialClMatched = filterClassicLocalAgy(classicLocalAgyQuery);
+  const localAgyKey = "overseer::__local_agy__";
+  const localAgyOpen = Boolean(classicLocalAgyQuery.trim())
+    || (folderToggleOverrides.has(localAgyKey) ? Boolean(folderToggleOverrides.get(localAgyKey)) : threads.length === 0);
+  const localAgyListHtml = unmountedAgy.length
+    ? `<div class="folder-group" data-folder-key="__local_agy__" data-open="${localAgyOpen ? "true" : "false"}">
+        <button type="button" class="folder-group-head" aria-expanded="${localAgyOpen ? "true" : "false"}" title="本机 Antigravity CLI 中尚未挂载到 Bridge 的对话，点击展开/收起，支持搜索标题/日期/ID">
+          <span class="folder-caret">▸</span>
+          <span class="folder-name truncate">本机可接续对话</span>
+          <span id="cl-local-agy-count" class="folder-count">${
+            classicLocalAgyQuery.trim() ? `${initialClMatched.length}/${unmountedAgy.length}` : unmountedAgy.length
+          }</span>
+        </button>
+        <div class="folder-group-body">
+          <div class="st-local-agy-search-wrap">
+            <input id="cl-local-agy-search" type="text" class="st-local-agy-search" value="${esc(classicLocalAgyQuery)}" placeholder="搜索标题 / 日期 / ID…" autocomplete="off" />
+            <button type="button" id="cl-local-agy-clear" class="st-local-agy-clear${classicLocalAgyQuery ? "" : " hidden"}" title="清空搜索">×</button>
+          </div>
+          <div id="cl-local-agy-items">${renderClassicLocalAgyItems(classicLocalAgyQuery)}</div>
+        </div>
+      </div>`
+    : "";
+
+  if (!threads.length) {
+    selectedOverseerId = null;
+    lastClassicOvListSig = clOvSig;
+    listEl.innerHTML = localAgyListHtml || `<div class="empty-state">暂无主控对话。<br/>在右侧输入任务，Antigravity 主控将自动拆解、派发 Codex 并替你核查 Diff。</div>`;
+    bindFolderGroupToggles(listEl, "overseer");
+    bindClassicLocalSearch();
+    renderOverseerDetail(null, snap, preserveDetail);
+    return;
+  }
+
+  const ovGroups = groupByFolder(
+    threads,
+    (t) => t.cwd,
+    (t) => t.updatedAt
+  );
+  lastClassicOvListSig = clOvSig;
+  listEl.innerHTML = ovGroups
+    .map((grp, grpIdx) => {
+      const hasSelected = !overseerDraftMode && grp.items.some((t) => t.id === selectedOverseerId);
+      const isOpen = isFolderGroupOpen("overseer", grp, grpIdx, hasSelected);
+      const itemsHtml = grp.items
+        .map((t) => {
+          const sel = !overseerDraftMode && t.id === selectedOverseerId ? " selected" : "";
+          const linkedWos = allOrders.filter((o) => o.sessionId === t.sessionId);
+          const draftCount = linkedWos.filter((o) => o.status === "draft").length;
+          const runningWo = linkedWos.some((o) => o.status === "dispatched" || o.status === "rework");
+          return `
+            <div class="item-row${sel}" data-ov-id="${esc(t.id)}">
+              <div class="item-row-top">
+                <div class="row grow" style="min-width:0; gap:6px">
+                  <span class="mono" style="font-size:11.5px; color:var(--muted-foreground); flex:0 0 auto">${esc(t.id)}</span>
+                  <span class="item-title" title="${esc(t.title)}">${esc(t.title)}</span>
+                </div>
+                <span class="badge ${statusBadgeClass(t.status)}" style="font-size:11px; padding:1px 7px">${esc(overseerStatusLabel(t.status))}</span>
+              </div>
+              <div class="item-meta">
+                ${linkedWos.length ? `<span class="badge ${draftCount ? "badge-amber" : runningWo ? "badge-sky" : "badge-outline"} wo-token-pill">🔗 ${linkedWos.length} 工单</span>` : `<span class="muted">${esc(overseerModeLabel(t.mode))}</span>`}
+                ${t.tokenUsage ? `<span class="badge badge-mono wo-token-pill" title="${esc(fmtUsageTooltip(t.tokenUsage))}">${fmtTokens(t.tokenUsage.totalTokens)} tok</span>` : ""}
+                <span class="grow"></span>
+                <span>${fmtRelTime(t.updatedAt)}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div class="folder-group" data-folder-key="${esc(grp.key)}" data-open="${isOpen ? "true" : "false"}">
+          <button type="button" class="folder-group-head" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(grp.path)}">
+            <span class="folder-caret">▸</span>
+            ${FOLDER_ICON_SVG}
+            <span class="folder-name truncate">${esc(grp.name)}</span>
+            <span class="folder-count">${grp.items.length}</span>
+          </button>
+          <div class="folder-group-body">${itemsHtml}</div>
+        </div>
+      `;
+    })
+    .join("") + localAgyListHtml;
+
+  listEl.scrollTop = prevListScroll;
+  bindFolderGroupToggles(listEl, "overseer");
+  bindClassicLocalSearch();
+
+  listEl.querySelectorAll<HTMLElement>("[data-ov-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const nextId = el.dataset.ovId || null;
+      overseerDraftMode = false;
+      if (nextId !== selectedOverseerId) renderedOverseerKey = null;
+      selectedOverseerId = nextId;
+      renderOverseer(snap, false);
+    });
+  });
+
+  const active = overseerDraftMode ? null : threads.find((t) => t.id === selectedOverseerId) || null;
+  renderOverseerDetail(active, snap, preserveDetail);
+}
+
+function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, preserveDetail = false): void {
+  const host = $("overseer-detail-container");
+  if (!host) return;
+
+  if (!thread) {
+    // New Overseer conversation composer — preserve user input during background polls
+    if (preserveDetail && host.querySelector('[data-ov-new="1"]')) {
+      return;
+    }
+    renderedOverseerKey = "NEW";
+    const recentDirs = collectRecentDirectories(snap);
+    const defaultCwd = classicResumeAgyConv?.cwd || recentDirs[0] || "";
+    const savedPrompt = overseerDraftByThread.get("__new__") || "";
+    const localAgyConvs = snap.agyConversations || [];
+    const mountedByConvId = new Map<string, OverseerThread>();
+    for (const t of snap.overseerThreads || []) {
+      if (t.conversationId) mountedByConvId.set(t.conversationId, t);
+    }
+    host.innerHTML = `
+      <div class="wo-chat-shell" data-ov-new="1">
+        <div class="wo-chat-scroll">
+          <div class="wo-chat-inner ov-welcome-inner">
+            <div class="ov-welcome-hero">
+              <div class="ov-hero-copy">
+                <div class="ov-eyebrow mono">ANTIGRAVITY · OVERSEER</div>
+                <h2 class="ov-hero-title">向主控下达命令</h2>
+                <p class="ov-hero-sub">主控负责拆解方案、派发 Codex 写码与评审，并在验收前独立核查 Diff 与测试。</p>
+              </div>
+              <div class="ov-flow-steps">
+                <div class="ov-flow-step"><span class="ov-step-num mono">01</span><strong>下达目标</strong><span>说明需求与硬约束</span></div>
+                <div class="ov-flow-step"><span class="ov-step-num mono">02</span><strong>编排 Codex</strong><span>自动建单与跟进执行</span></div>
+                <div class="ov-flow-step"><span class="ov-step-num mono">03</span><strong>独立复核</strong><span>核查 Diff、质疑与单测</span></div>
+              </div>
+            </div>
+
+            <div class="card ov-setup-card">
+              <div class="card-body" style="gap:12px">
+                <div>
+                  <label class="field-label" for="inp-ov-cwd">项目工作目录</label>
+                  <div class="row" style="gap:6px">
+                    <input id="inp-ov-cwd" class="input grow mono" value="${esc(defaultCwd)}" placeholder="例如 D:\\agy-codex-bridge" />
+                    <button id="btn-ov-browse" class="btn btn-xs desktop-only-btn" type="button">浏览…</button>
+                  </div>
+                  ${
+                    recentDirs.length
+                      ? `<div class="row-wrap" style="margin-top:7px">
+                          ${recentDirs
+                            .map((d) => `<button type="button" class="cwd-chip" data-ov-pick-cwd="${esc(d)}" title="${esc(d)}">${esc(d)}</button>`)
+                            .join("")}
+                         </div>`
+                      : ""
+                  }
+                </div>
+                <div class="ov-setup-divider"></div>
+                <div class="row" style="gap:12px; align-items:flex-end; flex-wrap:wrap">
+                  <div class="grow" style="min-width:170px">
+                    <label class="field-label" for="sel-ov-mode">主控权限</label>
+                    <select id="sel-ov-mode" class="select select-compact">
+                      <option value="auto" selected>auto — 完整主控编排（推荐）</option>
+                      <option value="accept-edits">accept-edits — 自动确认文件编辑</option>
+                      <option value="plan">plan — 仅只读分析与规划</option>
+                    </select>
+                  </div>
+                  <div class="grow" style="min-width:165px">
+                    <label class="field-label" for="sel-ov-new-family">主控模型</label>
+                    <select id="sel-ov-new-family" class="select select-compact"></select>
+                  </div>
+                  <div style="min-width:110px">
+                    <label class="field-label" for="sel-ov-new-model">主控推理</label>
+                    <select id="sel-ov-new-model" class="select select-compact"></select>
+                  </div>
+                  <div class="grow" style="min-width:200px">
+                    <label class="field-label" for="inp-ov-proxy">HTTP/HTTPS 代理</label>
+                    <div class="row" style="gap:5px">
+                      <input id="inp-ov-proxy" class="input input-compact grow mono" value="${esc(snap.settings.proxyUrl || "")}" placeholder="留空继承终端环境" />
+                      <button id="btn-ov-proxy-7890" class="btn btn-xs mono" type="button" title="填入 http://127.0.0.1:7890">7890</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="ov-setup-divider"></div>
+                <div class="row" style="gap:10px; align-items:flex-end; flex-wrap:wrap">
+                  ${
+                    localAgyConvs.length
+                      ? `<div class="grow" style="min-width:220px">
+                          <label class="field-label" for="sel-ov-resume-conv">续接本机 Antigravity 对话（可选）</label>
+                          <select id="sel-ov-resume-conv" class="select select-compact">
+                            <option value="">+ 新建全新 Antigravity 对话</option>
+                            ${localAgyConvs
+                              .slice(0, 40)
+                              .map((c) => {
+                                const mounted = mountedByConvId.get(c.id);
+                                const tag = mounted ? ` [已在 ${mounted.id}]` : c.modifiedAt ? ` · ${c.modifiedAt}` : "";
+                                return `<option value="${esc(c.id)}" data-title="${esc(c.title)}"${classicResumeAgyConv?.id === c.id ? " selected" : ""}>${esc(c.title)}${esc(tag)}</option>`;
+                              })
+                              .join("")}
+                          </select>
+                        </div>`
+                      : ""
+                  }
+                  <div class="grow" style="min-width:220px">
+                    <label class="field-label" for="inp-ov-resume-id">${localAgyConvs.length ? "或手动填入 conversation ID" : "续接本机 Antigravity conversation ID（可选）"}</label>
+                    <div class="row" style="gap:5px">
+                      <input id="inp-ov-resume-id" class="input input-compact grow mono" value="${esc(classicResumeAgyConv?.id || "")}" placeholder="留空新建，或粘贴 UUID 如 11111111-..." />
+                      ${classicResumeAgyConv ? `<button id="btn-ov-resume-clear" class="btn btn-xs btn-ghost" type="button">清除</button>` : ""}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="wo-composer">
+          <div class="conv-composer-box">
+            ${
+              classicResumeAgyConv
+                ? `<div class="st-resume-banner">
+                    <span class="st-resume-banner-tag">续接本地主控</span>
+                    <span class="truncate">${esc(classicResumeAgyConv.title)}</span>
+                    <span class="mono" style="opacity:.7">${esc(classicResumeAgyConv.id.slice(0, 8))}</span>
+                    <button type="button" id="btn-ov-resume-banner-clear" class="st-text-action" style="margin-left:auto">切回全新</button>
+                  </div>`
+                : ""
+            }
+            <div id="cl-new-ov-goal-dock">${renderClassicGoalDockHtml(classicNewOvGoalOn, classicNewOvGoalText, "cl-new-ov-goal-input", `data-cl-new-ov-goal-off="1"`)}</div>
+            <textarea id="ov-new-prompt" class="conv-composer-input" rows="3" placeholder="告诉 Antigravity 主控你想做什么（例如：让 Codex 先只读评审某模块风险，再开 worktree 重构并跑完测试向我汇报）…">${esc(savedPrompt)}</textarea>
+            <div class="conv-composer-bar">
+              <div class="row" style="gap:8px; min-width:0; flex:1">
+                <button id="btn-cl-new-ov-goal" type="button" class="st-goal-toggle${classicNewOvGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">${GOAL_ICON_SVG}<span>Goal</span></button>
+                <span class="muted truncate" style="font-size:11.5px">主控将在本地以 hop=0 运行，可自动调用 Codex Bridge · Enter 发送</span>
+              </div>
+              <button id="btn-ov-start" type="button" class="btn btn-xs btn-primary"${overseerSending ? " disabled" : ""}>${overseerSending ? "启动中…" : "发给主控 ↵"}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    host.querySelectorAll<HTMLButtonElement>("[data-ov-pick-cwd]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ($("inp-ov-cwd") as HTMLInputElement).value = btn.dataset.ovPickCwd || "";
+      });
+    });
+
+    $("btn-ov-browse")?.addEventListener("click", async () => {
+      if (!desktopBridge) return;
+      const cur = ($("inp-ov-cwd") as HTMLInputElement).value.trim() || undefined;
+      const res = await desktopBridge.pickDirectory(cur);
+      if (!res.canceled && res.path) {
+        ($("inp-ov-cwd") as HTMLInputElement).value = res.path;
+      }
+    });
+
+    const newOvFam = $("sel-ov-new-family") as HTMLSelectElement | null;
+    const newOvTier = $("sel-ov-new-model") as HTMLSelectElement | null;
+    if (newOvFam && newOvTier) {
+      syncOverseerFamilySelects(snap, newOvFam, newOvTier, getSavedOverseerModel(snap), "Antigravity 默认模型");
+      newOvFam.addEventListener("change", () => {
+        const id = handleOverseerFamilyChange(currentSnapshot || snap, newOvFam, newOvTier);
+        cacheLocalOverseerPrefs(id, undefined);
+      });
+      newOvTier.addEventListener("change", () => {
+        cacheLocalOverseerPrefs(newOvTier.value, undefined);
+      });
+    }
+
+    $("btn-ov-proxy-7890")?.addEventListener("click", () => {
+      const el = $("inp-ov-proxy") as HTMLInputElement | null;
+      if (el) el.value = "http://127.0.0.1:7890";
+    });
+
+    const clearClassicResume = () => {
+      classicResumeAgyConv = null;
+      renderedOverseerKey = null;
+      if (currentSnapshot) renderOverseer(currentSnapshot, false);
+    };
+    $("btn-ov-resume-clear")?.addEventListener("click", clearClassicResume);
+    $("btn-ov-resume-banner-clear")?.addEventListener("click", clearClassicResume);
+    ($("sel-ov-resume-conv") as HTMLSelectElement | null)?.addEventListener("change", (e) => {
+      const sel = e.target as HTMLSelectElement;
+      const cid = sel.value.trim();
+      if (!cid) {
+        clearClassicResume();
+        return;
+      }
+      const mounted = mountedByConvId.get(cid);
+      if (mounted) {
+        selectedOverseerId = mounted.id;
+        overseerDraftMode = false;
+        classicResumeAgyConv = null;
+        renderedOverseerKey = null;
+        if (currentSnapshot) renderOverseer(currentSnapshot, false);
+        showToast(`已切换到已挂载主控对话 ${mounted.id} · ${mounted.title}`);
+        return;
+      }
+      const opt = sel.selectedOptions[0];
+      const title = opt?.dataset.title || cid.slice(0, 8);
+      const cwdCur = ($("inp-ov-cwd") as HTMLInputElement | null)?.value.trim() || defaultCwd;
+      classicResumeAgyConv = { id: cid, title, cwd: cwdCur || undefined };
+      renderedOverseerKey = null;
+      if (currentSnapshot) renderOverseer(currentSnapshot, false);
+    });
+    ($("inp-ov-resume-id") as HTMLInputElement | null)?.addEventListener("input", (e) => {
+      const val = (e.target as HTMLInputElement).value.trim();
+      if (!val) {
+        classicResumeAgyConv = null;
+      } else {
+        const matched = localAgyConvs.find((c) => c.id === val);
+        classicResumeAgyConv = {
+          id: val,
+          title: matched?.title || (classicResumeAgyConv?.id === val ? classicResumeAgyConv.title : val.slice(0, 8)),
+          cwd: ($("inp-ov-cwd") as HTMLInputElement | null)?.value.trim() || undefined,
+        };
+      }
+    });
+
+    const newPromptEl = $("ov-new-prompt") as HTMLTextAreaElement | null;
+    if (newPromptEl) {
+      const resize = () => {
+        newPromptEl.style.height = "auto";
+        newPromptEl.style.height = `${Math.min(140, Math.max(58, newPromptEl.scrollHeight))}px`;
+      };
+      resize();
+      attachSlashMenu(newPromptEl, () => {
+        const latest = currentSnapshot || snap;
+        const diag = diagnoseQuota(latest, getSavedOverseerModel(latest));
+        const cmds: SlashCommandItem[] = [
+          {
+            id: "goal",
+            command: "/goal",
+            title: "启用 Goal 目标模式",
+            desc: "让主控汇总意图并以 /goal 派发给 Codex（原生 thread/goal/set）",
+            badge: "输入目标回车",
+            keywords: ["目标", "objective"],
+            onSelect: (ta) => {
+              classicNewOvGoalOn = true;
+              syncClNewGoal();
+              fillSlashCommandText(ta, "/goal ");
+            },
+          },
+          {
+            id: "btw",
+            command: "/btw",
+            title: "临时侧栏速问",
+            desc: "打开只读临时支线速问，不创建正式主控对话",
+            badge: "不落盘",
+            keywords: ["顺便", "侧栏", "side"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              const cwdVal = ($("inp-ov-cwd") as HTMLInputElement | null)?.value.trim() || undefined;
+              getBtwDrawer().open({
+                key: "NEW:overseer",
+                target: "overseer",
+                title: "Antigravity 临时速问",
+                cwd: cwdVal,
+              });
+            },
+          },
+        ];
+        if (diag.fallbackOvModel) {
+          const fb = diag.fallbackOvModel;
+          const isToClaude = diag.altOvBucket === "claude_gpt";
+          cmds.push({
+            id: isToClaude ? "claude" : "gemini",
+            command: isToClaude ? "/claude" : "/gemini",
+            title: `切主控到 ${fb.label}`,
+            desc: `切换到独立额度池（${isToClaude ? "Claude / GPT" : "Gemini"}）`,
+            badge: diag.altOv.minPercent !== null ? `剩 ${diag.altOv.minPercent}%` : "独立池",
+            keywords: ["备用", "额度"],
+            onSelect: (ta) => {
+              cacheLocalOverseerPrefs(fb.id, undefined);
+              const f = $("sel-ov-new-family") as HTMLSelectElement | null;
+              const t = $("sel-ov-new-model") as HTMLSelectElement | null;
+              if (f && t) syncOverseerFamilySelects(latest, f, t, fb.id, "Antigravity 默认模型");
+              fillSlashCommandText(ta, "");
+              showToast(`主控已切至 ${fb.label}`);
+            },
+          });
+        }
+        cmds.push({
+          id: "quota",
+          command: "/quota",
+          title: "查看实时额度与 Token",
+          desc: "展开顶部额度与用量面板",
+          badge: "立即打开",
+          keywords: ["额度", "token"],
+          onSelect: (ta) => {
+            fillSlashCommandText(ta, "");
+            $("token-drawer").classList.remove("hidden");
+            renderTokenDrawer(latest.usageSummary);
+          },
+        });
+        return cmds;
+      });
+      newPromptEl.addEventListener("input", () => {
+        overseerDraftByThread.set("__new__", newPromptEl.value);
+        resize();
+      });
+      newPromptEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          void sendOverseerMessage(null);
+        }
+      });
+    }
+
+    const syncClNewGoal = () => {
+      const slot = $("cl-new-ov-goal-dock");
+      if (slot) slot.innerHTML = renderClassicGoalDockHtml(classicNewOvGoalOn, classicNewOvGoalText, "cl-new-ov-goal-input", `data-cl-new-ov-goal-off="1"`);
+      $("btn-cl-new-ov-goal")?.classList.toggle("active", classicNewOvGoalOn);
+      const gi = $("cl-new-ov-goal-input") as HTMLInputElement | null;
+      gi?.addEventListener("input", () => { classicNewOvGoalText = gi.value; });
+      host.querySelector("[data-cl-new-ov-goal-off]")?.addEventListener("click", () => {
+        classicNewOvGoalOn = false;
+        syncClNewGoal();
+      });
+    };
+    syncClNewGoal();
+    $("btn-cl-new-ov-goal")?.addEventListener("click", () => {
+      classicNewOvGoalOn = !classicNewOvGoalOn;
+      syncClNewGoal();
+    });
+    $("btn-ov-start")?.addEventListener("click", () => void sendOverseerMessage(null));
+    return;
+  }
+
+  const linkedOrders = (snap.workOrders || []).filter((o) => o.sessionId === thread.sessionId);
+  const jobsById = new Map((snap.jobs || []).map((j) => [j.jobId, j]));
+  const lastTurn = thread.turns[thread.turns.length - 1];
+  const linkedSig = linkedOrders
+    .map((o) => `${o.id}:${o.status}:${o.tokenUsage?.totalTokens || 0}:${o.jobId ? jobsById.get(o.jobId)?.status || "" : ""}`)
+    .join(",");
+  const qKey = queueKeyForOverseer(thread.id);
+  const gKey = goalKeyForOverseer(thread.id);
+  const nextKey = `${thread.id}:${thread.status}:${thread.updatedAt}:${thread.turns.length}:${lastTurn?.response?.length || 0}:${lastTurn?.steps?.length || 0}:${thread.tokenUsage?.totalTokens || 0}:${linkedSig}:${queueSignature(qKey)}:${goalSignature(gKey)}:${scheduledRetrySignature(qKey)}:${handoffLinksSignature(`OV:${thread.id}`, thread.id, "overseer")}:${snap.quotaSummary?.updatedAt || ""}`;
+
+  const existingShell = host.querySelector<HTMLElement>(`.wo-chat-shell[data-ov-thread="${CSS.escape(thread.id)}"]`);
+  if (preserveDetail && existingShell && renderedOverseerKey === nextKey) {
+    return;
+  }
+
+  const isRunning = thread.status === "running";
+  const reviewingOrders = linkedOrders.filter((o) => o.status === "reviewing");
+
+  const linkedBarHtml = linkedOrders.length
+    ? `<div class="ov-linked-strip">
+        <div class="row-between" style="gap:8px; margin-bottom:5px">
+          <span class="muted" style="font-size:11px; font-weight:600">主控已编排的 Codex 工单（${linkedOrders.length}）</span>
+          ${
+            !isRunning && reviewingOrders.length
+              ? `<button id="btn-ov-review-linked" type="button" class="btn btn-xs btn-ghost" style="height:22px; font-size:11px; color:var(--sky-fg)">通知主控复核已完成工单</button>`
+              : ""
+          }
+        </div>
+        <div class="ov-linked-list">
+          ${linkedOrders
+            .map((wo) => {
+              const linked = wo.jobId ? jobsById.get(wo.jobId) : undefined;
+              const tok = getPairedWorkOrderUsage(wo, linked);
+              return `
+                <button type="button" class="ov-linked-chip ${wo.status === "draft" ? "is-draft" : ""}" data-ov-jump-wo="${esc(wo.id)}" title="点击查看/审批 ${esc(wo.id)}">
+                  <span class="badge badge-mono badge-outline" style="font-size:10.5px; padding:0 5px">${esc(wo.id)}</span>
+                  <span class="badge ${woStatusBadge(wo.status)}" style="font-size:10.5px; padding:0 5px">${esc(woStatusLabel(wo.status))}</span>
+                  <span class="truncate" style="max-width:210px">${esc(wo.title)}</span>
+                  ${tok ? `<span class="mono muted">${fmtTokens(tok.totalTokens)} tok</span>` : ""}
+                  ${wo.status === "draft" ? `<span style="color:var(--amber-fg); font-weight:600">审批 →</span>` : ""}
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>`
+    : "";
+
+  const headerHtml = `
+    <div class="wo-anchor-top">
+      <div class="grow" style="min-width:0">
+        <div class="row-wrap" style="gap:5px">
+          <span class="badge ${statusBadgeClass(thread.status)}" style="font-size:11px; padding:1px 7px">${esc(overseerStatusLabel(thread.status))}</span>
+          <span class="badge badge-mono badge-outline" style="font-size:11px; padding:1px 7px">${esc(thread.id)}</span>
+          <span class="badge badge-outline" style="font-size:11px; padding:1px 7px">${esc(overseerModeLabel(thread.mode))}</span>
+          ${thread.tokenUsage ? `<span class="badge badge-mono" style="font-size:11px; padding:1px 7px" title="${esc(fmtUsageTooltip(thread.tokenUsage))}">主控 ${fmtTokens(thread.tokenUsage.totalTokens)} tok</span>` : ""}
+        </div>
+        <div class="wo-anchor-title" title="${esc(thread.title)}">${esc(thread.title)}</div>
+        <div class="muted mono truncate" style="font-size:11px; margin-top:1px">${esc(thread.cwd)}${thread.conversationId ? ` · conv ${esc(thread.conversationId.slice(0, 8))}` : ""}</div>
+      </div>
+      <div class="row" style="flex:0 0 auto; gap:5px">
+        <button id="btn-ov-split" type="button" class="btn btn-xs btn-primary" title="从当前对话分出新主控对话、接续本机对话，或同步提 Codex 工单">↗ 分出新对话</button>
+        <button id="btn-ov-header-new" type="button" class="btn btn-xs">+ 新对话</button>
+        <button id="btn-ov-delete" type="button" class="btn btn-xs btn-ghost" style="color:var(--destructive, #dc2626)"${isRunning ? " disabled" : ""} title="删除主控对话（可选择是否保留关联工单与被控会话）">删除</button>
+      </div>
+    </div>
+    ${linkedBarHtml}
+    ${renderHandoffLinksBarHtml({ sourceKey: `OV:${thread.id}`, targetId: thread.id, kind: "overseer", esc })}
+  `;
+
+  const turnsHtml = thread.turns
+    .map((turn, idx) => {
+      const isTurnRunning = turn.status === "running";
+      const dur = isTurnRunning
+        ? fmtDurationMs(Date.now() - Date.parse(turn.startedAt))
+        : turn.finishedAt
+          ? fmtDurationMs(Date.parse(turn.finishedAt) - Date.parse(turn.startedAt))
+          : "";
+      const recentSteps = (turn.steps || []).slice(-4);
+      return `
+        <div class="conv-turn-group" data-ov-round="${turn.round}" data-turn-anchor="${idx}">
+          <div class="conv-turn-user">
+            <div class="conv-user-head">
+              <span class="conv-round-tag">你 · 第 ${turn.round + 1} 轮</span>
+              <span class="muted">${fmtRelTime(turn.startedAt)}</span>
+            </div>
+            <div class="conv-user-text">${esc(turn.prompt)}</div>
+          </div>
+
+          <div class="conv-turn-assistant ${isTurnRunning ? "is-running" : turn.status === "failed" ? "is-error" : ""}">
+            <div class="conv-assistant-head">
+              <div class="row" style="gap:6px; min-width:0">
+                <span class="conv-avatar-overseer sm">${OVERSEER_ICON_SVG}</span>
+                <span style="font-weight:600; font-size:12.5px">Antigravity 主控</span>
+                <span class="badge ${statusBadgeClass(turn.status)}" style="font-size:10.5px; padding:0 6px">${esc(overseerStatusLabel(turn.status))}</span>
+              </div>
+              <div class="row muted mono" style="gap:8px; font-size:11.5px; flex:0 0 auto">
+                ${turn.steps?.length ? `<span>${turn.steps.length} 步</span>` : ""}
+                ${dur ? `<span${isTurnRunning ? ` data-live-since="${Date.parse(turn.startedAt)}"` : ""}>${dur}</span>` : ""}
+                ${turn.tokenUsage ? `<span class="badge badge-mono wo-token-pill" title="${esc(fmtUsageTooltip(turn.tokenUsage))}">${fmtTokens(turn.tokenUsage.totalTokens)} tok</span>` : ""}
+              </div>
+            </div>
+            <div class="conv-assistant-body">
+              ${
+                turn.error
+                  ? `<div class="alert alert-rose"><div class="alert-title">主控执行异常</div><div class="mono">${esc(turn.error)}</div></div>`
+                  : ""
+              }
+              ${
+                isTurnRunning
+                  ? `<div class="conv-live-box">
+                      <div class="row-between" style="gap:8px">
+                        <div class="row" style="gap:8px; min-width:0">
+                          <span class="conv-think-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                          <span class="conv-shimmer-text truncate">${esc(recentSteps[recentSteps.length - 1] || "Antigravity 主控正在思考与编排 Codex…")}</span>
+                        </div>
+                        <button type="button" class="btn btn-xs btn-destructive" data-ov-abort="1">中断主控</button>
+                      </div>
+                      ${
+                        recentSteps.length > 1
+                          ? `<div class="conv-live-events mono">
+                              ${recentSteps.map((s) => `<div class="truncate">• ${esc(s)}</div>`).join("")}
+                             </div>`
+                          : ""
+                      }
+                    </div>`
+                  : ""
+              }
+              ${
+                turn.response
+                  ? `<div class="conv-reply-md${isTurnRunning ? " is-streaming" : ""}">${renderMarkdown(stripThreadSuggestionMarker(turn.response))}</div>`
+                  : !isTurnRunning && !turn.error
+                    ? `<div class="muted">(等待主控回复…)</div>`
+                    : ""
+              }
+              ${
+                !isTurnRunning && turn.steps?.length
+                  ? `<details class="spec-accordion">
+                      <summary><span>查看主控编排过程（${turn.steps.length} 步）</span><span>展开 ▾</span></summary>
+                      <div class="spec-accordion-body mono" style="font-size:11.5px">
+                        ${turn.steps.map((s) => `<div>• ${esc(s)}</div>`).join("")}
+                      </div>
+                    </details>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const composerStatusHtml = isRunning
+    ? `<span class="badge badge-sky" style="font-size:11px; padding:1px 7px">执行中 · Enter 入队 / Ctrl+Enter 立即引导</span>`
+    : `<span class="muted" style="font-size:11.5px">继续向主控发令（复用同一会话）· Enter 发送，Shift+Enter 换行</span>`;
+  const ovQueueHtml = renderClassicQueueTrayHtml(qKey, isRunning);
+
+  let headerEl: HTMLElement;
+  let scrollEl: HTMLElement;
+  let prevScrollTop = 0;
+  let wasNearBottom = true;
+
+  const ovGoalOn = isGoalEnabled(gKey);
+  const ovGoalObj = getGoal(gKey);
+  const ovGoalDockHtml = renderClassicGoalDockHtml(ovGoalOn, ovGoalObj?.goal || "", "cl-ov-goal-input", `data-cl-ov-goal-off="1"`);
+  const activeOvModel = thread.model || getSavedOverseerModel(snap);
+  const ovQguardHtml = isRunning
+    ? ""
+    : renderQuotaBannerHtml({
+        role: "overseer",
+        targetKey: qKey,
+        snap,
+        activeOvModel,
+        lastError: lastTurn?.status === "failed" ? lastTurn.error : null,
+        canRetryLast: Boolean(lastTurn?.prompt),
+        esc,
+      });
+
+  if (existingShell) {
+    headerEl = existingShell.querySelector(".wo-anchor-header") as HTMLElement;
+    scrollEl = existingShell.querySelector(".wo-chat-scroll") as HTMLElement;
+    prevScrollTop = scrollEl.scrollTop;
+    wasNearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 64;
+    headerEl.innerHTML = headerHtml;
+    const inner = scrollEl.querySelector(".wo-chat-inner") as HTMLElement;
+    inner.innerHTML = `<div class="conv-stream">${turnsHtml}</div>`;
+    const queueSlot = existingShell.querySelector(".conv-queue-slot");
+    if (queueSlot) queueSlot.innerHTML = ovQueueHtml;
+    const qgSlot = existingShell.querySelector("#cl-ov-qguard") as HTMLElement | null;
+    if (qgSlot) qgSlot.innerHTML = ovQguardHtml;
+    const gSlot = existingShell.querySelector("#cl-ov-goal-dock") as HTMLElement | null;
+    if (gSlot && !(document.activeElement && gSlot.contains(document.activeElement))) {
+      gSlot.innerHTML = ovGoalDockHtml;
+    }
+    $("btn-cl-ov-goal")?.classList.toggle("active", ovGoalOn);
+    const cxModelEl = $("sel-ov-codex-model") as HTMLSelectElement | null;
+    if (cxModelEl && document.activeElement !== cxModelEl) {
+      cxModelEl.innerHTML = renderModelOptionsHtml(getCodexModels(snap, snap.settings.model), snap.settings.model || "", "Codex: 默认", esc);
+      cxModelEl.value = snap.settings.model || "";
+    }
+    const cxEffEl = $("sel-ov-codex-effort") as HTMLSelectElement | null;
+    if (cxEffEl && document.activeElement !== cxEffEl) {
+      const effs = getCodexEfforts(snap, snap.settings.model, snap.settings.reasoningEffort);
+      cxEffEl.innerHTML = renderEffortOptionsHtml(effs, snap.settings.reasoningEffort || "high", esc);
+      cxEffEl.value = snap.settings.reasoningEffort || "high";
+    }
+    const statusSlot = existingShell.querySelector(".conv-composer-status");
+    if (statusSlot) statusSlot.innerHTML = composerStatusHtml;
+    const actionSlot = existingShell.querySelector(".conv-composer-action");
+    if (actionSlot) {
+      actionSlot.innerHTML = isRunning
+        ? `<div class="row" style="gap:5px">
+             <button id="btn-ov-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
+             <button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮完成后自动发）">排队 ↵</button>
+           </div>`
+        : `<button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary"${overseerSending ? " disabled" : ""}>${overseerSending ? "发送中…" : "发给主控 ↵"}</button>`;
+    }
+  } else {
+    host.innerHTML = `
+      <div class="wo-chat-shell" data-ov-thread="${esc(thread.id)}">
+        <div class="wo-anchor-header">${headerHtml}</div>
+        <div class="turn-stage-split">
+          <div class="wo-chat-scroll">
+            <div class="wo-chat-inner"><div class="conv-stream">${turnsHtml}</div></div>
+          </div>
+          <aside class="turn-rail" id="cl-ov-turn-rail"></aside>
+        </div>
+        <div class="wo-composer">
+          <div class="conv-composer-box">
+            <div id="cl-ov-qguard" class="qguard-slot">${ovQguardHtml}</div>
+            <div id="cl-ov-handoff" class="hoff-slot"></div>
+            <div id="cl-ov-advisor" class="tadv-slot"></div>
+            <div class="conv-queue-slot">${ovQueueHtml}</div>
+            <div id="cl-ov-goal-dock">${ovGoalDockHtml}</div>
+            <textarea id="ov-reply-input" class="conv-composer-input" rows="2" placeholder="继续向 Antigravity 主控下达指令（思考中回车自动排队，Ctrl+Enter 立即打断并引导）…">${esc(overseerDraftByThread.get(thread.id) || "")}</textarea>
+            <div class="conv-composer-bar">
+              <div class="row" style="gap:6px; min-width:0; flex:1; flex-wrap:wrap">
+                <select id="sel-ov-reply-mode" class="select select-compact conv-sandbox-select" title="本轮主控模式">
+                  <option value="auto"${thread.mode === "auto" ? " selected" : ""}>auto</option>
+                  <option value="accept-edits"${thread.mode === "accept-edits" ? " selected" : ""}>accept-edits</option>
+                  <option value="plan"${thread.mode === "plan" ? " selected" : ""}>plan</option>
+                </select>
+                <select id="sel-ov-reply-family" class="select select-compact conv-sandbox-select" style="max-width:140px" title="本轮主控模型家族"></select>
+                <select id="sel-ov-reply-model" class="select select-compact conv-sandbox-select" style="max-width:88px" title="本轮主控推理强度 / 档位"></select>
+                <select id="sel-ov-codex-model" class="select select-compact conv-sandbox-select" style="max-width:145px" title="Codex 被控端模型（主控派发时生效）">
+                  ${renderModelOptionsHtml(getCodexModels(snap, snap.settings.model), snap.settings.model || "", "Codex: 默认", esc)}
+                </select>
+                <select id="sel-ov-codex-effort" class="select select-compact conv-sandbox-select" title="Codex 被控端推理强度（主控派发时生效）">
+                  ${renderEffortOptionsHtml(getCodexEfforts(snap, snap.settings.model, snap.settings.reasoningEffort), snap.settings.reasoningEffort || "high", esc)}
+                </select>
+                <button id="btn-cl-ov-goal" type="button" class="st-goal-toggle${ovGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">${GOAL_ICON_SVG}<span>Goal</span></button>
+                <button id="btn-cl-ov-btw" type="button" class="st-btw-btn" title="打开 /btw 临时侧栏速问（也可直接在输入框打 /btw 问题）">/btw</button>
+                <button id="btn-cl-ov-switch" type="button" class="st-btw-btn accent" title="从当前对话分出新对话（可仅建新主控、接续本机对话，或同时提 Codex 工单）">↗ 分出新对话</button>
+                <button id="btn-cl-ov-adv" type="button" class="st-adv-toggle" aria-expanded="false" title="点击调出或收起当前对话轮次与分话建议"><span>${thread.turns.length > 0 ? `${thread.turns.length}轮` : "状态"}</span></button>
+                <div class="conv-composer-status truncate">${composerStatusHtml}</div>
+              </div>
+              <div class="conv-composer-action">
+                ${
+                  isRunning
+                    ? `<div class="row" style="gap:5px">
+                         <button id="btn-ov-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
+                         <button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮完成后自动发）">排队 ↵</button>
+                       </div>`
+                    : `<button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary"${overseerSending ? " disabled" : ""}>${overseerSending ? "发送中…" : "发给主控 ↵"}</button>`
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    headerEl = host.querySelector(".wo-anchor-header") as HTMLElement;
+    scrollEl = host.querySelector(".wo-chat-scroll") as HTMLElement;
+    const replyEl = $("ov-reply-input") as HTMLTextAreaElement | null;
+    if (replyEl) {
+      const autoResize = () => {
+        replyEl.style.height = "auto";
+        replyEl.style.height = `${Math.min(130, Math.max(44, replyEl.scrollHeight))}px`;
+      };
+      autoResize();
+      attachSlashMenu(replyEl, () => {
+        const latest = currentSnapshot || snap;
+        const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
+        const diag = diagnoseQuota(latest, cur.model || getSavedOverseerModel(latest));
+        const goalOnNow = isGoalEnabled(goalKeyForOverseer(cur.id));
+        const cmds: SlashCommandItem[] = [
+          {
+            id: "btw",
+            command: "/btw",
+            title: "临时侧栏速问",
+            desc: "在右侧只读临时支线速答（不写入当前主对话历史）",
+            badge: "输入问题回车",
+            keywords: ["顺便", "侧栏", "side"],
+            onSelect: (ta) => fillSlashCommandText(ta, "/btw "),
+          },
+          {
+            id: "goal",
+            command: "/goal",
+            title: "设定 Goal 目标模式",
+            desc: "汇总零散意图并以 /goal 派发 Codex（原生 thread/goal/set）",
+            badge: "输入目标回车",
+            keywords: ["目标", "objective"],
+            onSelect: (ta) => {
+              if (!goalOnNow) saveGoal(goalKeyForOverseer(cur.id), { goal: "", criteria: [] });
+              fillSlashCommandText(ta, "/goal ");
+              rerenderActiveFrontend();
+            },
+          },
+        ];
+        if (goalOnNow) {
+          cmds.push({
+            id: "goal-off",
+            command: "/goal-off",
+            title: "关闭 Goal 模式",
+            desc: "退出当前主控对话的 Goal 模式",
+            badge: "立即执行",
+            keywords: ["关闭目标"],
+            onSelect: (ta) => {
+              clearGoal(goalKeyForOverseer(cur.id));
+              fillSlashCommandText(ta, "");
+              showToast("Goal 模式已关闭");
+              rerenderActiveFrontend();
+            },
+          });
+        }
+        if (cur.status === "running") {
+          cmds.push({
+            id: "steer",
+            command: "/steer",
+            title: "中途引导当前轮",
+            desc: "立即中断当前思考并切入新方向（等价于 Ctrl+Enter）",
+            badge: "输入引导回车",
+            keywords: ["引导", "打断"],
+            onSelect: (ta) => fillSlashCommandText(ta, "/steer "),
+          });
+        }
+        cmds.push({
+          id: "sol",
+          command: "/sol",
+          title: "指定本单用 GPT-6.2-Sol",
+          desc: "插入提示让主控按单使用轻量模型 GPT-6.2-Sol，不改全局默认",
+          badge: "仅本单",
+          keywords: ["省额", "模型"],
+          onSelect: (ta) => fillSlashCommandText(ta, "这个任务用 gpt-6.2-sol（medium 推理）派给 Codex 就行："),
+        });
+        if (diag.fallbackOvModel) {
+          const fb = diag.fallbackOvModel;
+          const isToClaude = diag.altOvBucket === "claude_gpt";
+          cmds.push({
+            id: isToClaude ? "claude" : "gemini",
+            command: isToClaude ? "/claude" : "/gemini",
+            title: `切主控到 ${fb.label}`,
+            desc: `切换到独立额度池（${isToClaude ? "Claude / GPT" : "Gemini"}），保留当前上下文`,
+            badge: diag.altOv.minPercent !== null ? `剩 ${diag.altOv.minPercent}%` : "独立池",
+            keywords: ["备用", "额度"],
+            onSelect: (ta) => {
+              cacheLocalOverseerPrefs(fb.id, undefined);
+              const f = $("sel-ov-reply-family") as HTMLSelectElement | null;
+              const t = $("sel-ov-reply-model") as HTMLSelectElement | null;
+              if (f && t) syncOverseerFamilySelects(latest, f, t, fb.id, "主控默认");
+              void callServer<Snapshot>("app_update_settings", {
+                session_id: activeSessionId,
+                scope,
+                selected_job_id: selectedJobId || undefined,
+                overseerModel: fb.id,
+              }).then((next) => applySnapshot(next, true)).catch(() => {});
+              fillSlashCommandText(ta, "");
+              showToast(`主控已切至 ${fb.label}`);
+            },
+          });
+        }
+        cmds.push(
+          {
+            id: "switch",
+            command: "/switch",
+            title: "切换新对话并提新工单",
+            desc: "在当前页直接填新工单，自动创建新对话并将新工单绑定连接过去",
+            badge: "推荐 · 直连",
+            keywords: ["切换对话", "新工单", "换对话"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              openClassicHandoffCard({
+                slotEl: host.querySelector("#cl-ov-handoff"),
+                sourceKey: `OV:${cur.id}`,
+                sourceLabel: `${cur.id} · ${cur.title}`,
+                cwd: cur.cwd,
+                snap: latest,
+              });
+            },
+          },
+          {
+            id: "new",
+            command: "/new",
+            title: "另开纯新对话",
+            desc: "另起一条干净的主控对话",
+            badge: "立即切换",
+            keywords: ["新建", "新对话"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              overseerDraftMode = true;
+              renderedOverseerKey = null;
+              rerenderActiveFrontend();
+            },
+          },
+          {
+            id: "quota",
+            command: "/quota",
+            title: "查看实时额度与 Token",
+            desc: "展开顶部额度与用量面板",
+            badge: "立即打开",
+            keywords: ["额度", "token"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              $("token-drawer").classList.remove("hidden");
+              renderTokenDrawer(latest.usageSummary);
+            },
+          }
+        );
+        return cmds;
+      });
+      replyEl.addEventListener("input", () => {
+        overseerDraftByThread.set(thread.id, replyEl.value);
+        autoResize();
+        window.clearTimeout(classicAdvisorTimer);
+        classicAdvisorTimer = window.setTimeout(() => {
+          const latest = currentSnapshot || snap;
+          const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
+          const lt = cur.turns[cur.turns.length - 1];
+          updateClassicAdvisor({
+            slotEl: host.querySelector("#cl-ov-advisor"),
+            role: "overseer",
+            snap: latest,
+            currentId: cur.id,
+            currentTitle: cur.title,
+            currentCwd: cur.cwd,
+            currentCorpusText: [cur.title, ...cur.turns.slice(0, 2).map((t) => t.prompt), ...cur.turns.slice(-2).map((t) => t.prompt)].join("\n"),
+            turnCount: cur.turns.length,
+            totalTokens: cur.tokenUsage?.totalTokens,
+            lastAssistantResponse: cur.status !== "running" && lt?.status === "completed" ? lt.response : null,
+            draftText: replyEl.value,
+          });
+        }, 280);
+      });
+      replyEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          if (e.ctrlKey || e.metaKey) {
+            void sendOverseerMessage(thread.id, undefined, true);
+          } else {
+            void sendOverseerMessage(thread.id);
+          }
+        }
+      });
+    }
+    const repOvFam = $("sel-ov-reply-family") as HTMLSelectElement | null;
+    const repOvTier = $("sel-ov-reply-model") as HTMLSelectElement | null;
+    if (repOvFam && repOvTier) {
+      syncOverseerFamilySelects(snap, repOvFam, repOvTier, thread.model || getSavedOverseerModel(snap), "主控默认");
+      repOvFam.addEventListener("change", () => {
+        const id = handleOverseerFamilyChange(currentSnapshot || snap, repOvFam, repOvTier);
+        cacheLocalOverseerPrefs(id, undefined);
+      });
+      repOvTier.addEventListener("change", () => {
+        cacheLocalOverseerPrefs(repOvTier.value, undefined);
+      });
+    }
+    const saveCodexInline = async (patch: { model?: string; reasoningEffort?: string }) => {
+      try {
+        const next = await callServer<Snapshot>("app_update_settings", {
+          session_id: activeSessionId,
+          scope,
+          selected_job_id: selectedJobId || undefined,
+          ...patch,
+        });
+        applySnapshot(next, true);
+        showToast("已更新 Codex 被控端配置");
+      } catch (err) {
+        showToast(`更新 Codex 配置失败: ${String(err)}`, true);
+      }
+    };
+    $("sel-ov-codex-model")?.addEventListener("change", (e) => {
+      const m = (e.target as HTMLSelectElement).value;
+      const curSnap = currentSnapshot || snap;
+      const effEl = $("sel-ov-codex-effort") as HTMLSelectElement | null;
+      const effList = getCodexEfforts(curSnap, m, effEl?.value || curSnap.settings.reasoningEffort);
+      const nextEff = effEl && effList.includes(effEl.value) ? effEl.value : effList.includes("high") ? "high" : effList[0] || "high";
+      if (effEl) effEl.innerHTML = renderEffortOptionsHtml(effList, nextEff, esc);
+      void saveCodexInline({ model: m, reasoningEffort: nextEff });
+    });
+    $("sel-ov-codex-effort")?.addEventListener("change", (e) => {
+      void saveCodexInline({ reasoningEffort: (e.target as HTMLSelectElement).value });
+    });
+    $("btn-cl-ov-goal")?.addEventListener("click", () => {
+      const nowOn = toggleGoalEnabled(gKey);
+      showToast(nowOn ? "Goal 模式已开启（发消息时将汇总并以 /goal 派发给 Codex）" : "Goal 模式已关闭");
+      rerenderActiveFrontend();
+    });
+    $("btn-cl-ov-btw")?.addEventListener("click", () => {
+      const cur = currentSnapshot?.overseerThreads?.find((t) => t.id === thread.id) || thread;
+      getBtwDrawer().toggle({
+        key: `OV:${cur.id}`,
+        target: "overseer",
+        title: `${cur.id} · ${cur.title}`,
+        overseerThreadId: cur.id,
+        cwd: cur.cwd,
+      });
+    });
+    $("btn-cl-ov-switch")?.addEventListener("click", () => {
+      const latest = currentSnapshot || snap;
+      const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
+      const hSlot = host.querySelector("#cl-ov-handoff") as HTMLElement | null;
+      if (activeClassicHandoffDraft?.sourceKey === `OV:${cur.id}`) {
+        activeClassicHandoffDraft = null;
+        if (hSlot) hSlot.innerHTML = "";
+        return;
+      }
+      const curText = (($("ov-reply-input") as HTMLTextAreaElement | null)?.value || "").trim();
+      openClassicHandoffCard({
+        slotEl: hSlot,
+        sourceKey: `OV:${cur.id}`,
+        sourceLabel: `${cur.id} · ${cur.title}`,
+        cwd: cur.cwd,
+        title: curText ? curText.split(/\r?\n/)[0].slice(0, 72) : "",
+        prompt: curText,
+        snap: latest,
+      });
+    });
+    $("btn-cl-ov-adv")?.addEventListener("click", () => {
+      const latest = currentSnapshot || snap;
+      const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
+      const advSlot = host.querySelector("#cl-ov-advisor") as HTMLElement | null;
+      const advKey = `overseer:${cur.id}`;
+      const activeDismiss = advSlot?.querySelector<HTMLElement>("[data-tadv-dismiss]")?.dataset.tadvDismiss || "";
+      if (isThreadAdviceExpanded(advKey)) {
+        setThreadAdviceExpanded(advKey, false);
+      } else if (advSlot?.querySelector(".tadv-banner")) {
+        setThreadAdviceExpanded(advKey, false);
+        if (activeDismiss) dismissThreadAdvice(activeDismiss);
+      } else {
+        setThreadAdviceExpanded(advKey, true);
+      }
+      const lt = cur.turns[cur.turns.length - 1];
+      updateClassicAdvisor({
+        slotEl: advSlot,
+        role: "overseer",
+        snap: latest,
+        currentId: cur.id,
+        currentTitle: cur.title,
+        currentCwd: cur.cwd,
+        currentCorpusText: [cur.title, ...cur.turns.slice(0, 2).map((t) => t.prompt), ...cur.turns.slice(-2).map((t) => t.prompt)].join("\n"),
+        turnCount: cur.turns.length,
+        totalTokens: cur.tokenUsage?.totalTokens,
+        lastAssistantResponse: cur.status !== "running" && lt?.status === "completed" ? lt.response : null,
+        draftText: ($("ov-reply-input") as HTMLTextAreaElement | null)?.value ?? overseerDraftByThread.get(cur.id) ?? "",
+      });
+    });
+  }
+
+  renderedOverseerKey = nextKey;
+  if (existingShell) {
+    scrollEl.scrollTop = wasNearBottom && isRunning ? scrollEl.scrollHeight : prevScrollTop;
+  }
+  const ovOutlineItems: TurnOutlineItem[] = thread.turns.map((turn, idx) => ({
+    index: idx,
+    roundLabel: `#${idx + 1}`,
+    prompt: turn.prompt,
+    status: turn.status,
+    meta: turn.tokenUsage ? fmtTokens(turn.tokenUsage.totalTokens) : fmtRelTime(turn.startedAt),
+  }));
+  mountOrUpdateTurnRail(host.querySelector("#cl-ov-turn-rail"), scrollEl, ovOutlineItems, esc);
+  bindClassicHandoffLinks(host);
+  renderAndBindClassicHandoff(host.querySelector("#cl-ov-handoff"), `OV:${thread.id}`, snap);
+  updateClassicAdvisor({
+    slotEl: host.querySelector("#cl-ov-advisor"),
+    role: "overseer",
+    snap,
+    currentId: thread.id,
+    currentTitle: thread.title,
+    currentCwd: thread.cwd,
+    currentCorpusText: [thread.title, ...thread.turns.slice(0, 2).map((t) => t.prompt), ...thread.turns.slice(-2).map((t) => t.prompt)].join("\n"),
+    turnCount: thread.turns.length,
+    totalTokens: thread.tokenUsage?.totalTokens,
+    lastAssistantResponse: !isRunning && lastTurn?.status === "completed" ? lastTurn.response : null,
+    draftText: ($("ov-reply-input") as HTMLTextAreaElement | null)?.value ?? overseerDraftByThread.get(thread.id) ?? "",
+  });
+
+  const doAbort = async () => {
+    try {
+      const next = await callServer<Snapshot>("app_overseer_abort", {
+        session_id: activeSessionId,
+        scope,
+        selected_job_id: selectedJobId || undefined,
+        thread_id: thread.id,
+      });
+      renderedOverseerKey = null;
+      applySnapshot(next);
+      showToast("已中断主控执行");
+    } catch (err) {
+      showToast(`中断失败: ${String(err)}`, true);
+    }
+  };
+
+  headerEl.querySelectorAll<HTMLElement>("[data-ov-jump-wo]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.ovJumpWo;
+      if (id) jumpToWorkOrder(id);
+    });
+  });
+
+  $("btn-ov-review-linked")?.addEventListener("click", () => {
+    const ids = reviewingOrders.map((o) => o.id).join("、");
+    void sendOverseerMessage(thread.id, `关联的 Codex 工单（${ids}）已执行完成，请你作为主控独立核查它们的 git diff、风险质疑与测试输出，并向我汇报验收结论。`);
+  });
+
+  $("btn-ov-header-new")?.addEventListener("click", () => {
+    overseerDraftMode = true;
+    renderedOverseerKey = null;
+    if (currentSnapshot) renderOverseer(currentSnapshot, false);
+  });
+
+  $("btn-ov-split")?.addEventListener("click", () => {
+    const inp = $("ov-reply-input") as HTMLTextAreaElement | null;
+    const curDraft = (inp?.value || "").trim();
+    openClassicHandoffCard({
+      slotEl: $("cl-ov-handoff"),
+      sourceKey: `OV:${thread.id}`,
+      sourceLabel: `${thread.id} · ${thread.title}`,
+      cwd: thread.cwd,
+      title: curDraft ? curDraft.split(/\r?\n/)[0].slice(0, 72) : "",
+      prompt: curDraft,
+      splitMode: "overseer-only",
+      snap: currentSnapshot || snap,
+    });
+  });
+
+  $("btn-ov-delete")?.addEventListener("click", () => {
+    openDeleteOverseerModal({
+      thread,
+      snap: currentSnapshot || snap,
+      scope,
+      activeSessionId,
+      selectedJobId,
+      esc,
+      callServer,
+      showToast,
+      onDeleted: (next) => {
+        if (selectedOverseerId === thread.id) selectedOverseerId = null;
+        if (selectedOrderId && !(next.workOrders || []).some((o) => o.id === selectedOrderId)) {
+          selectedOrderId = null;
+          renderedOrderKey = null;
+        }
+        renderedOverseerKey = null;
+        applySnapshot(next);
+      },
+    });
+  });
+
+  scrollEl.querySelectorAll<HTMLButtonElement>("[data-ov-abort]").forEach((btn) => {
+    btn.addEventListener("click", () => void doAbort());
+  });
+  $("btn-ov-composer-abort")?.addEventListener("click", () => void doAbort());
+  $("btn-ov-composer-send")?.addEventListener("click", () => void sendOverseerMessage(thread.id));
+  bindClassicQueueTray(host, qKey, "ov-reply-input", overseerDraftByThread, thread.id);
+  const clOvGoalInp = $("cl-ov-goal-input") as HTMLInputElement | null;
+  clOvGoalInp?.addEventListener("input", () => saveGoal(gKey, { goal: clOvGoalInp.value }));
+  host.querySelector("[data-cl-ov-goal-off]")?.addEventListener("click", () => {
+    clearGoal(gKey);
+    rerenderActiveFrontend();
+  });
+  const clOvQg = host.querySelector("#cl-ov-qguard") as HTMLElement | null;
+  if (clOvQg) {
+    clOvQg.querySelectorAll<HTMLElement>("[data-q-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const action = btn.dataset.qAction;
+        const curThread = currentSnapshot?.overseerThreads?.find((t) => t.id === thread.id) || thread;
+        const retryPrompt = curThread.turns[curThread.turns.length - 1]?.prompt;
+        if (action === "switch-ov-fallback") {
+          const nextModel = btn.dataset.qModel || "";
+          if (!nextModel) return;
+          cancelResetRetry(qKey);
+          cacheLocalOverseerPrefs(nextModel, undefined);
+          const repOvFam = $("sel-ov-reply-family") as HTMLSelectElement | null;
+          const repOvTier = $("sel-ov-reply-model") as HTMLSelectElement | null;
+          if (repOvFam && repOvTier) {
+            syncOverseerFamilySelects(currentSnapshot || snap, repOvFam, repOvTier, nextModel, "主控默认");
+          }
+          try {
+            const next = await callServer<Snapshot>("app_update_settings", {
+              session_id: activeSessionId,
+              scope,
+              selected_job_id: selectedJobId || undefined,
+              overseerModel: nextModel,
+            });
+            applySnapshot(next, true);
+          } catch {
+            // Non-fatal if older backend lacks overseerModel
+          }
+          showToast(`主控已切换至备用模型 ${nextModel}`);
+          if (btn.dataset.qRetry === "1" && retryPrompt) {
+            void sendOverseerMessage(thread.id, retryPrompt);
+          } else {
+            rerenderActiveFrontend();
+          }
+        } else if (action === "retry-now") {
+          cancelResetRetry(qKey);
+          if (retryPrompt) void sendOverseerMessage(thread.id, retryPrompt);
+        } else if (action === "schedule-retry") {
+          const resetAt = btn.dataset.qReset || "";
+          if (resetAt && retryPrompt) {
+            scheduleResetRetry(qKey, resetAt, curThread.title, () => {
+              void sendOverseerMessage(thread.id, retryPrompt);
+            });
+            showToast("已定时：额度重置后自动重发上一条");
+            rerenderActiveFrontend();
+          }
+        } else if (action === "cancel-schedule") {
+          cancelResetRetry(qKey);
+          showToast("已取消自动重试");
+          rerenderActiveFrontend();
+        } else if (action === "ov-direct-no-codex") {
+          const note = "Codex 额度已耗尽，请接下来由你（主控）直接读写文件、执行验证并汇报，不要再派发 Codex。";
+          overseerDraftByThread.set(thread.id, note);
+          const inp = $("ov-reply-input") as HTMLTextAreaElement | null;
+          if (inp) {
+            inp.value = note;
+            inp.focus();
+          }
+        } else if (action === "dismiss-warn") {
+          if (btn.dataset.qDismiss) dismissQuotaWarning(btn.dataset.qDismiss);
+          rerenderActiveFrontend();
+        }
+      });
+    });
+  }
+}
+
+async function sendOverseerMessage(threadId: string | null, overridePrompt?: string, forceSteer = false): Promise<void> {
+  if (overseerSending) return;
+  const isNew = !threadId;
+  const inputEl = (isNew ? $("ov-new-prompt") : $("ov-reply-input")) as HTMLTextAreaElement | null;
+  const rawPrompt = (overridePrompt ?? inputEl?.value ?? overseerDraftByThread.get(threadId || "__new__") ?? "").trim();
+  if (!rawPrompt) {
+    showToast("请先输入要发给 Antigravity 主控的指令", true);
+    inputEl?.focus();
+    return;
+  }
+  const switchIntent = overridePrompt === undefined && threadId ? extractSwitchIntent(rawPrompt) : null;
+  if (switchIntent && threadId) {
+    overseerDraftByThread.set(threadId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    const th = currentSnapshot?.overseerThreads?.find((t) => t.id === threadId);
+    openClassicHandoffCard({
+      slotEl: $("cl-ov-handoff"),
+      sourceKey: `OV:${threadId}`,
+      sourceLabel: th ? `${th.id} · ${th.title}` : threadId,
+      cwd: th?.cwd || "",
+      title: switchIntent.title,
+      prompt: switchIntent.prompt,
+      snap: currentSnapshot!,
+    });
+    return;
+  }
+  const btwQuestion = overridePrompt === undefined && threadId ? extractSlashBtw(rawPrompt) : null;
+  if (btwQuestion && threadId) {
+    overseerDraftByThread.set(threadId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    const th = currentSnapshot?.overseerThreads?.find((t) => t.id === threadId);
+    getBtwDrawer().open(
+      {
+        key: `OV:${threadId}`,
+        target: "overseer",
+        title: th ? `${th.id} · ${th.title}` : threadId,
+        overseerThreadId: threadId,
+        cwd: th?.cwd,
+      },
+      btwQuestion,
+      true
+    );
+    return;
+  }
+  const steerText = overridePrompt === undefined ? extractSlashSteer(rawPrompt) : null;
+  const effectiveRaw = steerText || rawPrompt;
+  const shouldForceSteer = forceSteer || Boolean(steerText);
+  const slashGoal = extractClassicSlashGoal(effectiveRaw);
+  const cleanPrompt = slashGoal ? slashGoal.prompt : effectiveRaw;
+  let prompt = cleanPrompt;
+  const existingThread = threadId ? currentSnapshot?.overseerThreads?.find((t) => t.id === threadId) : undefined;
+  const newGoalObj =
+    slashGoal
+      ? { goal: slashGoal.goalText, criteria: [] as string[] }
+      : classicNewOvGoalOn
+        ? { goal: classicNewOvGoalText.trim(), criteria: [] as string[] }
+        : null;
+  if (threadId) {
+    const gKey = goalKeyForOverseer(threadId);
+    if (slashGoal) saveGoal(gKey, { goal: slashGoal.goalText, criteria: [] });
+    const activeGoal = isGoalEnabled(gKey) ? getGoal(gKey) : null;
+    if (activeGoal && existingThread?.status !== "running") {
+      prompt = wrapPromptWithGoal(cleanPrompt, activeGoal, "overseer");
+    }
+  } else if (newGoalObj) {
+    prompt = wrapPromptWithGoal(cleanPrompt, newGoalObj, "overseer");
+  }
+
+  let cwd: string | undefined;
+  let proxyUrl: string | undefined;
+  let mode: OverseerMode = "auto";
+  let model = "";
+  let resumeConversationId: string | undefined;
+  let resumeConversationTitle: string | undefined;
+  if (isNew) {
+    cwd = ($("inp-ov-cwd") as HTMLInputElement | null)?.value.trim();
+    if (!cwd) {
+      showToast("请先指定项目工作目录", true);
+      ($("inp-ov-cwd") as HTMLInputElement | null)?.focus();
+      return;
+    }
+    mode = (($("sel-ov-mode") as HTMLSelectElement | null)?.value as OverseerMode) || "auto";
+    model = ($("sel-ov-new-model") as HTMLSelectElement | null)?.value.trim() || "";
+    cacheLocalOverseerPrefs(model, undefined);
+    const proxyInput = $("inp-ov-proxy") as HTMLInputElement | null;
+    if (proxyInput) proxyUrl = proxyInput.value.trim();
+    const resumeIdVal = (($("inp-ov-resume-id") as HTMLInputElement | null)?.value || classicResumeAgyConv?.id || "").trim();
+    if (resumeIdVal) {
+      resumeConversationId = resumeIdVal;
+      if (classicResumeAgyConv?.id === resumeIdVal && classicResumeAgyConv.title && classicResumeAgyConv.title !== resumeIdVal.slice(0, 8)) {
+        resumeConversationTitle = classicResumeAgyConv.title;
+      } else {
+        const hitLocal = (currentSnapshot?.agyConversations || []).find((c) => c.id === resumeIdVal);
+        if (hitLocal?.title) resumeConversationTitle = hitLocal.title;
+      }
+    }
+  } else {
+    mode = (($("sel-ov-reply-mode") as HTMLSelectElement | null)?.value as OverseerMode) || "auto";
+    model = ($("sel-ov-reply-model") as HTMLSelectElement | null)?.value.trim() || "";
+    cacheLocalOverseerPrefs(model, undefined);
+  }
+  if (threadId && existingThread?.status === "running") {
+    const qKey = queueKeyForOverseer(threadId);
+    overseerDraftByThread.set(threadId, "");
+    if (inputEl && !overridePrompt) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    if (shouldForceSteer) {
+      await steerQueueTarget(qKey, { draft: { prompt, mode, model: model || existingThread.model || undefined } });
+      return;
+    }
+    enqueueMessage(qKey, { prompt, mode, model: model || existingThread.model || undefined });
+    showToast(`已加入待发队列（第 ${getQueue(qKey).length} 条），本轮结束后自动发送`);
+    if (currentSnapshot) {
+      renderedOverseerKey = null;
+      renderOverseer(currentSnapshot, false);
+    }
+    return;
+  }
+
+  overseerSending = true;
+  const btn = (isNew ? $("btn-ov-start") : $("btn-ov-composer-send")) as HTMLButtonElement | null;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "发送中…";
+  }
+  try {
+    const next = await callServer<Snapshot>("app_overseer_send", {
+      session_id: activeSessionId,
+      scope,
+      selected_job_id: selectedJobId || undefined,
+      ...(threadId ? { thread_id: threadId } : { cwd }),
+      ...(resumeConversationId ? { conversation_id: resumeConversationId } : {}),
+      ...(resumeConversationTitle ? { title: resumeConversationTitle } : {}),
+      ...(proxyUrl !== undefined ? { proxy_url: proxyUrl } : {}),
+      ...(model || existingThread?.model ? { model } : {}),
+      prompt,
+      mode,
+    });
+    overseerDraftByThread.set(threadId || "__new__", "");
+    if (inputEl && !overridePrompt) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    overseerDraftMode = false;
+    classicResumeAgyConv = null;
+    renderedOverseerKey = null;
+    if (isNew && next.overseerThreads?.[0]) {
+      selectedOverseerId = next.overseerThreads[0].id;
+      if (newGoalObj) {
+        saveGoal(goalKeyForOverseer(selectedOverseerId), { goal: newGoalObj.goal, criteria: [] });
+      }
+      classicNewOvGoalOn = false;
+      classicNewOvGoalText = "";
+    }
+    applySnapshot(next);
+    const scrollEl = document.querySelector<HTMLElement>("#overseer-detail-container .wo-chat-scroll");
+    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+    showToast("已下达给 Antigravity 主控，正在后台思考与编排…");
+  } catch (err) {
+    showToast(`调用主控失败: ${String(err)}`, true);
+  } finally {
+    overseerSending = false;
+    if (currentSnapshot) {
+      renderedOverseerKey = null;
+      renderOverseer(currentSnapshot, false);
+    }
+  }
+}
+
 function renderWorkOrders(snap: Snapshot, preserveDetail = false): void {
   const orders = snap.workOrders || [];
   const listEl = $("orders-list");
@@ -683,32 +3791,73 @@ function renderWorkOrders(snap: Snapshot, preserveDetail = false): void {
     selectedOrderId = orders.find((o) => o.status === "draft")?.id || orders[0].id;
   }
 
-  listEl.innerHTML = orders
-    .map((wo) => {
-      const sel = wo.id === selectedOrderId ? " selected" : "";
-      const checked = checkedOrderIds.has(wo.id) ? " checked" : "";
+  const jobsById = new Map((snap.jobs || []).map((j) => [j.jobId, j]));
+  syncFolderGroupsFromDom(listEl, "orders");
+  const prevOrderListScroll = listEl.scrollTop;
+  const woGroups = groupByFolder(
+    orders,
+    (wo) => wo.cwd,
+    (wo) => wo.updatedAt
+  );
+  listEl.innerHTML = woGroups
+    .map((grp, grpIdx) => {
+      const hasSelected = grp.items.some((o) => o.id === selectedOrderId);
+      const draftInGrp = grp.items.filter((o) => o.status === "draft").length;
+      const isOpen = isFolderGroupOpen("orders", grp, grpIdx, hasSelected || draftInGrp > 0);
+      const itemsHtml = grp.items
+        .map((wo) => {
+          const sel = wo.id === selectedOrderId ? " selected" : "";
+          const checked = checkedOrderIds.has(wo.id) ? " checked" : "";
+          const linked = wo.jobId ? jobsById.get(wo.jobId) : undefined;
+          const tok = getPairedWorkOrderUsage(wo, linked);
+          const dur =
+            linked?.status === "running"
+              ? fmtDurationMs(Date.now() - Date.parse(linked.startedAt))
+              : linked?.finishedAt
+                ? fmtDurationMs(Date.parse(linked.finishedAt) - Date.parse(linked.startedAt))
+                : "";
+          return `
+            <div class="item-row${sel}" data-wo-id="${esc(wo.id)}">
+              <div class="item-row-top">
+                <label class="row grow" style="min-width:0; cursor:pointer; gap:6px">
+                  <input type="checkbox" data-wo-check="${esc(wo.id)}"${checked} style="width:14px;height:14px;flex:0 0 auto;accent-color:var(--primary)" />
+                  <span class="mono" style="font-size:11.5px; color:var(--muted-foreground); flex:0 0 auto">${esc(wo.id)}</span>
+                  <span class="item-title" title="${esc(wo.title)}">${esc(wo.title)}</span>
+                </label>
+                <span class="badge ${woStatusBadge(wo.status)}" style="font-size:11px; padding:1px 7px">${esc(woStatusLabel(wo.status))}</span>
+                ${renderSharedThreadSidebarBadgeHtml(snap, wo)}
+              </div>
+              <div class="item-meta">
+                <span>${esc(wo.sandbox === "read-only" ? "只读" : wo.sandbox === "workspace-write" ? "可写" : "完全访问")}</span>
+                ${wo.worktree ? `<span class="badge badge-sky" style="font-size:10.5px; padding:0 5px">worktree</span>` : ""}
+                ${linked && linked.whipCount > 0 ? `<span class="mono">${linked.whipCount + 1} 轮</span>` : ""}
+                ${tok ? `<span class="badge badge-mono wo-token-pill" title="${esc(fmtUsageTooltip(tok))}">${fmtTokens(tok.totalTokens)} tok</span>` : ""}
+                ${dur ? `<span class="mono">${dur}</span>` : ""}
+                <span class="grow"></span>
+                <span>${fmtRelTime(wo.updatedAt)}</span>
+              </div>
+              ${wo.goal ? `<div class="wo-list-snippet" title="${esc(wo.goal)}">${esc(extractLeadSentence(wo.goal, 90))}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
       return `
-        <div class="item-row${sel}" data-wo-id="${esc(wo.id)}">
-          <div class="item-row-top">
-            <label class="row grow" style="min-width:0; cursor:pointer">
-              <input type="checkbox" data-wo-check="${esc(wo.id)}"${checked} style="width:15px;height:15px;flex:0 0 auto;accent-color:var(--primary)" />
-              <span class="badge badge-mono">${esc(wo.id)}</span>
-              <span class="item-title" title="${esc(wo.title)}">${esc(wo.title)}</span>
-            </label>
-            <span class="badge ${woStatusBadge(wo.status)}">${esc(woStatusLabel(wo.status))}</span>
-          </div>
-          <div class="item-meta">
-            <span class="badge badge-outline">${esc(wo.sandbox)}</span>
-            ${wo.worktree ? `<span class="badge badge-sky">worktree</span>` : ""}
-            ${wo.requireCritique ? `<span class="badge badge-outline">含质疑</span>` : ""}
-            ${wo.jobId ? `<span class="badge badge-outline badge-mono">job:${esc(wo.jobId.slice(0, 8))}</span>` : ""}
-            <span class="grow truncate">${esc(wo.agentName)}</span>
-            <span>${fmtRelTime(wo.updatedAt)}</span>
-          </div>
-        </div>
+        <details class="folder-group" data-folder-key="${esc(grp.key)}"${isOpen ? " open" : ""}>
+          <summary class="folder-group-head" title="${esc(grp.path)}">
+            <span class="folder-caret">▸</span>
+            ${FOLDER_ICON_SVG}
+            <span class="folder-name truncate">${esc(grp.name)}</span>
+            ${draftInGrp ? `<span class="badge badge-amber" style="font-size:10px; padding:0 5px; line-height:16px">${draftInGrp} 待审</span>` : ""}
+            <span class="folder-count">${grp.items.length}</span>
+          </summary>
+          <div class="folder-group-body">${itemsHtml}</div>
+        </details>
       `;
     })
     .join("");
+
+  listEl.scrollTop = prevOrderListScroll;
+  bindFolderGroupToggles(listEl, "orders");
 
   listEl.querySelectorAll<HTMLInputElement>("[data-wo-check]").forEach((cb) => {
     cb.addEventListener("click", (e) => e.stopPropagation());
@@ -731,33 +3880,212 @@ function renderWorkOrders(snap: Snapshot, preserveDetail = false): void {
       if (nextId !== selectedOrderId) {
         dirtyOrderId = null;
         renderedOrderKey = null;
+        activeReviewSubtab = "summary";
       }
       selectedOrderId = nextId;
+      const targetOrder = orders.find((o) => o.id === nextId);
+      if (targetOrder?.jobId && targetOrder.jobId !== selectedJobId) {
+        selectedJobId = targetOrder.jobId;
+        void fetchSnapshot(true);
+      }
       renderWorkOrders(snap, false);
     });
   });
 
   const active = orders.find((o) => o.id === selectedOrderId) || null;
+  if (active?.jobId && active.jobId !== snap.selectedJob?.jobId && active.jobId !== selectedJobId) {
+    selectedJobId = active.jobId;
+    void fetchSnapshot(true);
+  }
   renderWorkOrderDetail(active, snap, preserveDetail);
+}
+
+function buildWorkOrderTurns(wo: WorkOrder, linkedJob: JobDetail | null, fallbackTok?: TokenUsage): JobTurn[] {
+  if (linkedJob?.turns && linkedJob.turns.length > 0) {
+    return linkedJob.turns;
+  }
+  if (linkedJob) {
+    const prompts = linkedJob.prompts || [];
+    if (prompts.length > 0) {
+      return prompts.map((p, idx) => {
+        const isLast = idx === prompts.length - 1;
+        return {
+          round: p.whipCount ?? idx,
+          prompt: p.text,
+          startedAt: p.ts || linkedJob.startedAt,
+          finishedAt: isLast ? linkedJob.finishedAt : undefined,
+          status: isLast ? linkedJob.status : "completed",
+          response: isLast ? linkedJob.lastResponse : undefined,
+          critiqueExcerpt: isLast ? linkedJob.critiqueExcerpt : undefined,
+          error: isLast ? linkedJob.error : undefined,
+          eventCount: isLast ? linkedJob.eventCount || 0 : 0,
+          tokenUsage: isLast ? linkedJob.tokenUsage || fallbackTok : undefined,
+        };
+      });
+    }
+    return [
+      {
+        round: 0,
+        prompt: wo.prompt,
+        startedAt: linkedJob.startedAt,
+        finishedAt: linkedJob.finishedAt,
+        status: linkedJob.status,
+        response: linkedJob.lastResponse,
+        critiqueExcerpt: linkedJob.critiqueExcerpt,
+        error: linkedJob.error,
+        eventCount: linkedJob.eventCount || 0,
+        tokenUsage: linkedJob.tokenUsage || fallbackTok,
+      },
+    ];
+  }
+  return [
+    {
+      round: 0,
+      prompt: wo.prompt,
+      startedAt: wo.dispatchedAt || wo.createdAt,
+      finishedAt: wo.closedAt,
+      status: wo.status === "dispatched" || wo.status === "rework" ? "running" : "completed",
+      eventCount: 0,
+      tokenUsage: fallbackTok,
+    },
+  ];
+}
+
+function renderTurnResponseBodyHtml(turn: JobTurn, isLastTurn: boolean, linkedJob: JobDetail | null): string {
+  const isTurnRunning = turn.status === "running";
+  const hasCritique = Boolean(turn.critiqueExcerpt);
+  const critiqueHighlights = turn.critiqueExcerpt ? extractCritiqueHighlights(turn.critiqueExcerpt) : [];
+  const cleanReply = turn.response
+    ? hasCritique
+      ? stripCritiqueSection(turn.response)
+      : turn.response
+    : "";
+  const splitReply = cleanReply ? splitMarkdownSections(cleanReply) : { lead: "", sections: [] };
+  const hasMultiSections = splitReply.sections.length >= 2;
+  const recentEvents = isTurnRunning && linkedJob?.events?.length ? linkedJob.events.slice(-3) : [];
+
+  return `
+    ${
+      isLastTurn && linkedJob?.indeterminateMutation
+        ? `<div class="alert alert-rose">
+            <div class="alert-title">注意：引擎中断状态不明确</div>
+            <div>app-server 在提交后意外断开，请先核查 git status / diff 再决定是否重试。</div>
+           </div>`
+        : ""
+    }
+    ${
+      turn.error
+        ? `<div class="alert alert-rose"><div class="alert-title">执行报错</div><div class="mono">${esc(turn.error)}</div></div>`
+        : ""
+    }
+    ${
+      isTurnRunning
+        ? `<div class="conv-live-box">
+            <div class="row-between" style="gap:8px">
+              <div class="row" style="gap:8px; min-width:0">
+                <span class="conv-think-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="conv-shimmer-text truncate">${esc(linkedJob?.lastEventText || "Codex 正在思考与执行...")}</span>
+              </div>
+              <button type="button" class="btn btn-xs btn-destructive" data-abort-turn="1">中断本轮</button>
+            </div>
+            ${
+              recentEvents.length
+                ? `<div class="conv-live-events mono">
+                    ${recentEvents
+                      .map(
+                        (ev) => `<div class="conv-live-ev truncate"><span class="badge badge-outline badge-mono" style="font-size:10px; padding:0 4px">${esc(ev.type)}</span> ${esc(ev.text)}</div>`
+                      )
+                      .join("")}
+                   </div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
+    ${
+      hasCritique && turn.critiqueExcerpt
+        ? `<div class="critique-callout">
+            <div class="critique-callout-head">
+              <span>⚠ 风险质疑总结（共 ${critiqueHighlights.length} 点 · Review 必看）</span>
+              <span class="badge badge-amber" style="font-size:11px">需独立核实</span>
+            </div>
+            ${
+              critiqueHighlights.length
+                ? `<ul class="critique-summary-list">${critiqueHighlights.map((h) => `<li><strong>${esc(h)}</strong></li>`).join("")}</ul>`
+                : ""
+            }
+            <details class="spec-accordion" style="background:var(--background)">
+              <summary><span>展开完整风险质疑原文</span><span>展开 ▾</span></summary>
+              <div class="spec-accordion-body">${renderMarkdown(turn.critiqueExcerpt)}</div>
+            </details>
+          </div>`
+        : ""
+    }
+    ${
+      hasMultiSections
+        ? `<div class="conv-sections-wrap">
+            <div class="row-between" style="margin-bottom:6px">
+              <span class="muted" style="font-size:11.5px; font-weight:600">结构化回复（${splitReply.sections.length} 个分节摘要）</span>
+              <button type="button" class="btn btn-xs btn-ghost" data-toggle-turn-sections="${turn.round}">全部展开</button>
+            </div>
+            ${splitReply.lead ? `<div class="section-summary-banner" style="margin-bottom:8px"><div class="section-summary-title">总论摘要</div>${renderMarkdown(splitReply.lead)}</div>` : ""}
+            <div class="section-card-list" data-turn-sections="${turn.round}">
+              ${splitReply.sections
+                .map(
+                  (sec) => `
+                  <details class="section-card">
+                    <summary>
+                      <div class="section-card-head">
+                        <span class="section-card-title">${esc(sec.title)}</span>
+                        <span class="section-card-caret">展开详情 ▾</span>
+                      </div>
+                      <div class="section-card-tldr">${esc(sec.tldr)}</div>
+                    </summary>
+                    <div class="section-card-body">${renderMarkdown(sec.body)}</div>
+                  </details>`
+                )
+                .join("")}
+            </div>
+          </div>`
+        : cleanReply
+          ? `<div class="conv-reply-md${isTurnRunning ? " is-streaming" : ""}">${renderMarkdown(cleanReply)}</div>`
+          : !isTurnRunning && !turn.error
+            ? `<div class="muted">${linkedJob ? (hasCritique ? "(核心结论已呈现在上方风险质疑区)" : "(本轮无额外文本输出)") : "正在加载关联对话记录..."}</div>`
+            : ""
+    }
+  `;
 }
 
 function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDetail = false): void {
   const host = $("order-detail-container");
   if (!wo) {
     renderedOrderKey = null;
-    host.innerHTML = "";
+    host.innerHTML = `<div class="empty-state">在左侧选择一份工单，或点右上角「+ 派活」发起新对话</div>`;
     return;
   }
 
-  const nextKey = `${wo.id}:${wo.status}:${wo.updatedAt}`;
-  const editingInside = Boolean(document.activeElement && host.contains(document.activeElement));
-  if (preserveDetail && renderedOrderKey?.startsWith(`${wo.id}:${wo.status}:`) && (dirtyOrderId === wo.id || editingInside)) {
+  const linkedSummary = wo.jobId ? snap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
+  const linkedJob: JobDetail | null = wo.jobId && snap.selectedJob?.jobId === wo.jobId ? snap.selectedJob : null;
+  const pairedTok = getPairedWorkOrderUsage(wo, linkedJob, linkedSummary);
+  const jobMeta = linkedJob || linkedSummary;
+  const threadId = jobMeta?.threadId || wo.resumeLocalThreadId;
+  const externalLease = threadId
+    ? (snap.activeThreadLeases || []).find((l) => l.threadId === threadId && (!jobMeta?.jobId || l.jobId !== jobMeta.jobId))
+    : undefined;
+  const nextKey = `${wo.id}:${wo.status}:${wo.updatedAt}:${activeReviewSubtab}:${linkedJob?.updatedAt || ""}:${linkedJob?.eventCount || 0}:${linkedJob?.whipCount || 0}:${linkedJob?.turns?.length || 0}:${linkedJob?.diffStat || ""}:${pairedTok?.totalTokens || 0}:${externalLease?.leaseId || ""}:${queueSignature(queueKeyForOrder(wo.id))}:${goalSignature(goalKeyForOrder(wo.id))}:${scheduledRetrySignature(queueKeyForOrder(wo.id))}:${handoffLinksSignature(`WO:${wo.id}`, wo.id, "codex")}:${sharedThreadSignature(snap, wo)}:${snap.quotaSummary?.updatedAt || ""}`;
+
+  const draftEditing = wo.status === "draft" && Boolean(document.activeElement && host.contains(document.activeElement));
+  if (preserveDetail && wo.status === "draft" && renderedOrderKey?.startsWith(`${wo.id}:draft:`) && (dirtyOrderId === wo.id || draftEditing)) {
     return;
   }
-  renderedOrderKey = nextKey;
 
   if (wo.status === "draft") {
+    renderedOrderKey = nextKey;
     const needsRaise = wo.sandbox !== "read-only" && snap.settings.sandbox === "read-only";
+    const draftModel = wo.model || snap.settings.model || "";
+    const draftModels = getCodexModels(snap, draftModel);
+    const draftEffort = wo.reasoningEffort || snap.settings.reasoningEffort || "high";
+    const draftEfforts = getCodexEfforts(snap, draftModel, draftEffort);
     host.innerHTML = `
       <div class="card">
         <div class="card-header">
@@ -765,9 +4093,13 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
             <span class="badge badge-amber">待审草稿</span>
             <span class="card-title mono">${esc(wo.id)}</span>
           </div>
-          <button id="btn-wo-cancel" class="btn btn-xs btn-destructive">取消工单</button>
+          <div class="row" style="gap:6px">
+            <button id="btn-wo-cancel" class="btn btn-xs">取消工单</button>
+            <button id="btn-wo-draft-delete" class="btn btn-xs btn-destructive" title="删除工单（可选择是否保留主控与被控会话）">删除</button>
+          </div>
         </div>
         <div class="card-body">
+          ${renderSharedThreadBannerHtml(snap, wo, esc)}
           <div class="alert alert-amber">
             <div class="alert-title">派发前自选确认</div>
             <div>你可以修改下面的任务内容、文件范围与权限选项，点「确认并派发给 Codex」后才会真正执行。</div>
@@ -796,13 +4128,25 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
             <label class="field-label" for="wo-edit-prompt">发给 Codex 的完整任务指令</label>
             <textarea id="wo-edit-prompt" class="textarea">${esc(wo.prompt)}</textarea>
           </div>
-          <div class="row">
-            <div class="grow">
+          <div class="row" style="flex-wrap:wrap; gap:10px">
+            <div class="grow" style="min-width:160px">
               <label class="field-label" for="wo-edit-sandbox">本次执行沙箱</label>
               <select id="wo-edit-sandbox" class="select">
                 <option value="read-only"${wo.sandbox === "read-only" ? " selected" : ""}>read-only (仅只读)</option>
                 <option value="workspace-write"${wo.sandbox === "workspace-write" ? " selected" : ""}>workspace-write (工作区可写)</option>
                 <option value="danger-full-access"${wo.sandbox === "danger-full-access" ? " selected" : ""}>danger-full-access (慎用)</option>
+              </select>
+            </div>
+            <div class="grow" style="min-width:170px">
+              <label class="field-label" for="wo-edit-model">本单 Codex 模型（仅本单）</label>
+              <select id="wo-edit-model" class="select">
+                ${renderModelOptionsHtml(draftModels, draftModel, "Codex 默认模型", esc)}
+              </select>
+            </div>
+            <div style="min-width:110px">
+              <label class="field-label" for="wo-edit-effort">推理强度</label>
+              <select id="wo-edit-effort" class="select">
+                ${renderEffortOptionsHtml(draftEfforts, draftEffort, esc)}
               </select>
             </div>
           </div>
@@ -817,20 +4161,35 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
       </div>
     `;
 
-    const collectDraft = () => ({
-      work_order_id: wo.id,
-      session_id: wo.sessionId || activeSessionId,
-      scope,
-      selected_job_id: selectedJobId || undefined,
-      title: ($("wo-edit-title") as HTMLInputElement).value.trim() || wo.title,
-      goal: ($("wo-edit-goal") as HTMLTextAreaElement).value.trim(),
-      scopeFiles: parseLinesInput(($("wo-edit-scope") as HTMLTextAreaElement).value),
-      constraints: parseLinesInput(($("wo-edit-constraints") as HTMLTextAreaElement).value),
-      verification: parseLinesInput(($("wo-edit-verify") as HTMLTextAreaElement).value),
-      prompt: ($("wo-edit-prompt") as HTMLTextAreaElement).value.trim() || wo.prompt,
-      sandbox: ($("wo-edit-sandbox") as HTMLSelectElement).value as SandboxLevel,
-      worktree: ($("wo-edit-worktree") as HTMLInputElement).checked,
-      requireCritique: ($("wo-edit-critique") as HTMLInputElement).checked,
+    const collectDraft = () => {
+      const chosenModel = ($("wo-edit-model") as HTMLSelectElement | null)?.value.trim() || "";
+      const chosenEffort = ($("wo-edit-effort") as HTMLSelectElement | null)?.value.trim() || "";
+      return {
+        work_order_id: wo.id,
+        session_id: wo.sessionId || activeSessionId,
+        scope,
+        selected_job_id: selectedJobId || undefined,
+        title: ($("wo-edit-title") as HTMLInputElement).value.trim() || wo.title,
+        goal: ($("wo-edit-goal") as HTMLTextAreaElement).value.trim(),
+        scopeFiles: parseLinesInput(($("wo-edit-scope") as HTMLTextAreaElement).value),
+        constraints: parseLinesInput(($("wo-edit-constraints") as HTMLTextAreaElement).value),
+        verification: parseLinesInput(($("wo-edit-verify") as HTMLTextAreaElement).value),
+        prompt: ($("wo-edit-prompt") as HTMLTextAreaElement).value.trim() || wo.prompt,
+        sandbox: ($("wo-edit-sandbox") as HTMLSelectElement).value as SandboxLevel,
+        ...(chosenModel ? { model: chosenModel } : {}),
+        ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+        worktree: ($("wo-edit-worktree") as HTMLInputElement).checked,
+        requireCritique: ($("wo-edit-critique") as HTMLInputElement).checked,
+      };
+    };
+
+    $("wo-edit-model")?.addEventListener("change", () => {
+      const m = ($("wo-edit-model") as HTMLSelectElement).value;
+      const effSel = $("wo-edit-effort") as HTMLSelectElement | null;
+      if (!effSel) return;
+      const effList = getCodexEfforts(currentSnapshot || snap, m, effSel.value);
+      const nextEff = effList.includes(effSel.value) ? effSel.value : effList.includes("high") ? "high" : effList[0] || "high";
+      effSel.innerHTML = renderEffortOptionsHtml(effList, nextEff, esc);
     });
 
     host.querySelectorAll("input, textarea, select").forEach((ctrl) => {
@@ -850,14 +4209,73 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
       }
     });
 
+    bindSharedThreadBanner(host, {
+      wo,
+      scope,
+      activeSessionId,
+      selectedJobId,
+      callServer,
+      onApplied: (next) => {
+        renderedOrderKey = null;
+        if (next) applySnapshot(next);
+        else rerenderActiveFrontend();
+      },
+      onJumpOrder: (id) => {
+        selectedOrderId = id;
+        renderedOrderKey = null;
+        switchTab("orders");
+        rerenderActiveFrontend();
+      },
+      showToast,
+    });
+
     $("btn-wo-approve")?.addEventListener("click", async () => {
+      const latestSnap = currentSnapshot || snap;
+      let claimThreadOwner = false;
+      let detachSharedThread = false;
+      const sharedGroup = getSharedThreadForOrder(latestSnap, wo);
+      if (sharedGroup && sharedGroup.designatedOwnerId !== wo.id) {
+        const decision = await openSharedThreadChooserModal({
+          mode: "approve",
+          threadId: sharedGroup.threadId,
+          currentOrder: wo,
+          competingOrders: sharedGroup.orders.filter((o) => o.id !== wo.id),
+          currentOwnerId: sharedGroup.designatedOwnerId,
+          esc,
+        });
+        if (decision.kind === "cancel") return;
+        if (decision.kind === "use-other") {
+          await assignSharedThreadOwner({
+            threadId: sharedGroup.threadId,
+            workOrderId: decision.workOrderId,
+            scope,
+            activeSessionId,
+            selectedJobId,
+            callServer,
+            onApplied: (s) => {
+              if (s) applySnapshot(s);
+            },
+            showToast,
+          });
+          selectedOrderId = decision.workOrderId;
+          renderedOrderKey = null;
+          switchTab("orders");
+          rerenderActiveFrontend();
+          return;
+        }
+        if (decision.kind === "use-fresh") detachSharedThread = true;
+        else claimThreadOwner = true;
+      }
       const btn = $("btn-wo-approve") as HTMLButtonElement | null;
       if (btn) btn.disabled = true;
       try {
         const next = await callServer<Snapshot>("app_approve_work_order", {
           ...collectDraft(),
           raiseCeilingIfNeeded: ($("wo-edit-raise") as HTMLInputElement).checked,
+          ...(claimThreadOwner ? { claim_thread_owner: true } : {}),
+          ...(detachSharedThread ? { detach_shared_thread: true } : {}),
         });
+        if (sharedGroup && claimThreadOwner) setLocalThreadOwner(sharedGroup.threadId, wo.id);
         dirtyOrderId = null;
         renderedOrderKey = null;
         applySnapshot(next);
@@ -884,116 +4302,1046 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
         showToast(String(err), true);
       }
     });
+
+    $("btn-wo-draft-delete")?.addEventListener("click", () => {
+      openDeleteWorkOrderModal({
+        wo,
+        snap: currentSnapshot || snap,
+        scope,
+        activeSessionId,
+        selectedJobId,
+        esc,
+        callServer,
+        showToast,
+        onDeleted: (next, info) => {
+          if (selectedOrderId === wo.id) selectedOrderId = null;
+          if (info.deletedOverseer && selectedOverseerId && !(next.overseerThreads || []).some((t) => t.id === selectedOverseerId)) {
+            selectedOverseerId = null;
+            renderedOverseerKey = null;
+          }
+          dirtyOrderId = null;
+          renderedOrderKey = null;
+          applySnapshot(next);
+        },
+      });
+    });
     return;
   }
 
-  host.innerHTML = `
-    <div class="card">
-      <div class="card-header">
-        <div class="row">
-          <span class="badge ${woStatusBadge(wo.status)}">${esc(woStatusLabel(wo.status))}</span>
-          <span class="card-title mono">${esc(wo.id)}</span>
+  // Skip identical redraws during silent polls unless DOM is unmounted
+  const existingShell = host.querySelector<HTMLElement>(`.wo-chat-shell[data-chat-wo="${CSS.escape(wo.id)}"]`);
+  if (preserveDetail && existingShell && renderedOrderKey === nextKey) {
+    return;
+  }
+  const decisionEl = $("wo-decision-note") as HTMLTextAreaElement | null;
+  const savedDecisionText = decisionEl && dirtyOrderId === wo.id ? decisionEl.value : wo.decisionNote || "";
+  const editingDecisionNote = Boolean(decisionEl && document.activeElement === decisionEl);
+
+  const isRunning = jobMeta?.status === "running";
+  const durLabel = jobMeta
+    ? isRunning
+      ? fmtDurationMs(Date.now() - Date.parse(jobMeta.startedAt))
+      : jobMeta.finishedAt
+        ? fmtDurationMs(Date.parse(jobMeta.finishedAt) - Date.parse(jobMeta.startedAt))
+        : "--"
+    : "--";
+  const tok = pairedTok;
+  const changedCount = linkedJob?.changedFiles?.length ?? 0;
+  const turns = buildWorkOrderTurns(wo, linkedJob, tok);
+  const hasCritique = turns.some((t) => Boolean(t.critiqueExcerpt)) || Boolean(linkedJob?.critiqueExcerpt);
+  const goalSummary = extractLeadSentence(wo.goal || wo.title, 160);
+  const canReply = wo.status !== "cancelled" && Boolean((jobMeta && jobMeta.threadId) || wo.resumeLocalThreadId);
+
+  let subBodyHtml = "";
+  if (activeReviewSubtab === "summary") {
+    const turnsHtml = turns
+      .map((turn, idx) => {
+        const isLast = idx === turns.length - 1;
+        const isTurnRunning = turn.status === "running";
+        const turnDur = isTurnRunning
+          ? fmtDurationMs(Date.now() - Date.parse(turn.startedAt))
+          : turn.finishedAt
+            ? fmtDurationMs(Date.parse(turn.finishedAt) - Date.parse(turn.startedAt))
+            : "";
+        const turnTok = turn.tokenUsage || (turns.length === 1 ? tok : undefined);
+        const promptLong = turn.prompt.length > 300;
+        const turnStatusLabel =
+          turn.status === "running"
+            ? "执行中"
+            : turn.status === "completed"
+              ? "已完成"
+              : turn.status === "aborted"
+                ? "已中断"
+                : "失败";
+        return `
+          <div class="conv-turn-group" data-round="${turn.round}" data-turn-anchor="${idx}">
+            <div class="conv-turn-user">
+              <div class="conv-user-head">
+                <span class="conv-round-tag">第 ${turn.round + 1} 轮 · ${turn.round === 0 ? "初始派单" : "追问 / 返工"}</span>
+                <span class="muted">${fmtRelTime(turn.startedAt)}</span>
+              </div>
+              ${
+                promptLong
+                  ? `<div class="conv-user-lead">${esc(extractLeadSentence(turn.prompt, 190))}</div>
+                     <details class="conv-prompt-more">
+                       <summary>展开完整指令（${turn.prompt.length} 字）</summary>
+                       <div class="prose-block" style="margin-top:6px">${esc(turn.prompt)}</div>
+                     </details>`
+                  : `<div class="conv-user-text">${esc(turn.prompt)}</div>`
+              }
+            </div>
+
+            <div class="conv-turn-assistant ${isTurnRunning ? "is-running" : turn.status === "failed" ? "is-error" : ""}">
+              <div class="conv-assistant-head">
+                <div class="row" style="gap:6px; min-width:0">
+                  <span class="conv-avatar-codex">${CODEX_ICON_SVG}</span>
+                  <span style="font-weight:600; font-size:12.5px">Codex</span>
+                  ${jobMeta ? `<span class="badge badge-outline badge-mono" style="font-size:10.5px; padding:0 5px">${esc(jobMeta.driver)}</span>` : ""}
+                  <span class="badge ${statusBadgeClass(turn.status)}" style="font-size:10.5px; padding:0 6px">${turnStatusLabel}</span>
+                </div>
+                <div class="row muted mono" style="gap:8px; font-size:11.5px; flex:0 0 auto">
+                  ${turn.eventCount ? `<span>${turn.eventCount} 步</span>` : ""}
+                  ${turnDur ? `<span${isTurnRunning ? ` data-live-since="${Date.parse(turn.startedAt)}"` : ""}>${turnDur}</span>` : ""}
+                  ${turnTok ? `<span class="badge badge-mono wo-token-pill" title="${esc(fmtUsageTooltip(turnTok))}">${fmtTokens(turnTok.totalTokens)} tok</span>` : ""}
+                </div>
+              </div>
+              <div class="conv-assistant-body">
+                ${renderTurnResponseBodyHtml(turn, isLast, linkedJob)}
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    subBodyHtml = `
+      <div class="wo-goal-strip">
+        <span class="wo-tldr-tag">工单目标</span>
+        <span class="grow" style="min-width:0">${esc(goalSummary)}</span>
+      </div>
+      <div class="conv-stream">${turnsHtml}</div>
+      ${renderTokenCardHtml(tok, `${wo.id} 累计 Token 消耗与上下文`)}
+      <details class="spec-accordion verdict-accordion"${wo.decisionNote || editingDecisionNote ? " open" : ""}>
+        <summary>
+          <span>验收结论与备注${wo.decisionNote ? ` · ${esc(extractLeadSentence(wo.decisionNote, 48))}` : ""}</span>
+          <span>展开 ▾</span>
+        </summary>
+        <div class="spec-accordion-body">
+          <textarea id="wo-decision-note" class="textarea" style="min-height:54px" placeholder="写下核查结论、采纳意见或返工原因...">${esc(savedDecisionText)}</textarea>
+          <div class="row-between">
+            <span class="muted" style="font-size:11.5px">如需让 Codex 继续修改，直接在下方输入框发送追问即可</span>
+            <div class="row" style="gap:6px">
+              <button id="btn-wo-mark-rework" class="btn btn-xs">标为待返工</button>
+              <button id="btn-wo-mark-approved" class="btn btn-primary btn-xs">验收通过</button>
+            </div>
+          </div>
         </div>
-        <div class="row">
-          ${wo.jobId ? `<button id="btn-wo-goto-job" class="btn btn-xs">查看轨迹/Diff</button>` : ""}
-          ${wo.jobId ? `<button id="btn-wo-open-terminal" class="btn btn-xs" title="弹出独立终端实时滚日志 / 打开日常 Codex 界面">终端 / Codex</button>` : ""}
-          <button id="btn-wo-export-one" class="btn btn-xs">导出 MD</button>
+      </details>
+    `;
+  } else if (activeReviewSubtab === "diff") {
+    const files = linkedJob?.changedFiles || [];
+    const diffSummaryLine =
+      wo.sandbox === "read-only"
+        ? "本次为只读评审工单，无代码写入。"
+        : files.length
+          ? `共改动 ${files.length} 个文件 · 目录分布：${summarizeDirs(files.map((f) => f.path))}${linkedJob?.diffStat ? ` · ${linkedJob.diffStat}` : ""}`
+          : linkedJob?.diffStat || "无实时 worktree 改动记录（若已合并并清理 worktree，改动已进入主分支）。";
+    subBodyHtml = `
+      <div class="section-summary-banner">
+        <div class="section-summary-title">代码改动总结</div>
+        <div class="section-summary-line">${esc(diffSummaryLine)}</div>
+      </div>
+      <div class="card">
+        <div class="card-body">
+          ${linkedJob?.worktreePath ? `<div class="muted mono">worktree: ${esc(linkedJob.worktreePath)}</div>` : ""}
+          ${files.length ? `<div class="row-wrap">${files.map((f) => `<span class="badge badge-mono">${esc(f.status)} ${esc(f.path)}</span>`).join("")}</div>` : ""}
+          ${linkedJob?.diffStat ? `<div class="mono-block">${esc(linkedJob.diffStat)}</div>` : ""}
+          ${
+            linkedJob?.diffText
+              ? `<div class="mono-block">${renderDiffHtml(linkedJob.diffText)}</div>`
+              : `<div class="empty-state">${wo.sandbox === "read-only" ? "只读审查工单无代码改动" : "暂无实时 worktree Diff（若已合并并清理 worktree，可在 git log 中查看提交）"}</div>`
+          }
         </div>
       </div>
-      <div class="card-body">
-        <div style="font-weight:600;font-size:14px">${esc(wo.title)}</div>
-        <div class="muted mono truncate">${esc(wo.cwd)} · sandbox=${esc(wo.sandbox)} · worktree=${wo.worktree}</div>
-        ${wo.goal ? `<div><span class="field-label">目标</span><div class="turn-text">${esc(wo.goal)}</div></div>` : ""}
-        ${
-          wo.scopeFiles.length
-            ? `<div><span class="field-label">允许范围</span><ul class="wo-spec-list mono">${wo.scopeFiles
-                .map((f) => `<li>${esc(f)}</li>`)
-                .join("")}</ul></div>`
-            : ""
-        }
-        ${
-          wo.constraints.length
-            ? `<div><span class="field-label">约束条件</span><ul class="wo-spec-list">${wo.constraints
-                .map((c) => `<li>${esc(c)}</li>`)
-                .join("")}</ul></div>`
-            : ""
-        }
-        ${
-          wo.verification.length
-            ? `<div><span class="field-label">验收项</span><ul class="wo-spec-list mono">${wo.verification
-                .map((v) => `<li>${esc(v)}</li>`)
-                .join("")}</ul></div>`
-            : ""
-        }
-        <div>
-          <span class="field-label">原始任务指令</span>
-          <div class="prose-block">${esc(wo.prompt)}</div>
-        </div>
-        <div>
-          <label class="field-label" for="wo-decision-note">主控 / 用户验收备注</label>
-          <textarea id="wo-decision-note" class="textarea" style="min-height:54px" placeholder="记录核查结论、合并结果或返工意见...">${esc(wo.decisionNote || "")}</textarea>
-        </div>
-        <div class="row-between">
-          <button id="btn-wo-mark-rework" class="btn btn-xs">标为待返工</button>
-          <button id="btn-wo-mark-approved" class="btn btn-primary btn-xs">验收通过</button>
+    `;
+  } else if (activeReviewSubtab === "trace") {
+    const traceSummaryLine = linkedJob ? summarizeTraceEvents(linkedJob) : "暂无关联执行轨迹";
+    subBodyHtml = `
+      <div class="section-summary-banner">
+        <div class="section-summary-title">执行过程总结</div>
+        <div class="section-summary-line">${esc(traceSummaryLine)}</div>
+      </div>
+      <div class="card">
+        <div class="card-body">
+          ${linkedJob ? renderTraceTimelineHtml(linkedJob) : `<div class="empty-state">暂无关联执行轨迹</div>`}
         </div>
       </div>
+    `;
+  } else {
+    subBodyHtml = `
+      <div class="section-summary-banner">
+        <div class="section-summary-title">派单规范总结</div>
+        <div class="section-summary-line">${esc(goalSummary)}</div>
+        <div class="muted mono">范围：${wo.scopeFiles.length} 个文件（${esc(summarizeDirs(wo.scopeFiles))}）· 约束 ${wo.constraints.length} 条 · 验收项 ${wo.verification.length} 条</div>
+      </div>
+      <div class="card">
+        <div class="card-body">
+          ${wo.goal ? `<div><span class="field-label">目标</span><div class="turn-text">${esc(wo.goal)}</div></div>` : ""}
+          ${wo.scopeFiles.length ? `<div><span class="field-label">允许范围 (${wo.scopeFiles.length})</span><ul class="wo-spec-list mono">${wo.scopeFiles.map((f) => `<li>${esc(f)}</li>`).join("")}</ul></div>` : ""}
+          ${wo.constraints.length ? `<div><span class="field-label">约束条件</span><ul class="wo-spec-list">${wo.constraints.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>` : ""}
+          ${wo.verification.length ? `<div><span class="field-label">验收项</span><ul class="wo-spec-list mono">${wo.verification.map((v) => `<li>${esc(v)}</li>`).join("")}</ul></div>` : ""}
+          <details class="spec-accordion">
+            <summary><span>查看完整原始指令（${wo.prompt.length} 字符）</span><span>展开 ▾</span></summary>
+            <div class="spec-accordion-body"><div class="prose-block">${esc(wo.prompt)}</div></div>
+          </details>
+        </div>
+      </div>
+    `;
+  }
+
+  const headerHtml = `
+    <div class="wo-anchor-top">
+      <div class="grow" style="min-width:0">
+        <div class="row-wrap" style="gap:5px">
+          <span class="badge ${woStatusBadge(wo.status)}" style="font-size:11px; padding:1px 7px">${esc(woStatusLabel(wo.status))}</span>
+          <span class="badge badge-mono badge-outline" style="font-size:11px; padding:1px 7px">${esc(wo.id)}</span>
+          <span class="badge badge-outline" style="font-size:11px; padding:1px 7px">${esc(wo.sandbox)}</span>
+          ${wo.worktree ? `<span class="badge badge-sky" style="font-size:11px; padding:1px 7px">worktree</span>` : ""}
+        </div>
+        <div class="wo-anchor-title" title="${esc(wo.title)}">${esc(wo.title)}</div>
+        <div class="muted mono truncate" style="font-size:11px; margin-top:1px">${esc(wo.cwd)}</div>
+      </div>
+      <div class="row" style="flex:0 0 auto; gap:5px">
+        ${Boolean((jobMeta?.threadId || wo.resumeLocalThreadId) && !isRunning && !externalLease && snap.codexCapabilities?.compact !== false) ? `<button id="btn-wo-compact" class="btn btn-xs" title="调用 Codex 原生 thread/compact/start 压缩当前线程上下文">压缩上下文</button>` : ""}
+        ${wo.jobId ? `<button id="btn-wo-open-terminal" class="btn btn-xs" title="弹出独立终端实时滚日志 / 打开日常 Codex 界面">终端</button>` : ""}
+        ${wo.status !== "approved" && wo.status !== "cancelled" ? `<button id="btn-wo-quick-approve" class="btn btn-xs btn-primary" title="标记此工单验收通过">✓ 验收</button>` : ""}
+        <button id="btn-wo-split" class="btn btn-xs" title="从当前工单分出新对话或关联新工单">↗ 分出新对话</button>
+        <button id="btn-wo-export-one" class="btn btn-xs btn-ghost">导出</button>
+        <button id="btn-wo-delete" class="btn btn-xs btn-ghost" style="color:var(--destructive, #dc2626)"${isRunning ? " disabled title=\"执行中，请先停止再删除\"" : " title=\"删除工单（可选择是否保留主控与被控会话）\""}>删除</button>
+      </div>
+    </div>
+    ${renderSharedThreadBannerHtml(snap, wo, esc)}
+
+    <div class="wo-metric-strip">
+      <div class="wo-metric-chip ${isRunning ? "tone-sky" : ""}">
+        <span class="wo-metric-k">耗时</span>
+        <strong class="mono"${isRunning && jobMeta ? ` data-live-since="${Date.parse(jobMeta.startedAt)}"` : ""}>${durLabel}</strong>
+      </div>
+      <div class="wo-metric-chip" title="${esc(fmtUsageTooltip(tok))}">
+        <span class="wo-metric-k">${esc(wo.id)} Token</span>
+        <strong class="mono">${tok ? `${fmtTokens(tok.totalTokens)}` : "--"}</strong>
+        ${tok ? `<span class="muted">缓存 ${fmtCacheRate(tok)}</span>` : ""}
+      </div>
+      <div class="wo-metric-chip">
+        <span class="wo-metric-k">对话</span>
+        <strong class="mono">${turns.length} 轮</strong>
+      </div>
+      <div class="wo-metric-chip">
+        <span class="wo-metric-k">改动</span>
+        <strong>${wo.sandbox === "read-only" ? "只读" : changedCount > 0 ? `${changedCount} 文件` : "无实时改动"}</strong>
+      </div>
+      <div class="wo-metric-chip ${hasCritique ? "tone-amber" : linkedJob?.status === "completed" ? "tone-emerald" : ""}">
+        <span class="wo-metric-k">质疑</span>
+        <strong>${hasCritique ? "有提示" : linkedJob?.status === "completed" ? "无高危" : "待完成"}</strong>
+      </div>
+    </div>
+
+    <div class="review-subtabs">
+      <button class="review-subtab ${activeReviewSubtab === "summary" ? "active" : ""}" data-review-tab="summary">对话 (${turns.length})</button>
+      <button class="review-subtab ${activeReviewSubtab === "diff" ? "active" : ""}" data-review-tab="diff">代码 Diff${changedCount ? ` (${changedCount})` : ""}</button>
+      <button class="review-subtab ${activeReviewSubtab === "trace" ? "active" : ""}" data-review-tab="trace">执行轨迹${linkedJob ? ` (${linkedJob.events?.length || 0})` : ""}</button>
+      <button class="review-subtab ${activeReviewSubtab === "spec" ? "active" : ""}" data-review-tab="spec">派单说明</button>
     </div>
   `;
 
-  $("btn-wo-goto-job")?.addEventListener("click", () => {
-    if (!wo.jobId) return;
-    selectedJobId = wo.jobId;
-    switchTab("tasks");
-    void fetchSnapshot(false);
+  const woQKey = queueKeyForOrder(wo.id);
+  const woGKey = goalKeyForOrder(wo.id);
+  const woGoalOn = isGoalEnabled(woGKey);
+  const woGoalObj = getGoal(woGKey);
+  const woGoalDockHtml = renderClassicGoalDockHtml(woGoalOn, woGoalObj?.goal || "", "cl-wo-goal-input", `data-cl-wo-goal-off="1"`);
+  const selectedReplySandbox = composerSandboxByOrder.get(wo.id) || (jobMeta?.sandbox || wo.sandbox);
+  const composerStatusHtml = isRunning
+    ? `<span class="badge badge-sky" style="font-size:11px; padding:1px 7px">执行中 · Enter 入队 / Ctrl+Enter 立即引导</span>`
+    : externalLease
+      ? `<span class="badge badge-rose" style="font-size:11px; padding:1px 7px" title="${esc(formatLeaseTag(externalLease))}">🔒 ${esc(formatLeaseTag(externalLease))}</span>`
+      : canReply
+        ? `<span class="muted" style="font-size:11.5px">续接原 Codex 线程 · Enter 发送，Shift+Enter 换行</span>`
+        : `<span class="muted" style="font-size:11.5px">该工单无可续接线程，请点右上角「+ 派活」新建对话</span>`;
+  const woQueueHtml = renderClassicQueueTrayHtml(woQKey, isRunning);
+  const lastWoTurn = turns[turns.length - 1];
+  const woQguardHtml = isRunning
+    ? ""
+    : renderQuotaBannerHtml({
+        role: "codex",
+        targetKey: woQKey,
+        snap,
+        activeCodexModel: jobMeta?.model || wo.model || snap.settings.model || "",
+        lastError: lastWoTurn?.status === "failed" ? lastWoTurn.error : linkedJob?.status === "failed" ? linkedJob.error : null,
+        canRetryLast: Boolean(lastWoTurn?.prompt && canReply && !externalLease),
+        esc,
+      });
+
+  const replyDisabled = !canReply || Boolean(externalLease) || replyingOrderId === wo.id;
+
+  // Preserve composer textarea DOM & cursor when updating the same Work Order!
+  let headerEl: HTMLElement;
+  let scrollEl: HTMLElement;
+  let prevScrollTop = 0;
+  let wasNearBottom = true;
+
+  if (existingShell) {
+    headerEl = existingShell.querySelector(".wo-anchor-header") as HTMLElement;
+    scrollEl = existingShell.querySelector(".wo-chat-scroll") as HTMLElement;
+    prevScrollTop = scrollEl.scrollTop;
+    wasNearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 64;
+    headerEl.innerHTML = headerHtml;
+    if (!editingDecisionNote) {
+      const inner = scrollEl.querySelector(".wo-chat-inner") as HTMLElement;
+      inner.innerHTML = `${renderHandoffLinksBarHtml({ sourceKey: `WO:${wo.id}`, targetId: wo.id, kind: "codex", esc })}${subBodyHtml}`;
+    }
+    const queueSlot = existingShell.querySelector(".conv-queue-slot");
+    if (queueSlot) queueSlot.innerHTML = woQueueHtml;
+    const woQgSlot = existingShell.querySelector("#cl-wo-qguard") as HTMLElement | null;
+    if (woQgSlot) woQgSlot.innerHTML = woQguardHtml;
+    const woGSlot = existingShell.querySelector("#cl-wo-goal-dock") as HTMLElement | null;
+    if (woGSlot && !(document.activeElement && woGSlot.contains(document.activeElement))) {
+      woGSlot.innerHTML = woGoalDockHtml;
+    }
+    $("btn-cl-wo-goal")?.classList.toggle("active", woGoalOn);
+    // Update composer status & action button without touching textarea focus/value
+    const statusSlot = existingShell.querySelector(".conv-composer-status");
+    if (statusSlot) statusSlot.innerHTML = composerStatusHtml;
+    const actionSlot = existingShell.querySelector(".conv-composer-action");
+    if (actionSlot) {
+      actionSlot.innerHTML = isRunning
+        ? `<div class="row" style="gap:5px">
+             <button id="btn-wo-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
+             <button id="btn-wo-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮结束后自动发）">排队 ↵</button>
+           </div>`
+        : `<button id="btn-wo-composer-send" type="button" class="btn btn-xs btn-primary"${replyDisabled ? " disabled" : ""}>${replyingOrderId === wo.id ? "发送中…" : "发送追问 ↵"}</button>`;
+    }
+  } else {
+    host.innerHTML = `
+      <div class="wo-chat-shell" data-chat-wo="${esc(wo.id)}">
+        <div class="wo-anchor-header">${headerHtml}</div>
+        <div class="turn-stage-split">
+          <div class="wo-chat-scroll">
+            <div class="wo-chat-inner">${renderHandoffLinksBarHtml({ sourceKey: `WO:${wo.id}`, targetId: wo.id, kind: "codex", esc })}${subBodyHtml}</div>
+          </div>
+          <aside class="turn-rail" id="cl-wo-turn-rail"></aside>
+        </div>
+        ${
+          wo.status !== "cancelled"
+            ? `<div class="wo-composer">
+                <div class="conv-composer-box">
+                  <div id="cl-wo-qguard" class="qguard-slot">${woQguardHtml}</div>
+                  <div id="cl-wo-handoff" class="hoff-slot"></div>
+                  <div id="cl-wo-advisor" class="tadv-slot"></div>
+                  <div class="conv-queue-slot">${woQueueHtml}</div>
+                  <div id="cl-wo-goal-dock">${woGoalDockHtml}</div>
+                  <textarea id="wo-reply-input" class="conv-composer-input" rows="2" placeholder="继续向 Codex 追问或提修改要求（执行中回车排队，Ctrl+Enter 立即打断并引导）…">${esc(composerDraftByOrder.get(wo.id) || "")}</textarea>
+                  <div class="conv-composer-bar">
+                    <div class="row" style="gap:6px; min-width:0; flex:1; flex-wrap:wrap">
+                      <select id="sel-wo-reply-sandbox" class="select select-compact conv-sandbox-select" title="本轮追问执行的沙箱权限">
+                        <option value="read-only"${selectedReplySandbox === "read-only" ? " selected" : ""}>只读</option>
+                        <option value="workspace-write"${selectedReplySandbox === "workspace-write" ? " selected" : ""}>可写</option>
+                        <option value="danger-full-access"${selectedReplySandbox === "danger-full-access" ? " selected" : ""}>完全访问</option>
+                      </select>
+                      <select id="sel-wo-reply-model" class="select select-compact conv-sandbox-select" style="max-width:155px" title="本轮追问 Codex 模型">
+                        ${renderModelOptionsHtml(getCodexModels(snap, jobMeta?.model || wo.model || snap.settings.model), jobMeta?.model || wo.model || snap.settings.model || "", "Codex 默认", esc)}
+                      </select>
+                      <select id="sel-wo-reply-effort" class="select select-compact conv-sandbox-select" title="本轮追问推理强度">
+                        ${renderEffortOptionsHtml(getCodexEfforts(snap, jobMeta?.model || wo.model || snap.settings.model, jobMeta?.reasoningEffort || wo.reasoningEffort || snap.settings.reasoningEffort), jobMeta?.reasoningEffort || wo.reasoningEffort || snap.settings.reasoningEffort || "high", esc)}
+                      </select>
+                      <button id="btn-cl-wo-goal" type="button" class="st-goal-toggle${woGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时按 /goal 格式发给 Codex">${GOAL_ICON_SVG}<span>Goal</span></button>
+                      <button id="btn-cl-wo-btw" type="button" class="st-btw-btn" title="打开 /btw 临时侧栏（原生 Fork 复用缓存，不污染主线程；也可直接打 /btw 问题）">/btw</button>
+                      <button id="btn-cl-wo-switch" type="button" class="st-btw-btn accent" title="从当前工单分出新对话或提新工单（可指定归属主控与 Codex 线程）">↗ 分出新对话</button>
+                      <button id="btn-cl-wo-adv" type="button" class="st-adv-toggle" aria-expanded="false" title="点击调出或收起当前工单轮次、上下文与分话/压缩建议"><span>${turns.length > 0 ? `${turns.length}轮` : "状态"}</span></button>
+                      <div class="conv-composer-status truncate">${composerStatusHtml}</div>
+                    </div>
+                    <div class="conv-composer-action">
+                      ${
+                        isRunning
+                          ? `<div class="row" style="gap:5px">
+                               <button id="btn-wo-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
+                               <button id="btn-wo-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮结束后自动发）">排队 ↵</button>
+                             </div>`
+                          : `<button id="btn-wo-composer-send" type="button" class="btn btn-xs btn-primary"${replyDisabled ? " disabled" : ""}>${replyingOrderId === wo.id ? "发送中…" : "发送追问 ↵"}</button>`
+                      }
+                    </div>
+                  </div>
+                </div>
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+    headerEl = host.querySelector(".wo-anchor-header") as HTMLElement;
+    scrollEl = host.querySelector(".wo-chat-scroll") as HTMLElement;
+    const replyInput = $("wo-reply-input") as HTMLTextAreaElement | null;
+    if (replyInput) {
+      const autoResize = () => {
+        replyInput.style.height = "auto";
+        replyInput.style.height = `${Math.min(130, Math.max(44, replyInput.scrollHeight))}px`;
+      };
+      autoResize();
+      attachSlashMenu(replyInput, () => {
+        const latest = currentSnapshot || snap;
+        const curWo = latest.workOrders.find((o) => o.id === wo.id) || wo;
+        const curJob = curWo.jobId ? latest.jobs.find((j) => j.jobId === curWo.jobId) : undefined;
+        const curThreadId = curJob?.threadId || curWo.resumeLocalThreadId;
+        const runningNow = curJob?.status === "running";
+        const goalOnNow = isGoalEnabled(goalKeyForOrder(curWo.id));
+        const cmds: SlashCommandItem[] = [
+          {
+            id: "btw",
+            command: "/btw",
+            title: "临时侧栏速问",
+            desc: curThreadId ? "调用 Codex 原生 thread/fork(ephemeral) 复用缓存速答，不污染主线程" : "在只读临时支线速答",
+            badge: curThreadId ? "原生 Fork" : "临时支线",
+            keywords: ["顺便", "侧栏", "fork"],
+            onSelect: (ta) => fillSlashCommandText(ta, "/btw "),
+          },
+          {
+            id: "goal",
+            command: "/goal",
+            title: "设定 Codex 原生 Goal",
+            desc: "调用 Codex 原生 thread/goal/set 持续围绕目标推进",
+            badge: "输入目标回车",
+            keywords: ["目标", "objective"],
+            onSelect: (ta) => {
+              if (!goalOnNow) saveGoal(goalKeyForOrder(curWo.id), { goal: "", criteria: [] });
+              fillSlashCommandText(ta, "/goal ");
+              rerenderActiveFrontend();
+            },
+          },
+        ];
+        if (goalOnNow) {
+          cmds.push({
+            id: "goal-clear",
+            command: "/goal clear",
+            title: "清除 Codex 原生 Goal",
+            desc: "调用 thread/goal/clear 并退出 Goal 模式",
+            badge: "填指令",
+            keywords: ["关闭目标", "清除"],
+            onSelect: (ta) => {
+              clearGoal(goalKeyForOrder(curWo.id));
+              fillSlashCommandText(ta, "/goal clear");
+              rerenderActiveFrontend();
+            },
+          });
+        }
+        if (runningNow) {
+          cmds.push({
+            id: "steer",
+            command: "/steer",
+            title: "真中途引导（原生 turn/steer）",
+            desc: "不打断当前执行轮次，直接注入新要求",
+            badge: "原生 Steer",
+            keywords: ["引导", "插话"],
+            onSelect: (ta) => fillSlashCommandText(ta, "/steer "),
+          });
+        }
+        if (curThreadId && !runningNow && latest.codexCapabilities?.compact !== false) {
+          cmds.push({
+            id: "compact",
+            command: "/compact",
+            title: "原生压缩上下文",
+            desc: "调用 thread/compact/start 原地压缩历史继续聊",
+            badge: "立即执行",
+            keywords: ["压缩", "上下文"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              void compactWorkOrder(curWo.id);
+            },
+          });
+        }
+        cmds.push(
+          {
+            id: "sol",
+            command: "/sol",
+            title: "本轮临时切 GPT-6.2-Sol",
+            desc: "仅本轮追问改用省额模型 GPT-6.2-Sol · medium（不动全局 Astra）",
+            badge: "仅本轮",
+            keywords: ["模型", "省额"],
+            onSelect: (ta) => {
+              const mSel = $("sel-wo-reply-model") as HTMLSelectElement | null;
+              const eSel = $("sel-wo-reply-effort") as HTMLSelectElement | null;
+              if (mSel) mSel.value = "gpt-6.2-sol";
+              if (eSel) {
+                const list = getCodexEfforts(latest, "gpt-6.2-sol", "medium");
+                eSel.innerHTML = renderEffortOptionsHtml(list, "medium", esc);
+                eSel.value = "medium";
+              }
+              fillSlashCommandText(ta, "");
+              showToast("本轮已临时切至 GPT-6.2-Sol · medium");
+            },
+          },
+          {
+            id: "switch",
+            command: "/switch",
+            title: "切换新对话并提新工单",
+            desc: "在当前页直接填新工单，自动新建主控对话并关联连接过去",
+            badge: "推荐 · 直连",
+            keywords: ["切换对话", "新工单", "换对话"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              openClassicHandoffCard({
+                slotEl: host.querySelector("#cl-wo-handoff"),
+                sourceKey: `WO:${curWo.id}`,
+                sourceLabel: `${curWo.id} · ${curWo.title}`,
+                cwd: curWo.cwd,
+                snap: latest,
+              });
+            },
+          },
+          {
+            id: "new",
+            command: "/new",
+            title: "另开纯新 Codex 任务",
+            desc: "打开直接派发抽屉，在当前目录起新线程",
+            badge: "立即打开",
+            keywords: ["新建", "新对话"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              openDispatchStudio({ mode: "new", cwd: curWo.cwd });
+            },
+          },
+          {
+            id: "quota",
+            command: "/quota",
+            title: "查看实时额度与 Token",
+            desc: "展开顶部额度与用量面板",
+            badge: "立即打开",
+            keywords: ["额度", "token"],
+            onSelect: (ta) => {
+              fillSlashCommandText(ta, "");
+              $("token-drawer").classList.remove("hidden");
+              renderTokenDrawer(latest.usageSummary);
+            },
+          }
+        );
+        return cmds;
+      });
+      replyInput.addEventListener("input", () => {
+        composerDraftByOrder.set(wo.id, replyInput.value);
+        autoResize();
+        window.clearTimeout(classicAdvisorTimer);
+        classicAdvisorTimer = window.setTimeout(() => {
+          const latest = currentSnapshot || snap;
+          const curWo = latest.workOrders.find((o) => o.id === wo.id) || wo;
+          const curJob = curWo.jobId ? latest.jobs.find((j) => j.jobId === curWo.jobId) : undefined;
+          const curTok = getPairedWorkOrderUsage(curWo, curJob);
+          const curCtxPct = curTok?.contextWindow && curTok?.lastTotalTokens ? (curTok.lastTotalTokens / curTok.contextWindow) * 100 : undefined;
+          updateClassicAdvisor({
+            slotEl: host.querySelector("#cl-wo-advisor"),
+            role: "codex",
+            snap: latest,
+            currentId: curWo.id,
+            currentTitle: curWo.title,
+            currentCwd: curWo.cwd,
+            currentCorpusText: [curWo.title, curWo.goal, curWo.prompt.slice(0, 500), ...turns.slice(-2).map((t) => t.prompt)].join("\n"),
+            turnCount: turns.length,
+            totalTokens: curTok?.totalTokens,
+            contextPercent: curCtxPct,
+            canCompact: Boolean((curJob?.threadId || curWo.resumeLocalThreadId) && curJob?.status !== "running" && latest.codexCapabilities?.compact !== false),
+            draftText: replyInput.value,
+          });
+        }, 280);
+      });
+      replyInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          if (e.ctrlKey || e.metaKey) {
+            void sendWorkOrderReply(wo.id, true);
+          } else {
+            void sendWorkOrderReply(wo.id);
+          }
+        }
+      });
+    }
+    const sbSelect = $("sel-wo-reply-sandbox") as HTMLSelectElement | null;
+    sbSelect?.addEventListener("change", () => {
+      composerSandboxByOrder.set(wo.id, sbSelect.value as SandboxLevel);
+    });
+    $("btn-cl-wo-goal")?.addEventListener("click", () => {
+      const nowOn = toggleGoalEnabled(woGKey);
+      showToast(nowOn ? "Goal 模式已开启（将以 /goal 格式发给 Codex）" : "Goal 模式已关闭");
+      rerenderActiveFrontend();
+    });
+    $("btn-cl-wo-btw")?.addEventListener("click", () => {
+      const latestSnap = currentSnapshot || snap;
+      const latestWo = latestSnap.workOrders.find((o) => o.id === wo.id) || wo;
+      const latestJob = latestWo.jobId ? latestSnap.jobs.find((j) => j.jobId === latestWo.jobId) : undefined;
+      getBtwDrawer().toggle({
+        key: `WO:${latestWo.id}`,
+        target: "codex",
+        title: `${latestWo.id} · ${latestWo.title}`,
+        workOrderId: latestWo.id,
+        threadId: latestJob?.threadId || latestWo.resumeLocalThreadId,
+        cwd: latestWo.cwd,
+        supportsNativeFork: latestSnap.codexCapabilities?.forkBtw,
+      });
+    });
+    $("btn-cl-wo-switch")?.addEventListener("click", () => {
+      const latestSnap = currentSnapshot || snap;
+      const latestWo = latestSnap.workOrders.find((o) => o.id === wo.id) || wo;
+      const hSlot = host.querySelector("#cl-wo-handoff") as HTMLElement | null;
+      if (activeClassicHandoffDraft?.sourceKey === `WO:${latestWo.id}`) {
+        activeClassicHandoffDraft = null;
+        if (hSlot) hSlot.innerHTML = "";
+        return;
+      }
+      const curText = (($("wo-reply-input") as HTMLTextAreaElement | null)?.value || "").trim();
+      openClassicHandoffCard({
+        slotEl: hSlot,
+        sourceKey: `WO:${latestWo.id}`,
+        sourceLabel: `${latestWo.id} · ${latestWo.title}`,
+        cwd: latestWo.cwd,
+        title: curText ? curText.split(/\r?\n/)[0].slice(0, 72) : "",
+        prompt: curText,
+        snap: latestSnap,
+      });
+    });
+    $("btn-cl-wo-adv")?.addEventListener("click", () => {
+      const latestSnap = currentSnapshot || snap;
+      const latestWo = latestSnap.workOrders.find((o) => o.id === wo.id) || wo;
+      const latestJob = latestWo.jobId ? latestSnap.jobs.find((j) => j.jobId === latestWo.jobId) : undefined;
+      const latestLinkedJob = latestSnap.selectedJob?.jobId === latestWo.jobId ? latestSnap.selectedJob : null;
+      const latestTok = getPairedWorkOrderUsage(latestWo, latestJob);
+      const latestTurns = buildWorkOrderTurns(latestWo, latestLinkedJob, latestTok);
+      const latestCtxPct = latestTok?.contextWindow && latestTok?.lastTotalTokens ? (latestTok.lastTotalTokens / latestTok.contextWindow) * 100 : undefined;
+      const advSlot = host.querySelector("#cl-wo-advisor") as HTMLElement | null;
+      const advKey = `codex:${latestWo.id}`;
+      const activeDismiss = advSlot?.querySelector<HTMLElement>("[data-tadv-dismiss]")?.dataset.tadvDismiss || "";
+      if (isThreadAdviceExpanded(advKey)) {
+        setThreadAdviceExpanded(advKey, false);
+      } else if (advSlot?.querySelector(".tadv-banner")) {
+        setThreadAdviceExpanded(advKey, false);
+        if (activeDismiss) dismissThreadAdvice(activeDismiss);
+      } else {
+        setThreadAdviceExpanded(advKey, true);
+      }
+      updateClassicAdvisor({
+        slotEl: advSlot,
+        role: "codex",
+        snap: latestSnap,
+        currentId: latestWo.id,
+        currentTitle: latestWo.title,
+        currentCwd: latestWo.cwd,
+        currentCorpusText: [latestWo.title, latestWo.goal, latestWo.prompt.slice(0, 500), ...latestTurns.slice(-2).map((t) => t.prompt)].join("\n"),
+        turnCount: latestTurns.length,
+        totalTokens: latestTok?.totalTokens,
+        contextPercent: latestCtxPct,
+        canCompact: Boolean((latestJob?.threadId || latestWo.resumeLocalThreadId) && latestJob?.status !== "running" && latestSnap.codexCapabilities?.compact !== false),
+        draftText: ($("wo-reply-input") as HTMLTextAreaElement | null)?.value ?? composerDraftByOrder.get(latestWo.id) ?? "",
+      });
+    });
+  }
+
+  renderedOrderKey = nextKey;
+
+  if (existingShell) {
+    scrollEl.scrollTop = wasNearBottom && isRunning ? scrollEl.scrollHeight : prevScrollTop;
+  }
+  const woOutlineItems: TurnOutlineItem[] =
+    activeReviewSubtab === "summary"
+      ? turns.map((turn, idx) => ({
+          index: idx,
+          roundLabel: `#${turn.round + 1}`,
+          prompt: turn.prompt,
+          status: turn.status,
+          meta: turn.tokenUsage ? fmtTokens(turn.tokenUsage.totalTokens) : fmtRelTime(turn.startedAt),
+        }))
+      : [];
+  mountOrUpdateTurnRail(host.querySelector("#cl-wo-turn-rail"), scrollEl, woOutlineItems, esc);
+  bindSharedThreadBanner(headerEl, {
+    wo,
+    scope,
+    activeSessionId,
+    selectedJobId,
+    callServer,
+    onApplied: (next) => {
+      renderedOrderKey = null;
+      if (next) applySnapshot(next);
+      else rerenderActiveFrontend();
+    },
+    onJumpOrder: (id) => {
+      selectedOrderId = id;
+      renderedOrderKey = null;
+      switchTab("orders");
+      rerenderActiveFrontend();
+    },
+    showToast,
+  });
+  bindClassicHandoffLinks(host);
+  renderAndBindClassicHandoff(host.querySelector("#cl-wo-handoff"), `WO:${wo.id}`, snap);
+  const clWoCtxPct = tok?.contextWindow && tok?.lastTotalTokens ? (tok.lastTotalTokens / tok.contextWindow) * 100 : undefined;
+  updateClassicAdvisor({
+    slotEl: host.querySelector("#cl-wo-advisor"),
+    role: "codex",
+    snap,
+    currentId: wo.id,
+    currentTitle: wo.title,
+    currentCwd: wo.cwd,
+    currentCorpusText: [wo.title, wo.goal, wo.prompt.slice(0, 500), ...turns.slice(-2).map((t) => t.prompt)].join("\n"),
+    turnCount: turns.length,
+    totalTokens: tok?.totalTokens,
+    contextPercent: clWoCtxPct,
+    canCompact: Boolean((jobMeta?.threadId || wo.resumeLocalThreadId) && !isRunning && !externalLease && snap.codexCapabilities?.compact !== false),
+    draftText: ($("wo-reply-input") as HTMLTextAreaElement | null)?.value ?? composerDraftByOrder.get(wo.id) ?? "",
   });
 
+  const doAbortTurn = async () => {
+    const jid = jobMeta?.jobId || wo.jobId;
+    if (!jid) return;
+    try {
+      const next = await callServer<Snapshot>("app_abort_job", {
+        job_id: jid,
+        session_id: jobMeta?.sessionId || wo.sessionId || activeSessionId,
+      });
+      renderedOrderKey = null;
+      applySnapshot(next);
+      showToast("已请求中断当前执行轮次");
+    } catch (err) {
+      showToast(`中断失败: ${String(err)}`, true);
+    }
+  };
+
+  headerEl.querySelectorAll<HTMLButtonElement>("[data-review-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeReviewSubtab = btn.dataset.reviewTab as typeof activeReviewSubtab;
+      renderedOrderKey = null;
+      renderWorkOrderDetail(wo, snap, false);
+    });
+  });
+
+  $("btn-wo-compact")?.addEventListener("click", () => {
+    void compactWorkOrder(wo.id);
+  });
   $("btn-wo-open-terminal")?.addEventListener("click", () => {
     if (!wo.jobId) return;
     void openTerminal({ job_id: wo.jobId });
   });
 
-  $("btn-wo-export-one")?.addEventListener("click", () => void exportWorkOrders([wo.id]));
+  $("btn-wo-split")?.addEventListener("click", () => {
+    const inp = $("wo-reply-input") as HTMLTextAreaElement | null;
+    const curDraft = (inp?.value || "").trim();
+    openClassicHandoffCard({
+      slotEl: $("cl-wo-handoff"),
+      sourceKey: `WO:${wo.id}`,
+      sourceLabel: `${wo.id} · ${wo.title}`,
+      cwd: wo.cwd,
+      title: curDraft ? curDraft.split(/\r?\n/)[0].slice(0, 72) : "",
+      prompt: curDraft,
+      splitMode: "with-work-order",
+      snap: currentSnapshot || snap,
+    });
+  });
 
+  $("btn-wo-export-one")?.addEventListener("click", () => void exportWorkOrders([wo.id]));
+  $("btn-wo-delete")?.addEventListener("click", () => {
+    openDeleteWorkOrderModal({
+      wo,
+      snap: currentSnapshot || snap,
+      scope,
+      activeSessionId,
+      selectedJobId,
+      esc,
+      callServer,
+      showToast,
+      onDeleted: (next, info) => {
+        if (selectedOrderId === wo.id) selectedOrderId = null;
+        if (info.deletedOverseer && selectedOverseerId && !(next.overseerThreads || []).some((t) => t.id === selectedOverseerId)) {
+          selectedOverseerId = null;
+          renderedOverseerKey = null;
+        }
+        dirtyOrderId = null;
+        renderedOrderKey = null;
+        applySnapshot(next);
+      },
+    });
+  });
+
+  const markStatus = async (status: "approved" | "rework") => {
+    try {
+      const note = ($("wo-decision-note") as HTMLTextAreaElement | null)?.value.trim();
+      const next = await callServer<Snapshot>("app_update_work_order", {
+        work_order_id: wo.id,
+        session_id: wo.sessionId || activeSessionId,
+        scope,
+        status,
+        decisionNote: note || wo.decisionNote || undefined,
+      });
+      dirtyOrderId = null;
+      renderedOrderKey = null;
+      applySnapshot(next);
+      showToast(status === "approved" ? `工单 ${wo.id} 已标记验收通过` : `工单 ${wo.id} 已标为待返工`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  $("btn-wo-quick-approve")?.addEventListener("click", () => void markStatus("approved"));
+  $("btn-wo-mark-approved")?.addEventListener("click", () => void markStatus("approved"));
+  $("btn-wo-mark-rework")?.addEventListener("click", () => void markStatus("rework"));
   $("wo-decision-note")?.addEventListener("input", () => { dirtyOrderId = wo.id; });
 
-  $("btn-wo-mark-approved")?.addEventListener("click", async () => {
-    try {
-      const note = ($("wo-decision-note") as HTMLTextAreaElement).value.trim();
-      const next = await callServer<Snapshot>("app_update_work_order", {
-        work_order_id: wo.id,
-        session_id: wo.sessionId || activeSessionId,
-        scope,
-        status: "approved",
-        decisionNote: note || undefined,
-      });
-      dirtyOrderId = null;
-      renderedOrderKey = null;
-      applySnapshot(next);
-      showToast(`工单 ${wo.id} 已标记验收通过`);
-    } catch (err) {
-      showToast(String(err), true);
-    }
+  scrollEl.querySelectorAll<HTMLButtonElement>("[data-abort-turn]").forEach((btn) => {
+    btn.addEventListener("click", () => void doAbortTurn());
+  });
+  scrollEl.querySelectorAll<HTMLButtonElement>("[data-toggle-turn-sections]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const r = btn.dataset.toggleTurnSections;
+      const cards = scrollEl.querySelectorAll<HTMLDetailsElement>(`[data-turn-sections="${r}"] > details.section-card`);
+      if (!cards.length) return;
+      const anyClosed = [...cards].some((c) => !c.open);
+      cards.forEach((c) => { c.open = anyClosed; });
+      btn.textContent = anyClosed ? "全部收起" : "全部展开";
+    });
   });
 
-  $("btn-wo-mark-rework")?.addEventListener("click", async () => {
-    try {
-      const note = ($("wo-decision-note") as HTMLTextAreaElement).value.trim();
-      const next = await callServer<Snapshot>("app_update_work_order", {
-        work_order_id: wo.id,
-        session_id: wo.sessionId || activeSessionId,
-        scope,
-        status: "rework",
-        decisionNote: note || undefined,
-      });
-      dirtyOrderId = null;
-      renderedOrderKey = null;
-      applySnapshot(next);
-      showToast(`工单 ${wo.id} 已标为待返工`);
-    } catch (err) {
-      showToast(String(err), true);
-    }
+  $("btn-wo-composer-abort")?.addEventListener("click", () => void doAbortTurn());
+  $("btn-wo-composer-send")?.addEventListener("click", () => void sendWorkOrderReply(wo.id));
+  bindClassicQueueTray(host, woQKey, "wo-reply-input", composerDraftByOrder, wo.id);
+  const clWoGoalInp = $("cl-wo-goal-input") as HTMLInputElement | null;
+  clWoGoalInp?.addEventListener("input", () => saveGoal(woGKey, { goal: clWoGoalInp.value }));
+  host.querySelector("[data-cl-wo-goal-off]")?.addEventListener("click", () => {
+    clearGoal(woGKey);
+    rerenderActiveFrontend();
   });
+  const clWoQg = host.querySelector("#cl-wo-qguard") as HTMLElement | null;
+  if (clWoQg) {
+    clWoQg.querySelectorAll<HTMLElement>("[data-q-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.dataset.qAction;
+        const latestSnap = currentSnapshot || snap;
+        const latestWo = latestSnap.workOrders.find((o) => o.id === wo.id) || wo;
+        const retryPrompt = lastWoTurn?.prompt;
+        if (action === "switch-codex-light") {
+          const m = btn.dataset.qModel || "gpt-6.2-sol";
+          const ef = btn.dataset.qEffort || "medium";
+          const mSel = $("sel-wo-reply-model") as HTMLSelectElement | null;
+          const eSel = $("sel-wo-reply-effort") as HTMLSelectElement | null;
+          if (mSel) mSel.value = m;
+          if (eSel) {
+            const effList = getCodexEfforts(latestSnap, m, ef);
+            eSel.innerHTML = renderEffortOptionsHtml(effList, ef, esc);
+            eSel.value = ef;
+          }
+          showToast(`本工单已切换省额模型 ${m} · ${ef}（不改全局默认）`);
+        } else if (action === "handoff-overseer") {
+          const handoffText = `Codex 额度已耗尽，请由你（主控）直接接手工单 ${latestWo.id}（${latestWo.title}）的后续修改与验证，不要再派发 Codex。\n原目标：${latestWo.goal || latestWo.title}`;
+          const linkedOv = latestSnap.overseerThreads?.find((t) => t.sessionId === latestWo.sessionId);
+          if (linkedOv) {
+            overseerDraftMode = false;
+            selectedOverseerId = linkedOv.id;
+            overseerDraftByThread.set(linkedOv.id, handoffText);
+          } else {
+            overseerDraftMode = true;
+            overseerDraftByThread.set("__new__", handoffText);
+          }
+          renderedOverseerKey = null;
+          switchTab("overseer");
+          rerenderActiveFrontend();
+          showToast("已切换到主控并填入接手指令，按 Enter 即可继续");
+        } else if (action === "retry-now") {
+          cancelResetRetry(woQKey);
+          if (retryPrompt) void sendWorkOrderReply(wo.id, false, retryPrompt);
+        } else if (action === "schedule-retry") {
+          const resetAt = btn.dataset.qReset || "";
+          if (resetAt && retryPrompt) {
+            scheduleResetRetry(woQKey, resetAt, `${latestWo.id} · ${latestWo.title}`, () => {
+              void sendWorkOrderReply(wo.id, false, retryPrompt);
+            });
+            showToast("已定时：额度重置后自动重试本轮");
+            rerenderActiveFrontend();
+          }
+        } else if (action === "cancel-schedule") {
+          cancelResetRetry(woQKey);
+          showToast("已取消自动重试");
+          rerenderActiveFrontend();
+        } else if (action === "dismiss-warn") {
+          if (btn.dataset.qDismiss) dismissQuotaWarning(btn.dataset.qDismiss);
+          rerenderActiveFrontend();
+        }
+      });
+    });
+  }
+}
+
+async function sendWorkOrderReply(workOrderId: string, forceSteer = false, overridePrompt?: string): Promise<void> {
+  if (replyingOrderId) return;
+  const snap = currentSnapshot;
+  const wo = snap?.workOrders?.find((o) => o.id === workOrderId);
+  if (!snap || !wo) return;
+  const inputEl = $("wo-reply-input") as HTMLTextAreaElement | null;
+  const rawPrompt = (overridePrompt !== undefined ? overridePrompt : (inputEl?.value ?? composerDraftByOrder.get(workOrderId) ?? "")).trim();
+  if (!rawPrompt) {
+    showToast("请先输入追问或返工指令", true);
+    inputEl?.focus();
+    return;
+  }
+  const switchIntent = overridePrompt === undefined ? extractSwitchIntent(rawPrompt) : null;
+  if (switchIntent) {
+    composerDraftByOrder.set(workOrderId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    openClassicHandoffCard({
+      slotEl: $("cl-wo-handoff"),
+      sourceKey: `WO:${wo.id}`,
+      sourceLabel: `${wo.id} · ${wo.title}`,
+      cwd: wo.cwd,
+      title: switchIntent.title,
+      prompt: switchIntent.prompt,
+      snap,
+    });
+    return;
+  }
+  const btwQuestion = overridePrompt === undefined ? extractSlashBtw(rawPrompt) : null;
+  if (btwQuestion) {
+    composerDraftByOrder.set(workOrderId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    const linkedForBtw = wo.jobId ? snap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
+    getBtwDrawer().open(
+      {
+        key: `WO:${wo.id}`,
+        target: "codex",
+        title: `${wo.id} · ${wo.title}`,
+        workOrderId: wo.id,
+        threadId: linkedForBtw?.threadId || wo.resumeLocalThreadId,
+        cwd: wo.cwd,
+        supportsNativeFork: snap.codexCapabilities?.forkBtw,
+      },
+      btwQuestion,
+      true
+    );
+    return;
+  }
+  const steerText = overridePrompt === undefined ? extractSlashSteer(rawPrompt) : null;
+  const effectiveRaw = steerText || rawPrompt;
+  const shouldForceSteer = forceSteer || Boolean(steerText);
+  const woGKey = goalKeyForOrder(workOrderId);
+  const slashGoal = extractClassicSlashGoal(effectiveRaw);
+  if (slashGoal) saveGoal(woGKey, { goal: slashGoal.goalText, criteria: [] });
+  const cleanPrompt = slashGoal ? slashGoal.prompt : effectiveRaw;
+  const linked = wo.jobId ? snap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
+  let claimThreadOwner = false;
+  const sharedGroup = getSharedThreadForOrder(snap, wo);
+  if (sharedGroup && sharedGroup.designatedOwnerId !== wo.id && linked?.status !== "running") {
+    const decision = await openSharedThreadChooserModal({
+      mode: "reply",
+      threadId: sharedGroup.threadId,
+      currentOrder: wo,
+      competingOrders: sharedGroup.orders.filter((o) => o.id !== wo.id),
+      currentOwnerId: sharedGroup.designatedOwnerId,
+      esc,
+    });
+    if (decision.kind === "cancel") return;
+    if (decision.kind === "use-other") {
+      await assignSharedThreadOwner({
+        threadId: sharedGroup.threadId,
+        workOrderId: decision.workOrderId,
+        scope,
+        activeSessionId,
+        selectedJobId,
+        callServer,
+        onApplied: (s) => {
+          if (s) applySnapshot(s);
+        },
+        showToast,
+      });
+      selectedOrderId = decision.workOrderId;
+      renderedOrderKey = null;
+      switchTab("orders");
+      rerenderActiveFrontend();
+      return;
+    }
+    claimThreadOwner = true;
+    setLocalThreadOwner(sharedGroup.threadId, wo.id);
+  }
+  const activeGoal = isGoalEnabled(woGKey) ? getGoal(woGKey) : null;
+  const prompt = activeGoal && linked?.status !== "running" ? wrapPromptWithGoal(cleanPrompt, activeGoal, "codex") : cleanPrompt;
+  const sbSelect = $("sel-wo-reply-sandbox") as HTMLSelectElement | null;
+  const requestedSandbox = (sbSelect?.value as SandboxLevel) || composerSandboxByOrder.get(wo.id) || linked?.sandbox || wo.sandbox;
+  const requestedModel = ($("sel-wo-reply-model") as HTMLSelectElement | null)?.value.trim() || "";
+  const requestedEffort = ($("sel-wo-reply-effort") as HTMLSelectElement | null)?.value.trim() || "";
+  if (linked?.status === "running") {
+    const qKey = queueKeyForOrder(workOrderId);
+    composerDraftByOrder.set(workOrderId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    if (shouldForceSteer) {
+      await steerQueueTarget(qKey, {
+        draft: {
+          prompt,
+          sandbox: requestedSandbox,
+          model: requestedModel || undefined,
+          reasoningEffort: requestedEffort || undefined,
+        },
+      });
+      return;
+    }
+    enqueueMessage(qKey, {
+      prompt,
+      sandbox: requestedSandbox,
+      model: requestedModel || undefined,
+      reasoningEffort: requestedEffort || undefined,
+    });
+    showToast(`已加入待发队列（第 ${getQueue(qKey).length} 条），本轮结束后自动发给 Codex`);
+    renderedOrderKey = null;
+    renderWorkOrderDetail(wo, snap, false);
+    return;
+  }
+  const raiseCeilingIfNeeded = requestedSandbox !== "read-only" && snap.settings.sandbox === "read-only";
+
+  replyingOrderId = workOrderId;
+  const sendBtn = $("btn-wo-composer-send") as HTMLButtonElement | null;
+  if (sendBtn) {
+    sendBtn.disabled = true;
+    sendBtn.textContent = "发送中…";
+  }
+  try {
+    const next = await callServer<Snapshot>("app_reply_work_order", {
+      session_id: wo.sessionId || activeSessionId,
+      scope,
+      selected_job_id: wo.jobId || selectedJobId || undefined,
+      work_order_id: workOrderId,
+      prompt,
+      sandbox: requestedSandbox,
+      ...(requestedModel ? { model: requestedModel } : {}),
+      ...(requestedEffort ? { reasoning_effort: requestedEffort } : {}),
+      ...(claimThreadOwner ? { claim_thread_owner: true } : {}),
+      raiseCeilingIfNeeded,
+    });
+    composerDraftByOrder.set(workOrderId, "");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.style.height = "44px";
+    }
+    activeReviewSubtab = "summary";
+    renderedOrderKey = null;
+    if (next.selectedJob?.jobId) selectedJobId = next.selectedJob.jobId;
+    applySnapshot(next);
+    const scrollEl = document.querySelector<HTMLElement>(".wo-chat-scroll");
+    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+    showToast(`已向 ${workOrderId} 发送追问`);
+  } catch (err) {
+    showToast(`追问失败: ${String(err)}`, true);
+  } finally {
+    replyingOrderId = null;
+    if (currentSnapshot) {
+      renderedOrderKey = null;
+      renderWorkOrderDetail(currentSnapshot.workOrders.find((o) => o.id === selectedOrderId) || null, currentSnapshot, false);
+    }
+  }
 }
 
 function renderTasks(snap: Snapshot): void {
@@ -1027,8 +5375,10 @@ function renderTasks(snap: Snapshot): void {
             </div>
           </div>
           <div class="item-meta">
+            ${job.workOrderId ? `<button type="button" class="badge badge-mono badge-sky job-wo-link" data-jump-wo="${esc(job.workOrderId)}" title="点击跳转到工单 ${esc(job.workOrderId)}">${esc(job.workOrderId)}</button>` : ""}
             <span class="badge badge-outline badge-mono">${esc(job.driver)}</span>
             <span class="badge badge-outline">${esc(job.sandbox)}</span>
+            ${job.tokenUsage ? `<span class="badge badge-mono" title="${esc(fmtUsageTooltip(job.tokenUsage))}">${fmtTokens(job.tokenUsage.totalTokens)} tok</span>` : ""}
             ${job.whipCount > 0 ? `<span class="badge badge-amber">whip ×${job.whipCount}</span>` : ""}
             ${job.worktreePath ? `<span class="badge badge-sky">worktree</span>` : ""}
             <span class="grow truncate">${esc(job.agentName)}</span>
@@ -1038,6 +5388,14 @@ function renderTasks(snap: Snapshot): void {
       `;
     })
     .join("");
+
+  listEl.querySelectorAll<HTMLElement>("[data-jump-wo]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.jumpWo;
+      if (id) jumpToWorkOrder(id);
+    });
+  });
 
   listEl.querySelectorAll<HTMLElement>("[data-job-id]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -1080,9 +5438,11 @@ function renderJobDetail(job: JobDetail | null): void {
         }
         ${
           job.critiqueExcerpt
-            ? `<div class="alert alert-amber">
-                <div class="alert-title">Codex 对方案的质疑与风险提示（主控需独立核实）</div>
-                <div style="white-space:pre-wrap">${esc(job.critiqueExcerpt)}</div>
+            ? `<div class="critique-callout">
+                <div class="critique-callout-head">
+                  <span>⚠ Codex 风险质疑与分歧（主控需独立核实）</span>
+                </div>
+                ${renderMarkdown(job.critiqueExcerpt)}
                </div>`
             : ""
         }
@@ -1091,9 +5451,14 @@ function renderJobDetail(job: JobDetail | null): void {
             ? `<div class="alert alert-rose"><div class="alert-title">错误</div><div class="mono">${esc(job.error)}</div></div>`
             : ""
         }
+        ${renderTokenCardHtml(job.tokenUsage, `${job.workOrderId ? `${job.workOrderId} · ` : ""}本次任务 Token 消耗与上下文`)}
         <div>
           <span class="field-label">Codex 最终回复</span>
-          <div class="prose-block">${esc(job.lastResponse || (job.status === "running" ? "任务执行中..." : "(无回复文本)"))}</div>
+          <div class="prose-block">${
+            job.lastResponse
+              ? renderMarkdown(job.critiqueExcerpt ? stripCritiqueSection(job.lastResponse) || job.lastResponse : job.lastResponse)
+              : esc(job.status === "running" ? "任务执行中..." : "(无回复文本)")
+          }</div>
         </div>
         ${
           job.status !== "running"
@@ -1249,7 +5614,10 @@ function renderJobDetail(job: JobDetail | null): void {
 
   $("btn-abort-job")?.addEventListener("click", async () => {
     try {
-      const snap = await callServer<Snapshot>("app_abort_job", { job_id: job.jobId, session_id: activeSessionId });
+      const snap = await callServer<Snapshot>("app_abort_job", {
+        job_id: job.jobId,
+        session_id: scope === "all" ? job.sessionId : activeSessionId,
+      });
       applySnapshot(snap);
       showToast("已发送中止信号");
     } catch (err) {
@@ -1259,7 +5627,10 @@ function renderJobDetail(job: JobDetail | null): void {
 
   $("btn-delete-job")?.addEventListener("click", async () => {
     try {
-      const snap = await callServer<Snapshot>("app_delete_job", { job_id: job.jobId, session_id: activeSessionId });
+      const snap = await callServer<Snapshot>("app_delete_job", {
+        job_id: job.jobId,
+        session_id: scope === "all" ? job.sessionId : activeSessionId,
+      });
       selectedJobId = null;
       applySnapshot(snap);
       showToast("已删除任务记录");
@@ -1292,6 +5663,274 @@ async function loadLocalSessions(): Promise<void> {
   }
 }
 
+function getThreadLease(threadId?: string): ThreadLease | undefined {
+  if (!threadId) return undefined;
+  return currentSnapshot?.activeThreadLeases?.find((l) => l.threadId === threadId);
+}
+
+function formatLeaseTag(lease: ThreadLease): string {
+  const who = lease.kind === "terminal_tui" ? "终端占用中" : "任务运行中";
+  return `🔒 ${who} (PID ${lease.ownerPid})`;
+}
+
+function renderRecentCwds(): void {
+  const host = $("dispatch-recent-cwds");
+  if (!host) return;
+  const seen = new Set<string>();
+  const add = (dir?: string) => {
+    const clean = dir?.trim();
+    if (!clean) return;
+    const key = clean.replace(/[\\/]+$/, "").toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(clean);
+  };
+  const dirs: string[] = [];
+  for (const j of currentSnapshot?.jobs || []) add(j.cwd);
+  for (const wo of currentSnapshot?.workOrders || []) add(wo.cwd);
+  for (const s of dispatchThreads) add(s.cwd);
+  for (const s of localSessions) add(s.cwd);
+
+  const top = dirs.slice(0, 6);
+  host.innerHTML = top.length
+    ? top
+        .map((d) => `<button type="button" class="cwd-chip" data-pick-cwd="${esc(d)}" title="${esc(d)}">${esc(d)}</button>`)
+        .join("")
+    : "";
+  host.querySelectorAll<HTMLButtonElement>("[data-pick-cwd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      ($("inp-dispatch-cwd") as HTMLInputElement).value = btn.dataset.pickCwd || "";
+      if (dispatchMode === "resume") renderDispatchThreads();
+    });
+  });
+}
+
+function renderDispatchSelectedInfo(): void {
+  const infoEl = $("dispatch-selected-thread-info");
+  const runBtn = $("btn-dispatch-run") as HTMLButtonElement | null;
+  const termBtn = $("btn-dispatch-terminal") as HTMLButtonElement | null;
+  if (!infoEl) return;
+
+  if (dispatchMode === "new") {
+    infoEl.textContent = "";
+    if (runBtn) runBtn.disabled = false;
+    if (termBtn) {
+      termBtn.disabled = false;
+      termBtn.textContent = "在终端新建 Codex";
+    }
+    return;
+  }
+
+  if (!dispatchSelectedThread) {
+    infoEl.textContent = "请先从上方列表选择一个空闲的本地 Codex 对话。";
+    if (runBtn) runBtn.disabled = false;
+    if (termBtn) {
+      termBtn.disabled = false;
+      termBtn.textContent = "在终端启动 Resume";
+    }
+    return;
+  }
+
+  const lease = getThreadLease(dispatchSelectedThread.id);
+  if (lease) {
+    infoEl.textContent = `${formatLeaseTag(lease)} — 该对话正被占用，请换选其他对话或等待释放。`;
+    if (runBtn) runBtn.disabled = true;
+    if (termBtn) termBtn.disabled = true;
+  } else {
+    infoEl.textContent = `已选 Resume：${dispatchSelectedThread.id.slice(0, 14)}…（原目录：${dispatchSelectedThread.cwd || "未知"}；下方可指定任意干活目录）`;
+    if (runBtn) runBtn.disabled = false;
+    if (termBtn) {
+      termBtn.disabled = false;
+      termBtn.textContent = "在终端启动 Resume";
+    }
+  }
+}
+
+function renderDispatchThreads(): void {
+  const host = $("dispatch-thread-list");
+  if (!host) return;
+  const q = ($("inp-dispatch-thread-search") as HTMLInputElement | null)?.value.trim().toLowerCase() || "";
+  const preferredCwd = ($("inp-dispatch-cwd") as HTMLInputElement | null)?.value.trim() || "";
+  const filtered = dispatchThreads.filter((s) => {
+    if (!q) return true;
+    return [s.title, s.id, s.cwd].some((v) => (v || "").toLowerCase().includes(q));
+  });
+
+  if (!filtered.length) {
+    host.innerHTML = `<div class="muted" style="padding:10px;text-align:center">未找到可续接的本地 Codex 对话</div>`;
+    renderDispatchSelectedInfo();
+    return;
+  }
+
+  const groups = groupByFolder(
+    filtered,
+    (s) => s.cwd,
+    (s) => s.updatedAt,
+    preferredCwd
+  );
+
+  host.innerHTML = groups
+    .map((grp, grpIdx) => {
+      const hasSelected = grp.items.some((s) => dispatchSelectedThread?.id === s.id);
+      const lockedCount = grp.items.filter((s) => Boolean(getThreadLease(s.id))).length;
+      const isOpen = isFolderGroupOpen("dispatch", grp, grpIdx, hasSelected || grp.isPreferred, Boolean(q));
+      const itemsHtml = grp.items
+        .map((s) => {
+          const lease = getThreadLease(s.id);
+          const boundOrders = currentSnapshot ? findOrdersUsingThread(currentSnapshot, s.id) : [];
+          const isSelected = dispatchSelectedThread?.id === s.id;
+          const cls = `dispatch-thread-item${isSelected ? " selected" : ""}${lease ? " locked" : ""}`;
+          return `
+            <div class="${cls}" data-disp-thread="${esc(s.id)}" title="${lease ? esc(formatLeaseTag(lease)) : esc(s.cwd || s.id)}">
+              <div class="row-between" style="gap:6px">
+                <span class="truncate" style="font-size:12.5px;font-weight:600">${esc(s.title || s.id)}</span>
+                ${
+                  lease
+                    ? `<span class="badge badge-rose" style="font-size:10.5px;padding:0 6px">${esc(formatLeaseTag(lease))}</span>`
+                    : boundOrders.length
+                      ? `<span class="badge badge-amber" style="font-size:10.5px;padding:0 6px">已绑 ${esc(boundOrders.map((o) => o.id).slice(0, 2).join("/"))}</span>`
+                      : `<span class="badge badge-emerald" style="font-size:10.5px;padding:0 6px">空闲</span>`
+                }
+              </div>
+              <div class="row-between muted mono" style="font-size:11px;gap:6px">
+                <span class="truncate">${esc(s.id.slice(0, 14))}…</span>
+                <span style="flex:0 0 auto">${fmtRelTime(s.updatedAt)}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <details class="folder-group folder-group-compact" data-folder-key="${esc(grp.key)}"${isOpen ? " open" : ""}>
+          <summary class="folder-group-head" title="${esc(grp.path)}">
+            <span class="folder-caret">▸</span>
+            ${FOLDER_ICON_SVG}
+            <span class="folder-name truncate">${esc(grp.name)}</span>
+            ${grp.isPreferred ? `<span class="badge badge-sky" style="font-size:10px;padding:0 5px;line-height:16px">当前目录</span>` : ""}
+            ${lockedCount ? `<span class="badge badge-rose" style="font-size:10px;padding:0 5px;line-height:16px">🔒 ${lockedCount}</span>` : ""}
+            <span class="folder-path-hint mono truncate">${grp.key !== "__unknown__" ? esc(grp.path) : ""}</span>
+            <span class="folder-count">${grp.items.length}</span>
+          </summary>
+          <div class="folder-group-body">${itemsHtml}</div>
+        </details>
+      `;
+    })
+    .join("");
+
+  bindFolderGroupToggles(host, "dispatch");
+
+  host.querySelectorAll<HTMLElement>("[data-disp-thread]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.dispThread;
+      if (!id) return;
+      const lease = getThreadLease(id);
+      if (lease) {
+        showToast(`${formatLeaseTag(lease)}，不可重复占用同一对话`, true);
+        return;
+      }
+      const found = dispatchThreads.find((t) => t.id === id) || null;
+      dispatchSelectedThread = found;
+      if (found?.cwd) {
+        ($("inp-dispatch-cwd") as HTMLInputElement).value = found.cwd;
+      }
+      renderDispatchThreads();
+    });
+  });
+
+  renderDispatchSelectedInfo();
+}
+
+async function loadDispatchThreads(cwdContains?: string): Promise<void> {
+  const host = $("dispatch-thread-list");
+  if (host) host.innerHTML = `<div class="muted" style="padding:10px;text-align:center">正在加载本地 Codex 对话...</div>`;
+  try {
+    const res = await callServer<{ sessions: LocalSessionSummary[]; sourceInfo: LocalSessionSourceInfo }>(
+      "app_list_local_sessions",
+      { cwd_contains: cwdContains || undefined, limit: 100 }
+    );
+    dispatchThreads = (res.sessions || []).filter((s) => s.available);
+    renderRecentCwds();
+    renderDispatchThreads();
+  } catch (err) {
+    if (host) host.innerHTML = `<div class="alert alert-rose">${esc(String(err))}</div>`;
+  }
+}
+
+function setDispatchMode(mode: "new" | "resume"): void {
+  dispatchMode = mode;
+  $("btn-disp-mode-new").classList.toggle("active", mode === "new");
+  $("btn-disp-mode-resume").classList.toggle("active", mode === "resume");
+  $("dispatch-resume-panel").classList.toggle("hidden", mode !== "resume");
+  $("btn-dispatch-filter-cwd").style.display = mode === "resume" ? "inline-flex" : "none";
+  if (mode === "resume" && dispatchThreads.length === 0) {
+    void loadDispatchThreads();
+  } else {
+    renderDispatchThreads();
+  }
+}
+
+function openDispatchStudio(opts: { mode?: "new" | "resume"; thread?: LocalSessionSummary; cwd?: string } = {}): void {
+  const drawer = $("dispatch-drawer");
+  drawer.classList.remove("hidden");
+  $("settings-drawer").classList.add("hidden");
+  $("token-drawer").classList.add("hidden");
+
+  const defaultSandbox = currentSnapshot?.settings.sandbox || "read-only";
+  ($("sel-dispatch-sandbox") as HTMLSelectElement).value = defaultSandbox;
+  ($("chk-dispatch-worktree") as HTMLInputElement).checked = defaultSandbox !== "read-only";
+
+  const dispModelSel = $("sel-dispatch-model") as HTMLSelectElement | null;
+  const dispEffSel = $("sel-dispatch-effort") as HTMLSelectElement | null;
+  if (dispModelSel && dispEffSel) {
+    const defModel = currentSnapshot?.settings.model || "";
+    const defEff = currentSnapshot?.settings.reasoningEffort || "high";
+    const models = getCodexModels(currentSnapshot, defModel);
+    const efforts = getCodexEfforts(currentSnapshot, defModel, defEff);
+    dispModelSel.innerHTML = renderModelOptionsHtml(models, defModel, "Codex 默认模型", esc);
+    dispEffSel.innerHTML = renderEffortOptionsHtml(efforts, defEff, esc);
+  }
+  const dispOvSel = $("sel-dispatch-overseer") as HTMLSelectElement | null;
+  if (dispOvSel) {
+    const ovList = currentSnapshot?.overseerThreads || [];
+    const curSelOv = selectedOverseerId && ovList.some((t) => t.id === selectedOverseerId) ? selectedOverseerId : "";
+    const optsHtml = [
+      `<option value="__none__">独立工单（不连主控对话）</option>`,
+      `<option value="__new__">+ 新建主控对话并连接</option>`,
+      ...(ovList.length
+        ? [
+            `<optgroup label="绑定到已有主控对话">${ovList
+              .slice(0, 15)
+              .map(
+                (t) =>
+                  `<option value="${esc(t.id)}"${t.id === curSelOv ? " selected" : ""}>${esc(t.id)} · ${esc(t.title.slice(0, 32))}</option>`
+              )
+              .join("")}</optgroup>`,
+          ]
+        : []),
+    ];
+    dispOvSel.innerHTML = optsHtml.join("");
+  }
+
+  const cwdInput = $("inp-dispatch-cwd") as HTMLInputElement;
+  if (opts.cwd) {
+    cwdInput.value = opts.cwd;
+  } else if (!cwdInput.value.trim()) {
+    cwdInput.value = currentSnapshot?.jobs?.[0]?.cwd || currentSnapshot?.workOrders?.[0]?.cwd || "";
+  }
+
+  if (opts.thread) {
+    dispatchSelectedThread = opts.thread;
+    if (!dispatchThreads.some((t) => t.id === opts.thread!.id)) {
+      dispatchThreads = [opts.thread, ...dispatchThreads];
+    }
+    if (opts.thread.cwd && !opts.cwd) cwdInput.value = opts.thread.cwd;
+  }
+
+  renderRecentCwds();
+  setDispatchMode(opts.mode || (opts.thread ? "resume" : "new"));
+}
+
 function renderLocalSessions(): void {
   const infoEl = $("history-source-info");
   if (localSourceInfo) {
@@ -1306,26 +5945,61 @@ function renderLocalSessions(): void {
     return;
   }
 
-  listEl.innerHTML = localSessions
-    .map((s) => {
-      const sel = s.id === selectedLocalThreadId ? " selected" : "";
+  const filterCwd = ($("inp-history-cwd") as HTMLInputElement | null)?.value.trim() || "";
+  const queryActive = Boolean(($("inp-history-query") as HTMLInputElement | null)?.value.trim() || filterCwd);
+  const histGroups = groupByFolder(
+    localSessions,
+    (s) => s.cwd,
+    (s) => s.updatedAt,
+    filterCwd
+  );
+
+  listEl.innerHTML = histGroups
+    .map((grp, grpIdx) => {
+      const hasSelected = grp.items.some((s) => s.id === selectedLocalThreadId);
+      const lockedInGrp = grp.items.filter((s) => Boolean(getThreadLease(s.id))).length;
+      const isOpen = isFolderGroupOpen("history", grp, grpIdx, hasSelected, queryActive);
+      const itemsHtml = grp.items
+        .map((s) => {
+          const sel = s.id === selectedLocalThreadId ? " selected" : "";
+          const lease = getThreadLease(s.id);
+          return `
+            <div class="item-row${sel}" data-local-id="${esc(s.id)}">
+              <div class="item-row-top">
+                <span class="item-title" title="${esc(s.title)}">${esc(s.title || s.id)}</span>
+                <div class="row" style="gap:4px">
+                  ${lease ? `<span class="badge badge-rose" style="font-size:10.5px; padding:0 5px" title="${esc(formatLeaseTag(lease))}">🔒</span>` : ""}
+                  <span class="badge ${s.available ? "badge-emerald" : "badge-amber"}" style="font-size:10.5px; padding:0 6px">${s.available ? "可读" : "缺失"}</span>
+                </div>
+              </div>
+              <div class="item-meta">
+                <span class="mono">${esc(s.id.slice(0, 10))}…</span>
+                ${s.cliVersion ? `<span class="badge badge-outline badge-mono" style="font-size:10.5px; padding:0 5px">v${esc(s.cliVersion)}</span>` : ""}
+                <span>${fmtBytes(s.fileSizeBytes)}</span>
+                <span class="grow"></span>
+                <span>${fmtRelTime(s.updatedAt)}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
       return `
-        <div class="item-row${sel}" data-local-id="${esc(s.id)}">
-          <div class="item-row-top">
-            <span class="item-title" title="${esc(s.title)}">${esc(s.title || s.id)}</span>
-            <span class="badge ${s.available ? "badge-emerald" : "badge-amber"}">${s.available ? "可读" : "缺失"}</span>
-          </div>
-          <div class="item-meta">
-            <span class="mono">${esc(s.id.slice(0, 12))}…</span>
-            ${s.cliVersion ? `<span class="badge badge-outline badge-mono">v${esc(s.cliVersion)}</span>` : ""}
-            <span>${fmtBytes(s.fileSizeBytes)}</span>
-            <span class="grow truncate">${esc(s.cwd || "")}</span>
-            <span>${fmtRelTime(s.updatedAt)}</span>
-          </div>
-        </div>
+        <details class="folder-group" data-folder-key="${esc(grp.key)}"${isOpen ? " open" : ""}>
+          <summary class="folder-group-head" title="${esc(grp.path)}">
+            <span class="folder-caret">▸</span>
+            ${FOLDER_ICON_SVG}
+            <span class="folder-name truncate">${esc(grp.name)}</span>
+            ${lockedInGrp ? `<span class="badge badge-rose" style="font-size:10px; padding:0 5px; line-height:16px">🔒 ${lockedInGrp}</span>` : ""}
+            <span class="folder-count">${grp.items.length}</span>
+          </summary>
+          <div class="folder-group-body">${itemsHtml}</div>
+        </details>
       `;
     })
     .join("");
+
+  bindFolderGroupToggles(listEl, "history");
 
   listEl.querySelectorAll<HTMLElement>("[data-local-id]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -1360,6 +6034,8 @@ function renderLocalSessionDetail(): void {
     return;
   }
 
+  const lease = getThreadLease(d.id);
+  const locked = Boolean(lease);
   host.innerHTML = `
     <div class="card">
       <div class="card-header">
@@ -1367,13 +6043,21 @@ function renderLocalSessionDetail(): void {
           <div class="card-title truncate">${esc(d.title || d.id)}</div>
           <div class="card-subtitle mono truncate">${esc(d.id)} · ${d.totalTurnsFound} turns${d.truncated ? " (已截断)" : ""}</div>
         </div>
+        ${lease ? `<span class="badge badge-rose" title="${esc(formatLeaseTag(lease))}">🔒 占用中</span>` : ""}
       </div>
       <div class="card-body">
+        ${
+          lease
+            ? `<div class="alert alert-rose"><div class="alert-title">${esc(formatLeaseTag(lease))}</div><div>同一 Codex 对话同时只能由一个实例执行。请先等待其完成或关闭对应终端窗口。</div></div>`
+            : ""
+        }
         <div class="row-wrap">
-          <button id="btn-import-local" class="btn btn-xs btn-primary">让主控读取此对话</button>
-          <button id="btn-resume-local" class="btn btn-xs">从此线程续接任务</button>
-          <button id="btn-open-local-terminal" class="btn btn-xs" ${d.lookupStatus === "missing_file" ? "disabled" : ""} title="在独立终端直接运行 codex resume 打开日常界面">在终端打开 Codex</button>
+          <button id="btn-dispatch-from-local" class="btn btn-xs btn-primary" ${locked || d.lookupStatus === "missing_file" ? "disabled" : ""}>直接续接派活</button>
+          <button id="btn-open-local-terminal" class="btn btn-xs" ${locked || d.lookupStatus === "missing_file" ? "disabled" : ""} title="在独立终端直接运行 codex resume 打开日常界面">在终端打开 Codex</button>
+          <button id="btn-import-local" class="btn btn-xs btn-ghost">让主控读取此对话</button>
+          <button id="btn-resume-local" class="btn btn-xs btn-ghost">复制续接指令</button>
         </div>
+        ${renderTokenCardHtml(d.tokenUsage, "本地会话累计 Token")}
         ${
           d.parseWarnings.length
             ? `<div class="alert alert-amber"><div class="alert-title">解析提示</div><div>${esc(d.parseWarnings.join("; "))}</div></div>`
@@ -1409,8 +6093,25 @@ function renderLocalSessionDetail(): void {
       `请先只读核查本地 Codex 历史对话 ${d.id}（${d.title}），若确认上下文合适，再用 codex_dispatch(resume_local_thread_id="${d.id}", sandbox="read-only") 续接该线程。`
     );
   });
-  $("btn-open-local-terminal")?.addEventListener("click", () => {
-    void openTerminal({ thread_id: d.id, cwd: d.cwd, mode: "tui-only" });
+  $("btn-dispatch-from-local")?.addEventListener("click", () => {
+    openDispatchStudio({
+      mode: "resume",
+      thread: {
+        id: d.id,
+        title: d.title,
+        updatedAt: d.updatedAt,
+        cwd: d.cwd,
+        cliVersion: d.cliVersion,
+        source: d.source,
+        available: d.lookupStatus === "found",
+        lookupStatus: d.lookupStatus,
+      },
+      cwd: d.cwd,
+    });
+  });
+  $("btn-open-local-terminal")?.addEventListener("click", async () => {
+    await openTerminal({ thread_id: d.id, cwd: d.cwd, mode: "tui-only" });
+    void fetchSnapshot(true);
   });
 }
 
@@ -1772,50 +6473,541 @@ function renderHealth(): void {
   `;
 }
 
+const drainingQueueKeys = new Set<string>();
+const lastStatusByQueueKey = new Map<string, string>();
+const advancingGoalKeys = new Set<string>();
+
+function rerenderActiveFrontend(): void {
+  if (!currentSnapshot) return;
+  renderedOverseerKey = null;
+  renderedOrderKey = null;
+  if (frontendMode === "studio") {
+    studioFrontend?.render(currentSnapshot, false);
+  } else {
+    renderOverseer(currentSnapshot, false);
+    renderWorkOrders(currentSnapshot, false);
+  }
+}
+
+function renderClassicQueueTrayHtml(qKey: string, isRunning: boolean): string {
+  const list = getQueue(qKey);
+  if (!list.length) return "";
+  const paused = getQueuePauseReason(qKey);
+  const mode = getQueueSendMode();
+  const modeHint = mode === "merge" ? "结束后自动合并为 1 轮综合发送" : "结束后按顺序逐条发送";
+  return `
+    <div class="st-queue-tray">
+      <div class="st-queue-head${paused ? " paused" : ""}">
+        <span>${paused ? esc(paused) : `待发队列 (${list.length}) · ${modeHint}`}</span>
+        <div class="row" style="gap:4px">
+          <button type="button" class="st-q-btn" data-cl-q-mode="1" title="切换自动续发方式：合并成一轮综合处理 vs 逐条依次发送">${mode === "merge" ? "当前: 合并发" : "当前: 逐条发"}</button>
+          ${list.length >= 2 ? `<button type="button" class="st-q-btn strong" data-cl-q-steer-all="1" title="${isRunning ? "中断当前轮，把队列全部合并成一轮立即引导" : "把队列全部合并成一轮立即发送"}">${isRunning ? "合并引导" : "合并发送"}</button>` : ""}
+          ${paused ? `<button type="button" class="st-q-btn strong" data-cl-q-resume="1">继续自动发送</button>` : ""}
+          <button type="button" class="st-q-btn" data-cl-q-clear="1">清空</button>
+        </div>
+      </div>
+      ${list
+        .map(
+          (item, i) => `
+        <div class="st-queue-item">
+          <span class="st-queue-idx mono">${i + 1}</span>
+          <span class="st-queue-text truncate" title="${esc(item.prompt)}">${esc(item.prompt)}</span>
+          <div class="st-queue-acts">
+            <button type="button" class="st-q-btn strong" data-cl-q-steer="${esc(item.id)}" title="${isRunning ? "立即中断当前轮并引导发送这条消息" : "立即发送这条消息"}">${isRunning ? "立即引导" : "立即发送"}</button>
+            <button type="button" class="st-q-btn" data-cl-q-edit="${esc(item.id)}">编辑</button>
+            <button type="button" class="st-q-btn danger" data-cl-q-del="${esc(item.id)}" title="移除">×</button>
+          </div>
+        </div>`
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function bindClassicQueueTray(
+  host: HTMLElement,
+  qKey: string,
+  inputId: string,
+  draftMap: Map<string, string>,
+  draftKey: string
+): void {
+  host.querySelector("[data-cl-q-mode]")?.addEventListener("click", () => {
+    const next = getQueueSendMode() === "merge" ? "serial" : "merge";
+    setQueueSendMode(next);
+    showToast(next === "merge" ? "已切换为「合并发送」：等待期间多条想法合为同一轮综合处理" : "已切换为「逐条发送」：按顺序依次触发每一轮");
+    rerenderActiveFrontend();
+  });
+  host.querySelector("[data-cl-q-steer-all]")?.addEventListener("click", () => {
+    void steerQueueTarget(qKey, { mergeAll: true });
+  });
+  host.querySelector("[data-cl-q-resume]")?.addEventListener("click", () => {
+    void resumeQueueAndDrain(qKey);
+  });
+  host.querySelector("[data-cl-q-clear]")?.addEventListener("click", () => {
+    clearQueue(qKey);
+    rerenderActiveFrontend();
+  });
+  host.querySelectorAll<HTMLElement>("[data-cl-q-steer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.clQSteer) void steerQueueTarget(qKey, { itemId: btn.dataset.clQSteer });
+    });
+  });
+  host.querySelectorAll<HTMLElement>("[data-cl-q-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.clQEdit;
+      if (!id) return;
+      const removed = removeQueuedMessage(qKey, id);
+      if (!removed) return;
+      draftMap.set(draftKey, removed.prompt);
+      const inp = $(inputId) as HTMLTextAreaElement | null;
+      if (inp) {
+        inp.value = removed.prompt;
+        inp.focus();
+      }
+      rerenderActiveFrontend();
+    });
+  });
+  host.querySelectorAll<HTMLElement>("[data-cl-q-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.clQDel;
+      if (!id) return;
+      removeQueuedMessage(qKey, id);
+      rerenderActiveFrontend();
+    });
+  });
+}
+
+async function dispatchQueuedItem(qKey: string, item: QueuedMessage, snap: Snapshot): Promise<void> {
+  if (qKey.startsWith("OV:")) {
+    const threadId = qKey.slice(3);
+    const thread = (snap.overseerThreads || []).find((t) => t.id === threadId);
+    if (!thread) return;
+    const gKey = goalKeyForOverseer(threadId);
+    const activeGoal = isGoalEnabled(gKey) ? getGoal(gKey) : null;
+    const finalPrompt = activeGoal ? wrapPromptWithGoal(item.prompt, activeGoal, "overseer") : item.prompt;
+    const next = await callServer<Snapshot>("app_overseer_send", {
+      session_id: activeSessionId,
+      scope,
+      selected_job_id: selectedJobId || undefined,
+      thread_id: threadId,
+      prompt: finalPrompt,
+      mode: item.mode || thread.mode,
+      ...(item.model || thread.model ? { model: item.model ?? thread.model } : {}),
+    });
+    lastStatusByQueueKey.set(qKey, "running");
+    applySnapshot(next);
+    return;
+  }
+  if (qKey.startsWith("WO:")) {
+    const woId = qKey.slice(3);
+    const wo = (snap.workOrders || []).find((o) => o.id === woId);
+    if (!wo) return;
+    const gKey = goalKeyForOrder(woId);
+    const activeGoal = isGoalEnabled(gKey) ? getGoal(gKey) : null;
+    const finalPrompt = activeGoal ? wrapPromptWithGoal(item.prompt, activeGoal, "codex") : item.prompt;
+    const sb = item.sandbox || wo.sandbox;
+    const next = await callServer<Snapshot>("app_reply_work_order", {
+      session_id: wo.sessionId || activeSessionId,
+      scope,
+      selected_job_id: wo.jobId || selectedJobId || undefined,
+      work_order_id: woId,
+      prompt: finalPrompt,
+      sandbox: sb,
+      ...(item.model ? { model: item.model } : {}),
+      ...(item.reasoningEffort ? { reasoning_effort: item.reasoningEffort } : {}),
+      raiseCeilingIfNeeded: sb !== "read-only" && snap.settings.sandbox === "read-only",
+    });
+    lastStatusByQueueKey.set(qKey, "running");
+    applySnapshot(next);
+  }
+}
+
+async function steerQueueTarget(
+  qKey: string,
+  opts: { itemId?: string; mergeAll?: boolean; draft?: Omit<QueuedMessage, "id" | "createdAt"> }
+): Promise<void> {
+  if (drainingQueueKeys.has(qKey)) return;
+  const snap = currentSnapshot;
+  if (!snap) return;
+
+  const kind: "overseer" | "codex" = qKey.startsWith("OV:") ? "overseer" : "codex";
+  let item: QueuedMessage | null = null;
+  let originalItems: QueuedMessage[] = [];
+  if (opts.mergeAll) {
+    const all = drainAllQueue(qKey);
+    if (!all.length) return;
+    originalItems = all;
+    item = mergeQueuedItems(all, kind);
+  } else if (opts.itemId) {
+    const removed = removeQueuedMessage(qKey, opts.itemId);
+    if (removed) {
+      item = removed;
+      originalItems = [removed];
+    }
+  } else if (opts.draft) {
+    item = {
+      ...opts.draft,
+      id: `steer-${Date.now().toString(36)}`,
+      createdAt: Date.now(),
+    };
+    originalItems = [item];
+  }
+  if (!item) return;
+
+  drainingQueueKeys.add(qKey);
+  resumeQueue(qKey);
+  lastStatusByQueueKey.set(qKey, "steering");
+  rerenderActiveFrontend();
+  try {
+    let latestSnap = snap;
+    let wasRunning = false;
+    if (qKey.startsWith("OV:")) {
+      const threadId = qKey.slice(3);
+      const thread = (latestSnap.overseerThreads || []).find((t) => t.id === threadId);
+      if (thread?.status === "running") {
+        wasRunning = true;
+        latestSnap = await callServer<Snapshot>("app_overseer_abort", {
+          session_id: activeSessionId,
+          scope,
+          selected_job_id: selectedJobId || undefined,
+          thread_id: threadId,
+          reason: "用户发送中途引导指令，切入新方向",
+        });
+      }
+    } else if (qKey.startsWith("WO:")) {
+      const woId = qKey.slice(3);
+      const wo = (latestSnap.workOrders || []).find((o) => o.id === woId);
+      const linked = wo?.jobId ? latestSnap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
+      if (wo?.jobId && linked?.status === "running") {
+        wasRunning = true;
+        // Prefer Codex native turn/steer (in-place mid-turn injection without interrupting!)
+        try {
+          const steerRes = await callServer<{ steered: boolean; reason?: string; snapshot?: Snapshot }>("app_steer_job", {
+            session_id: wo.sessionId || activeSessionId,
+            scope,
+            selected_job_id: wo.jobId,
+            work_order_id: wo.id,
+            job_id: wo.jobId,
+            prompt: item.prompt,
+          });
+          if (steerRes?.steered) {
+            if (steerRes.snapshot) applySnapshot(steerRes.snapshot);
+            showToast(
+              originalItems.length > 1
+                ? `✨ 已通过 Codex 原生 turn/steer 无中断合并注入 ${originalItems.length} 条引导`
+                : "✨ 已通过 Codex 原生 turn/steer 无中断注入引导"
+            );
+            return;
+          }
+        } catch {
+          // Gracefully fall back to abort + resend on older backends or exec driver
+        }
+        latestSnap = await callServer<Snapshot>("app_abort_job", {
+          job_id: wo.jobId,
+          session_id: wo.sessionId || activeSessionId,
+        });
+      }
+    }
+    await dispatchQueuedItem(qKey, item, latestSnap);
+    showToast(
+      originalItems.length > 1
+        ? wasRunning
+          ? `已中断当前轮并合并发送 ${originalItems.length} 条引导指令`
+          : `已合并发送 ${originalItems.length} 条排队指令`
+        : wasRunning
+          ? "已中断当前轮并立即发送引导指令"
+          : "已立即发送该条指令"
+    );
+  } catch (err) {
+    unshiftQueueBatch(qKey, originalItems);
+    pauseQueue(qKey, `引导发送失败: ${String(err)}`);
+    showToast(`引导失败: ${String(err)}`, true);
+    rerenderActiveFrontend();
+  } finally {
+    drainingQueueKeys.delete(qKey);
+  }
+}
+
+async function resumeQueueAndDrain(qKey: string): Promise<void> {
+  resumeQueue(qKey);
+  lastStatusByQueueKey.set(qKey, "resumed");
+  rerenderActiveFrontend();
+  if (currentSnapshot) maybeDrainQueues(currentSnapshot);
+}
+
+function maybeDrainQueues(snap: Snapshot): void {
+  const keys = getAllQueuedKeys();
+  for (const qKey of keys) {
+    if (drainingQueueKeys.has(qKey)) continue;
+    let status = "idle";
+    if (qKey.startsWith("OV:")) {
+      const thread = (snap.overseerThreads || []).find((t) => t.id === qKey.slice(3));
+      if (!thread) {
+        clearQueue(qKey);
+        continue;
+      }
+      status = thread.status;
+    } else if (qKey.startsWith("WO:")) {
+      const wo = (snap.workOrders || []).find((o) => o.id === qKey.slice(3));
+      if (!wo || wo.status === "cancelled") {
+        clearQueue(qKey);
+        continue;
+      }
+      const linked = wo.jobId ? snap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
+      status = linked?.status || (wo.status === "draft" ? "draft" : "idle");
+    } else {
+      continue;
+    }
+
+    const prev = lastStatusByQueueKey.get(qKey);
+    lastStatusByQueueKey.set(qKey, status);
+    if (status === "running" || status === "draft") continue;
+
+    if ((status === "aborted" || status === "failed") && prev === "running") {
+      let lastErr = "";
+      if (qKey.startsWith("OV:")) {
+        const th = (snap.overseerThreads || []).find((t) => t.id === qKey.slice(3));
+        lastErr = th?.turns?.[th.turns.length - 1]?.error || "";
+      } else if (qKey.startsWith("WO:")) {
+        const wo = (snap.workOrders || []).find((o) => o.id === qKey.slice(3));
+        const j = wo?.jobId ? snap.jobs.find((item) => item.jobId === wo.jobId) : undefined;
+        lastErr = j?.error || "";
+      }
+      const reason =
+        status === "aborted"
+          ? "上一轮已中断，排队已暂停"
+          : isQuotaError(lastErr)
+            ? "检测到额度耗尽，排队已自动保护暂停（可一键切备用模型或等重置后继续）"
+            : "上一轮出错，排队已暂停";
+      pauseQueue(qKey, reason);
+      rerenderActiveFrontend();
+      continue;
+    }
+    if (getQueuePauseReason(qKey)) continue;
+
+    const kind: "overseer" | "codex" = qKey.startsWith("OV:") ? "overseer" : "codex";
+    const batch = takeNextDispatchBatch(qKey, kind);
+    if (!batch) continue;
+    drainingQueueKeys.add(qKey);
+    void dispatchQueuedItem(qKey, batch.dispatched, snap)
+      .then(() => {
+        showToast(
+          batch.originalItems.length > 1
+            ? `已自动合并 ${batch.originalItems.length} 条排队想法并发送`
+            : "已自动发送下一条排队指令"
+        );
+      })
+      .catch((err) => {
+        unshiftQueueBatch(qKey, batch.originalItems);
+        pauseQueue(qKey, `自动续发失败: ${String(err)}`);
+        showToast(`自动续发失败: ${String(err)}`, true);
+        rerenderActiveFrontend();
+      })
+      .finally(() => {
+        drainingQueueKeys.delete(qKey);
+      });
+  }
+}
+
+async function resumeGoalNow(gKey: string): Promise<void> {
+  const goal = getGoal(gKey);
+  if (!goal) return;
+  patchGoal(gKey, { status: "active", statusNote: undefined });
+  rerenderActiveFrontend();
+}
+
+function maybeAdvanceGoals(snap: Snapshot): void {
+  // Passively observe [GOAL_ACHIEVED] / [GOAL_BLOCKED] markers without forcing arbitrary loop counts;
+  // Goal execution itself is delegated cleanly via `/goal` (and native Codex thread/goal/set in backend batch #3).
+  const keys = getAllGoalKeys();
+  for (const gKey of keys) {
+    const goal = getGoal(gKey);
+    if (!goal || goal.status !== "active") continue;
+
+    if (gKey.startsWith("OV:")) {
+      const thread = (snap.overseerThreads || []).find((t) => t.id === gKey.slice(3));
+      if (!thread) {
+        clearGoal(gKey);
+        continue;
+      }
+      if (thread.status === "running") continue;
+      const lastTurn = thread.turns[thread.turns.length - 1];
+      if (!lastTurn || lastTurn.status !== "completed") continue;
+      const markers = parseGoalMarkers(lastTurn.response);
+      if (markers.achieved) {
+        patchGoal(gKey, { status: "achieved", statusNote: "验收标准已全部达标" });
+        showToast(`Goal 已达成：${goal.goal.slice(0, 40)}`);
+        rerenderActiveFrontend();
+      } else if (markers.blockedReason) {
+        patchGoal(gKey, { status: "blocked", statusNote: markers.blockedReason });
+        rerenderActiveFrontend();
+      }
+    } else if (gKey.startsWith("WO:")) {
+      const wo = (snap.workOrders || []).find((o) => o.id === gKey.slice(3));
+      if (!wo || wo.status === "cancelled") {
+        clearGoal(gKey);
+        continue;
+      }
+      if (wo.status === "approved") {
+        patchGoal(gKey, { status: "achieved", statusNote: "工单已验收通过" });
+        rerenderActiveFrontend();
+        continue;
+      }
+      if (wo.jobId && snap.selectedJob?.jobId === wo.jobId && snap.selectedJob.status === "completed") {
+        const latestText = snap.selectedJob.turns?.at(-1)?.response || snap.selectedJob.lastResponse || "";
+        const markers = parseGoalMarkers(latestText);
+        if (markers.achieved) {
+          patchGoal(gKey, { status: "achieved", statusNote: "验收标准已全部达标" });
+          showToast(`Codex Goal 已达成：${goal.goal.slice(0, 40)}`);
+          rerenderActiveFrontend();
+        } else if (markers.blockedReason) {
+          patchGoal(gKey, { status: "blocked", statusNote: markers.blockedReason });
+          rerenderActiveFrontend();
+        }
+      }
+    }
+  }
+}
+
 function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
   if (currentSnapshot && snap.settings.revision < currentSnapshot.settings.revision) {
     snap = { ...snap, settings: currentSnapshot.settings };
   }
   currentSnapshot = snap;
-  if (snap.activeSessionId && !activeSessionId) {
+  if (snap.activeSessionId && !activeSessionId && !(isDesktopMode && scope === "all")) {
     activeSessionId = snap.activeSessionId;
   }
   if (snap.requestedTab) {
     switchTab(snap.requestedTab);
   }
-  renderTopbar(snap);
-  renderSettings(snap);
-  renderWorkOrders(snap, isSilentPoll);
-  renderTasks(snap);
-  renderBoard(snap);
-  renderFrictions(snap);
+  if (frontendMode === "studio") {
+    studioFrontend?.render(snap, isSilentPoll);
+  } else {
+    renderTopbar(snap);
+    renderSettings(snap);
+    renderOverseer(snap, isSilentPoll);
+    renderWorkOrders(snap, isSilentPoll);
+    renderTasks(snap);
+    renderBoard(snap);
+    renderFrictions(snap);
+    if (!$("dispatch-drawer").classList.contains("hidden")) {
+      renderRecentCwds();
+      renderDispatchThreads();
+    }
+    if (activeTab === "history") {
+      if (localSessions.length) renderLocalSessions();
+      if (localSessionDetail) renderLocalSessionDetail();
+    }
+  }
 
-  const hasRunning = snap.engine.runningJobs > 0 || snap.jobs.some((j) => j.status === "running");
+  const hasRunning =
+    snap.engine.runningJobs > 0 ||
+    (snap.counts.overseerRunning || 0) > 0 ||
+    snap.jobs.some((j) => j.status === "running") ||
+    (snap.overseerThreads || []).some((t) => t.status === "running");
   syncLiveClock(hasRunning);
+  maybeDrainQueues(snap);
+  maybeAdvanceGoals(snap);
 
-  if (snap.engine.runningJobs > 0 && !pollTimer) {
+  if (isDesktopMode) {
+    syncDesktopPolling();
+    if (!desktopSummary && snap.usageSummary) {
+      renderDesktopPill({
+        runningJobs: snap.engine.runningJobs,
+        draftWorkOrders: snap.counts.draftWorkOrders || 0,
+        openFrictions: snap.counts.openFrictions || 0,
+        totalJobs: snap.counts.all,
+        todayTokens: snap.usageSummary.todayTotal.totalTokens,
+        allTokens: snap.usageSummary.allTotal.totalTokens,
+        activeJobTitle: snap.jobs.find((j) => j.status === "running")?.title,
+        activeJobStartedAt: snap.jobs.find((j) => j.status === "running")?.startedAt,
+        activeJobTokens: snap.jobs.find((j) => j.status === "running")?.tokenUsage?.totalTokens,
+        engineState: snap.engine.state,
+        activeDriver: snap.engine.activeDriver,
+        sandbox: snap.settings.sandbox,
+        workOrderMode: snap.settings.workOrderMode,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  if (hasRunning && !pollTimer) {
     pollTimer = window.setInterval(() => void fetchSnapshot(true), 2500);
-  } else if (snap.engine.runningJobs === 0 && pollTimer) {
+  } else if (!hasRunning && pollTimer) {
     window.clearInterval(pollTimer);
     pollTimer = null;
   }
 }
 
 async function fetchSnapshot(silent = false): Promise<void> {
+  const reqId = ++snapshotReqSeq;
   try {
     const snap = await callServer<Snapshot>("app_get_snapshot", {
       session_id: activeSessionId,
       scope,
       selected_job_id: selectedJobId || undefined,
-      include_diff: activeJobSubtab === "diff" || activeJobSubtab === "overview",
+      include_diff: activeTab === "orders" || activeJobSubtab === "diff" || activeJobSubtab === "overview",
     });
+    if (reqId !== snapshotReqSeq) return;
     applySnapshot(snap, silent);
   } catch (err) {
-    if (!silent) showToast(`刷新失败: ${String(err)}`, true);
+    if (reqId === snapshotReqSeq && !silent) showToast(`刷新失败: ${String(err)}`, true);
   }
 }
 
+function openOrResumeAgyConversation(convId: string, title?: string, explicitCwd?: string): void {
+  const cleanId = convId.trim();
+  if (!cleanId) return;
+  const snap = currentSnapshot;
+  const existing = (snap?.overseerThreads || []).find((t) => t.conversationId === cleanId);
+  if (existing) {
+    if (frontendMode === "studio" && studioFrontend) {
+      studioFrontend.openOverseerThread(existing.id);
+    } else {
+      selectedOverseerId = existing.id;
+      overseerDraftMode = false;
+      classicResumeAgyConv = null;
+      renderedOverseerKey = null;
+      switchTab("overseer");
+      if (snap) renderOverseer(snap, false);
+    }
+    showToast(`已切换到关联主控对话 ${existing.id} · ${existing.title}`);
+    return;
+  }
+  const activeOv = (snap?.overseerThreads || []).find((t) => t.id === selectedOverseerId) || snap?.overseerThreads?.[0];
+  const activeWo = (snap?.workOrders || []).find((w) => w.id === selectedOrderId);
+  const resolvedCwd = (
+    explicitCwd ||
+    activeOv?.cwd ||
+    activeWo?.cwd ||
+    (snap ? collectRecentDirectories(snap)[0] : "") ||
+    ""
+  ).trim();
+  const matchedLocal = (snap?.agyConversations || []).find((c) => c.id === cleanId);
+  const resolvedTitle = (title || matchedLocal?.title || cleanId.slice(0, 8)).trim();
+  if (frontendMode === "studio" && studioFrontend) {
+    studioFrontend.openResumeOverseer({ id: cleanId, title: resolvedTitle, cwd: resolvedCwd || undefined });
+  } else {
+    classicResumeAgyConv = { id: cleanId, title: resolvedTitle, cwd: resolvedCwd || undefined };
+    overseerDraftMode = true;
+    renderedOverseerKey = null;
+    switchTab("overseer");
+    if (snap) renderOverseer(snap, false);
+    window.setTimeout(() => ($("ov-new-prompt") as HTMLTextAreaElement | null)?.focus(), 40);
+  }
+  showToast(`已挂载本机 Antigravity 对话「${resolvedTitle}」，输入首条消息即可在 Bridge 中接续`);
+}
+
 function bindEvents(): void {
+  document.addEventListener("click", (e) => {
+    const convBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-resume-agy-conv]");
+    if (!convBtn) return;
+    const convId = (convBtn.dataset.resumeAgyConv || "").trim();
+    if (!convId) return;
+    openOrResumeAgyConversation(convId, convBtn.dataset.resumeAgyTitle || undefined);
+  });
+
   document.querySelectorAll<HTMLButtonElement>(".tab-trigger").forEach((btn) => {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab as TabId | undefined;
@@ -1823,24 +7015,261 @@ function bindEvents(): void {
     });
   });
 
+  $("btn-open-dispatch").addEventListener("click", () => {
+    const drawer = $("dispatch-drawer");
+    if (drawer.classList.contains("hidden")) openDispatchStudio();
+    else drawer.classList.add("hidden");
+  });
+  $("btn-close-dispatch").addEventListener("click", () => {
+    $("dispatch-drawer").classList.add("hidden");
+  });
+  $("btn-disp-mode-new").addEventListener("click", () => setDispatchMode("new"));
+  $("btn-disp-mode-resume").addEventListener("click", () => setDispatchMode("resume"));
+  $("btn-dispatch-reload-threads").addEventListener("click", () => void loadDispatchThreads());
+  $("inp-dispatch-thread-search").addEventListener("input", () => renderDispatchThreads());
+  $("inp-dispatch-cwd").addEventListener("input", () => {
+    if (dispatchMode === "resume") renderDispatchThreads();
+  });
+  $("btn-dispatch-filter-cwd").addEventListener("click", () => {
+    const cwdVal = ($("inp-dispatch-cwd") as HTMLInputElement).value.trim();
+    void loadDispatchThreads(cwdVal || undefined);
+  });
+  $("btn-dispatch-browse")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const cur = ($("inp-dispatch-cwd") as HTMLInputElement).value.trim() || undefined;
+    const res = await desktopBridge.pickDirectory(cur);
+    if (!res.canceled && res.path) {
+      ($("inp-dispatch-cwd") as HTMLInputElement).value = res.path;
+      if (dispatchMode === "resume") void loadDispatchThreads(res.path);
+    }
+  });
+  $("sel-dispatch-sandbox").addEventListener("change", () => {
+    const sb = ($("sel-dispatch-sandbox") as HTMLSelectElement).value as SandboxLevel;
+    ($("chk-dispatch-worktree") as HTMLInputElement).checked = sb !== "read-only";
+  });
+
+  const submitDirectDispatch = async (createDraftOnly: boolean) => {
+    const cwd = ($("inp-dispatch-cwd") as HTMLInputElement).value.trim();
+    const prompt = ($("inp-dispatch-prompt") as HTMLTextAreaElement).value.trim();
+    const title = ($("inp-dispatch-title") as HTMLInputElement).value.trim() || undefined;
+    const sandbox = ($("sel-dispatch-sandbox") as HTMLSelectElement).value as SandboxLevel;
+    const chosenModel = ($("sel-dispatch-model") as HTMLSelectElement | null)?.value.trim() || "";
+    const chosenEffort = ($("sel-dispatch-effort") as HTMLSelectElement | null)?.value.trim() || "";
+    const targetOvVal = ($("sel-dispatch-overseer") as HTMLSelectElement | null)?.value || "__none__";
+    const worktree = ($("chk-dispatch-worktree") as HTMLInputElement).checked;
+    const requireCritique = ($("chk-dispatch-critique") as HTMLInputElement).checked;
+    const raiseCeilingIfNeeded = ($("chk-dispatch-raise") as HTMLInputElement).checked;
+
+    if (!cwd) return showToast("请先填写或选择干活文件夹", true);
+    if (!prompt) return showToast("请先填写任务指令（或直接点「在终端启动 Codex」手动交互）", true);
+    if (dispatchMode === "resume") {
+      if (!dispatchSelectedThread) return showToast("请先选择一个要续接的本地 Codex 对话", true);
+      const lease = getThreadLease(dispatchSelectedThread.id);
+      if (lease) return showToast(`${formatLeaseTag(lease)}，不可重复占用`, true);
+    }
+
+    let resumeTid = dispatchMode === "resume" ? dispatchSelectedThread?.id : undefined;
+    let claimThreadOwner = false;
+    if (resumeTid && !createDraftOnly && currentSnapshot) {
+      const competing = findOrdersUsingThread(currentSnapshot, resumeTid);
+      if (competing.length > 0) {
+        const decision = await openSharedThreadChooserModal({
+          mode: "dispatch",
+          threadId: resumeTid,
+          newOrderTitle: (title || prompt.split(/\r?\n/)[0]).slice(0, 72),
+          competingOrders: competing,
+          currentOwnerId: currentSnapshot.codexThreadOwners?.[resumeTid] || null,
+          esc,
+        });
+        if (decision.kind === "cancel") return;
+        if (decision.kind === "use-other") {
+          await assignSharedThreadOwner({
+            threadId: resumeTid,
+            workOrderId: decision.workOrderId,
+            scope,
+            activeSessionId,
+            selectedJobId,
+            callServer,
+            onApplied: (s) => {
+              if (s) applySnapshot(s);
+            },
+            showToast,
+          });
+          $("dispatch-drawer").classList.add("hidden");
+          selectedOrderId = decision.workOrderId;
+          renderedOrderKey = null;
+          switchTab("orders");
+          rerenderActiveFrontend();
+          return;
+        }
+        if (decision.kind === "use-fresh") resumeTid = undefined;
+        else claimThreadOwner = true;
+      }
+    }
+
+    const runBtn = $("btn-dispatch-run") as HTMLButtonElement;
+    runBtn.disabled = true;
+    try {
+      let targetSid = activeSessionId;
+      let createdOvId: string | undefined;
+      if (targetOvVal === "__new__") {
+        const ovTitle = (title || prompt.split(/\r?\n/)[0]).slice(0, 96);
+        const ovSnap = await callServer<Snapshot>("app_overseer_send", {
+          scope,
+          cwd,
+          title: ovTitle,
+          prompt: `[已同步提交关联 Codex 工单：${ovTitle}]\n${prompt}\n\n请先确认承接该议题，不要重复调用 codex_dispatch 建单，待关联工单完成后复核。`,
+          mode: "auto",
+          ...(getSavedOverseerModel(currentSnapshot) ? { model: getSavedOverseerModel(currentSnapshot) } : {}),
+        });
+        const created = ovSnap.overseerThreads?.[0];
+        if (created) {
+          targetSid = created.sessionId;
+          createdOvId = created.id;
+        }
+      } else if (targetOvVal && targetOvVal !== "__none__") {
+        const hitOv = (currentSnapshot?.overseerThreads || []).find((t) => t.id === targetOvVal);
+        if (hitOv) targetSid = hitOv.sessionId;
+      }
+      const next = await callServer<Snapshot>("app_dispatch_task", {
+        session_id: targetSid,
+        scope,
+        selected_job_id: selectedJobId || undefined,
+        title,
+        prompt,
+        cwd,
+        sandbox,
+        ...(chosenModel ? { model: chosenModel } : {}),
+        ...(chosenEffort ? { reasoning_effort: chosenEffort } : {}),
+        worktree,
+        require_critique: requireCritique,
+        resume_local_thread_id: resumeTid,
+        ...(claimThreadOwner ? { claim_thread_owner: true } : {}),
+        create_draft_only: createDraftOnly,
+        raiseCeilingIfNeeded,
+      });
+      if (resumeTid && claimThreadOwner && next.workOrders?.[0]) {
+        setLocalThreadOwner(resumeTid, next.workOrders[0].id);
+      }
+      ($("inp-dispatch-prompt") as HTMLTextAreaElement).value = "";
+      ($("inp-dispatch-title") as HTMLInputElement).value = "";
+      $("dispatch-drawer").classList.add("hidden");
+      if (next.workOrders?.[0]) {
+        selectedOrderId = next.workOrders[0].id;
+        selectedJobId = next.workOrders[0].jobId || next.selectedJob?.jobId || null;
+      }
+      applySnapshot(next);
+      if (createdOvId) {
+        overseerDraftMode = false;
+        selectedOverseerId = createdOvId;
+        renderedOverseerKey = null;
+        switchTab("overseer");
+      } else {
+        switchTab("orders");
+      }
+      showToast(createDraftOnly ? "已保存为草稿工单" : "已派发给 Codex 后台执行");
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      runBtn.disabled = false;
+      renderDispatchSelectedInfo();
+    }
+  };
+
+  $("sel-dispatch-model")?.addEventListener("change", () => {
+    const m = ($("sel-dispatch-model") as HTMLSelectElement).value;
+    const effSel = $("sel-dispatch-effort") as HTMLSelectElement | null;
+    if (!effSel) return;
+    const effList = getCodexEfforts(currentSnapshot, m, effSel.value);
+    const nextEff = effList.includes(effSel.value) ? effSel.value : effList.includes("high") ? "high" : effList[0] || "high";
+    effSel.innerHTML = renderEffortOptionsHtml(effList, nextEff, esc);
+  });
+  $("btn-dispatch-run").addEventListener("click", () => void submitDirectDispatch(false));
+  $("btn-dispatch-draft").addEventListener("click", () => void submitDirectDispatch(true));
+  $("btn-dispatch-terminal").addEventListener("click", async () => {
+    const cwd = ($("inp-dispatch-cwd") as HTMLInputElement).value.trim();
+    const sandbox = ($("sel-dispatch-sandbox") as HTMLSelectElement).value as SandboxLevel;
+    if (!cwd) return showToast("请先填写或选择目标文件夹", true);
+    if (dispatchMode === "resume") {
+      if (!dispatchSelectedThread) return showToast("请先选择要 Resume 的本地对话", true);
+      const lease = getThreadLease(dispatchSelectedThread.id);
+      if (lease) return showToast(`${formatLeaseTag(lease)}，不可重复打开同一对话`, true);
+      await openTerminal({ thread_id: dispatchSelectedThread.id, cwd, sandbox, mode: "tui-only" });
+    } else {
+      await openTerminal({ new_session: true, cwd, sandbox, mode: "tui-only" });
+    }
+    void fetchSnapshot(true);
+  });
+
+  $("btn-switch-studio")?.addEventListener("click", () => toggleFrontendMode());
+
+  window.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "F2" || (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "v")) {
+      e.preventDefault();
+      toggleFrontendMode();
+      return;
+    }
+    if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "r")) {
+      e.preventDefault();
+      window.location.reload();
+    }
+  });
+
   $("btn-toggle-settings").addEventListener("click", () => {
+    $("dispatch-drawer").classList.add("hidden");
     $("settings-drawer").classList.toggle("hidden");
+  });
+
+  $("btn-style")?.addEventListener("click", () => {
+    const cur = (document.documentElement.getAttribute("data-style") as UiStylePreset) || "apple";
+    const next = UI_STYLE_ORDER[(UI_STYLE_ORDER.indexOf(cur) + 1) % UI_STYLE_ORDER.length];
+    applyUiStyle(next, true);
+    // Linear shines in dark, Apple in light — keep user's current light/dark choice, just notify cleanly.
+    showToast(`界面风格：${UI_STYLE_LABELS[next]}`);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-ui-style]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const style = btn.dataset.uiStyle as UiStylePreset | undefined;
+      if (!style) return;
+      applyUiStyle(style, true);
+      showToast(`已切换为 ${UI_STYLE_LABELS[style]}`);
+    });
   });
 
   $("btn-theme").addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-    applyTheme(cur === "dark" ? "light" : "dark");
+    const next = cur === "dark" ? "light" : "dark";
+    applyTheme(next);
+    try { window.localStorage.setItem("bridge-theme", next); } catch { /* ignore */ }
   });
 
-  $("btn-refresh").addEventListener("click", () => {
-    void fetchSnapshot(false);
-    if (activeTab === "history") void loadLocalSessions();
-    if (activeTab === "reverse") void loadReverseLogs();
-    if (activeTab === "health") void loadHealth(true);
+  $("btn-refresh").addEventListener("click", async () => {
+    const btn = $("btn-refresh") as HTMLButtonElement;
+    const bar = $("refresh-bar");
+    if (btn.classList.contains("is-spinning")) return;
+    btn.classList.add("is-spinning");
+    btn.classList.remove("refresh-done");
+    bar?.classList.add("active");
+    const minSpin = new Promise((resolve) => window.setTimeout(resolve, 480));
+    try {
+      const tasks: Promise<unknown>[] = [fetchSnapshot(false)];
+      if (activeTab === "history") tasks.push(loadLocalSessions());
+      if (activeTab === "reverse") tasks.push(loadReverseLogs());
+      if (activeTab === "health") tasks.push(loadHealth(true));
+      await Promise.all([Promise.allSettled(tasks), minSpin]);
+      btn.classList.add("refresh-done");
+      showToast(`已刷新 · ${fmtWallClock(new Date().toISOString())}`);
+      window.setTimeout(() => btn.classList.remove("refresh-done"), 900);
+    } finally {
+      btn.classList.remove("is-spinning");
+      bar?.classList.remove("active");
+    }
   });
 
   const settingsControls = [
-    "sel-sandbox", "sel-engine-mode", "sel-model", "sel-effort", "sel-wo-mode",
+    "sel-sandbox", "sel-engine-mode", "sel-model", "sel-effort", "sel-ov-model", "sel-ov-tier", "sel-wo-mode",
     "sel-wo-mode-inline", "sel-terminal-mode", "chk-auto-terminal", "chk-auto-terminal-quick",
   ].map(id => $<HTMLInputElement | HTMLSelectElement>(id));
   const saveSettings = async (changes: Partial<Settings>) => {
@@ -1869,8 +7298,24 @@ function bindEvents(): void {
 
   $("sel-sandbox").addEventListener("change", () => void saveSettings({ sandbox: $<HTMLSelectElement>("sel-sandbox").value as SandboxLevel }));
   $("sel-engine-mode").addEventListener("change", () => void saveSettings({ engineMode: $<HTMLSelectElement>("sel-engine-mode").value as EngineMode }));
-  $("sel-model").addEventListener("change", () => void saveSettings({ model: $<HTMLSelectElement>("sel-model").value }));
+  $("sel-model").addEventListener("change", () => {
+    const m = $<HTMLSelectElement>("sel-model").value;
+    const effs = getCodexEfforts(currentSnapshot, m, $<HTMLSelectElement>("sel-effort").value);
+    const curEff = $<HTMLSelectElement>("sel-effort").value;
+    const nextEff = effs.includes(curEff) ? curEff : effs.includes("high") ? "high" : effs[0] || "high";
+    void saveSettings({ model: m, reasoningEffort: nextEff });
+  });
   $("sel-effort").addEventListener("change", () => void saveSettings({ reasoningEffort: $<HTMLSelectElement>("sel-effort").value }));
+  $("sel-ov-model").addEventListener("change", () => {
+    const id = handleOverseerFamilyChange(currentSnapshot, $<HTMLSelectElement>("sel-ov-model"), $<HTMLSelectElement>("sel-ov-tier"));
+    cacheLocalOverseerPrefs(id, undefined);
+    void saveSettings({ overseerModel: id });
+  });
+  $("sel-ov-tier").addEventListener("change", () => {
+    const id = $<HTMLSelectElement>("sel-ov-tier").value;
+    cacheLocalOverseerPrefs(id, undefined);
+    void saveSettings({ overseerModel: id });
+  });
   $("sel-wo-mode").addEventListener("change", () => void saveSettings({ workOrderMode: $<HTMLSelectElement>("sel-wo-mode").value as WorkOrderMode }));
   $("sel-wo-mode-inline").addEventListener("change", () =>
     void saveSettings({ workOrderMode: ($("sel-wo-mode-inline") as HTMLSelectElement).value as WorkOrderMode })
@@ -1882,9 +7327,105 @@ function bindEvents(): void {
   $("chk-auto-terminal-quick").addEventListener("change", () =>
     void saveSettings({ autoOpenTerminal: ($("chk-auto-terminal-quick") as HTMLInputElement).checked })
   );
+  $("btn-proxy-7890")?.addEventListener("click", () => {
+    const inp = $("inp-proxy-url") as HTMLInputElement | null;
+    if (inp) inp.value = "http://127.0.0.1:7890";
+    void saveSettings({ proxyUrl: "http://127.0.0.1:7890" });
+  });
+  $("btn-proxy-save")?.addEventListener("click", () => {
+    const val = ($("inp-proxy-url") as HTMLInputElement | null)?.value.trim() || "";
+    void saveSettings({ proxyUrl: val });
+  });
+  $("inp-proxy-url")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = ($("inp-proxy-url") as HTMLInputElement).value.trim();
+      void saveSettings({ proxyUrl: val });
+    }
+  });
 
+  const pillTokens = $("pill-tokens");
+  const tokDrawer = $("token-drawer");
+  let classicTokPinned = false;
+  let classicTokTimer: number | null = null;
+  const cancelClassicTokHide = () => {
+    if (classicTokTimer !== null) {
+      window.clearTimeout(classicTokTimer);
+      classicTokTimer = null;
+    }
+  };
+  const scheduleClassicTokHide = () => {
+    if (classicTokPinned) return;
+    cancelClassicTokHide();
+    classicTokTimer = window.setTimeout(() => {
+      classicTokTimer = null;
+      if (!classicTokPinned) tokDrawer.classList.add("hidden");
+    }, 240);
+  };
+  pillTokens.addEventListener("mouseenter", () => {
+    cancelClassicTokHide();
+    tokDrawer.classList.remove("hidden");
+  });
+  pillTokens.addEventListener("mouseleave", scheduleClassicTokHide);
+  tokDrawer.addEventListener("mouseenter", cancelClassicTokHide);
+  tokDrawer.addEventListener("mouseleave", scheduleClassicTokHide);
+  pillTokens.addEventListener("click", () => {
+    cancelClassicTokHide();
+    if (classicTokPinned && !tokDrawer.classList.contains("hidden")) {
+      classicTokPinned = false;
+      tokDrawer.classList.add("hidden");
+    } else {
+      classicTokPinned = true;
+      tokDrawer.classList.remove("hidden");
+    }
+  });
   $("pill-drafts").addEventListener("click", () => switchTab("orders"));
   $("pill-friction").addEventListener("click", () => switchTab("friction"));
+
+  $("btn-desktop-width")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.toggleCompactWidth();
+    applyDesktopWindowState(next);
+  });
+  $("btn-desktop-pin")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.setAlwaysOnTop(!(desktopWindowState?.alwaysOnTop ?? true));
+    applyDesktopWindowState(next);
+  });
+  $("btn-pill-pin")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.setAlwaysOnTop(!(desktopWindowState?.alwaysOnTop ?? true));
+    applyDesktopWindowState(next);
+  });
+  $("btn-desktop-collapse")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.setCollapsed(true);
+    applyDesktopWindowState(next);
+  });
+  $("btn-pill-expand")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.setCollapsed(false);
+    applyDesktopWindowState(next);
+    void fetchSnapshot(false);
+  });
+  $("pill-draft-badge")?.addEventListener("click", async () => {
+    if (!desktopBridge) return;
+    const next = await desktopBridge.setCollapsed(false);
+    applyDesktopWindowState(next);
+    switchTab("orders");
+    void fetchSnapshot(false);
+  });
+  $("btn-desktop-tray")?.addEventListener("click", () => void desktopBridge?.minimizeToTray());
+  $("btn-pill-tray")?.addEventListener("click", () => void desktopBridge?.minimizeToTray());
+  $("btn-desktop-close")?.addEventListener("click", () => void desktopBridge?.quitApp());
+  $("btn-pill-close")?.addEventListener("click", () => void desktopBridge?.quitApp());
+
+  $("btn-overseer-new")?.addEventListener("click", () => {
+    overseerDraftMode = true;
+    renderedOverseerKey = null;
+    switchTab("overseer");
+    if (currentSnapshot) renderOverseer(currentSnapshot, false);
+  });
 
   $("btn-wo-select-all").addEventListener("click", () => {
     const orders = currentSnapshot?.workOrders || [];
@@ -1909,6 +7450,14 @@ function bindEvents(): void {
   });
 
   $("btn-scope").addEventListener("click", () => {
+    if (scope === "all" && !activeSessionId) {
+      const first = currentSnapshot?.sessions?.[0]?.sessionId;
+      if (!first) {
+        showToast("当前暂无可绑定的会话，保持全部会话视图", true);
+        return;
+      }
+      activeSessionId = first;
+    }
     scope = scope === "session" ? "all" : "session";
     void fetchSnapshot(false);
   });
@@ -2102,9 +7651,130 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init(): Promise<void> {
-  const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-  applyTheme(prefersDark ? "dark" : "light");
+  let savedStyle: string | null = null;
+  let savedTheme: string | null = null;
+  let savedFrontend: string | null = null;
+  try {
+    savedStyle = window.localStorage.getItem("bridge-ui-style");
+    savedTheme = window.localStorage.getItem("bridge-theme");
+    savedFrontend = window.localStorage.getItem("bridge-frontend");
+  } catch { /* ignore */ }
+  applyUiStyle((savedStyle as UiStylePreset) || "apple", false);
+  if (savedTheme === "dark" || savedTheme === "light") {
+    applyTheme(savedTheme);
+  } else {
+    // Apple / macOS airy light-first default in standalone desktop HUD.
+    const defaultDark = window.codexBridgeDesktop?.platform === "desktop"
+      ? false
+      : Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+    applyTheme(defaultDark ? "dark" : "light");
+  }
+
+  const studioRoot = $("studio-shell");
+  if (studioRoot) {
+    studioFrontend = createStudioFrontend(studioRoot, {
+      getSnapshot: () => currentSnapshot,
+      getDesktopState: () => desktopWindowState,
+      isDesktop: () => isDesktopMode,
+      getSelectedOverseerId: () => selectedOverseerId,
+      setSelectedOverseerId: (id) => { selectedOverseerId = id; },
+      getSelectedOrderId: () => selectedOrderId,
+      setSelectedOrderId: (id) => { selectedOrderId = id; },
+      getSelectedJobId: () => selectedJobId,
+      setSelectedJobId: (id) => { selectedJobId = id; },
+      getActiveSessionId: () => activeSessionId,
+      getScope: () => scope,
+      callServer,
+      applySnapshot,
+      refreshSnapshot: fetchSnapshot,
+      openTerminal,
+      exportWorkOrder: (id) => exportWorkOrders([id]),
+      pickDirectory: async (cur) => (desktopBridge ? desktopBridge.pickDirectory(cur) : { canceled: true, path: null }),
+      toggleTheme: () => {
+        const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+        const next = cur === "dark" ? "light" : "dark";
+        applyTheme(next);
+        try { window.localStorage.setItem("bridge-theme", next); } catch { /* ignore */ }
+      },
+      switchFrontend: () => toggleFrontendMode(),
+      togglePin: async () => {
+        if (!desktopBridge) return;
+        const next = await desktopBridge.setAlwaysOnTop(!(desktopWindowState?.alwaysOnTop ?? true));
+        applyDesktopWindowState(next);
+      },
+      collapsePill: async () => {
+        if (!desktopBridge) return;
+        const next = await desktopBridge.setCollapsed(true);
+        applyDesktopWindowState(next);
+      },
+      hideToTray: async () => { await desktopBridge?.minimizeToTray(); },
+      quitApp: async () => { await desktopBridge?.quitApp(); },
+      showToast,
+      esc,
+      fmtRelTime,
+      fmtDurationMs,
+      fmtTokens,
+      fmtCacheRate,
+      fmtUsageTooltip,
+      renderMarkdown,
+      renderDiffHtml,
+      renderTraceTimelineHtml,
+      stripCritiqueSection,
+      extractCritiqueHighlights,
+      extractLeadSentence,
+      splitMarkdownSections,
+      buildWorkOrderTurns,
+      getPairedWorkOrderUsage,
+      getThreadLease,
+      formatLeaseTag,
+      collectRecentDirectories,
+      steerQueue: steerQueueTarget,
+      resumeQueueAndDrain,
+      resumeGoalNow,
+      openBtwDrawer: (btwCtx, initialQuestion, autoSend) => getBtwDrawer().open(btwCtx, initialQuestion, autoSend),
+      toggleBtwDrawer: (btwCtx) => getBtwDrawer().toggle(btwCtx),
+      compactWorkOrder,
+    });
+  }
+  applyFrontendMode(savedFrontend === "classic" ? "classic" : "studio", false);
   bindEvents();
+
+  if (window.codexBridgeDesktop?.platform === "desktop") {
+    desktopBridge = window.codexBridgeDesktop;
+    isDesktopMode = true;
+    scope = "all";
+    activeSessionId = undefined;
+    document.documentElement.dataset.desktop = "true";
+    const healthTitle = $("health-engine-title");
+    if (healthTitle) healthTitle.textContent = "桌面端引擎控制与版本探测（不影响 CLI 会话）";
+
+    desktopBridge.onWindowStateChange((st) => applyDesktopWindowState(st));
+    desktopBridge.onSummaryChange((summary) => {
+      desktopSummary = summary;
+      renderDesktopPill(summary);
+    });
+    desktopBridge.onNavigateTab((tab) => {
+      switchTab(tab);
+      void fetchSnapshot(false);
+    });
+
+    try {
+      const [st, summary] = await Promise.all([
+        desktopBridge.getWindowState(),
+        desktopBridge.getDesktopSummary().catch(() => null),
+      ]);
+      applyDesktopWindowState(st);
+      if (summary) {
+        desktopSummary = summary;
+        renderDesktopPill(summary);
+      }
+      await fetchSnapshot(false);
+      syncDesktopPolling();
+    } catch (err) {
+      showToast(`桌面桥接初始化失败: ${String(err)}`, true);
+    }
+    return;
+  }
 
   const isIframe = window.self !== window.top;
   if (!isIframe) {

@@ -4,20 +4,21 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SANDBOX_ENUM, SANDBOX_RANK, ENGINE_MODE_ENUM, SCOPE_ENUM, TAB_ENUM,
-  WORK_ORDER_STATUS_ENUM, TERMINAL_MODE_ENUM, TERMINAL_THREAD_ID, FRICTION_CATEGORY_ENUM, FRICTION_SEVERITY_ENUM,
+import { APP_URI, APP_MIME_TYPE, SANDBOX_ENUM, ENGINE_MODE_ENUM, SCOPE_ENUM, TAB_ENUM,
+  WORK_ORDER_STATUS_ENUM, FRICTION_CATEGORY_ENUM, FRICTION_SEVERITY_ENUM,
   FRICTION_STATUS_ENUM, FRICTION_PHASE_ENUM, FRICTION_SOURCE_ENUM, enforceSandbox,
-  SettingsSchema, JobEventSchema, JobDetailSchema, JobSummarySchema, SnapshotSchema, LIMITS, EFFORT_SCHEMA, AGENT_NAME_SCHEMA,
-  REQUIRED_SESSION_ID, OPTIONAL_SESSION_ID, BOARD_PIN_FIELDS, BOARD_POST_FIELDS } from "../shared/schemas.mjs";
+  JobEventSchema, JobDetailSchema, JobSummarySchema, EFFORT_SCHEMA, AGENT_NAME_SCHEMA,
+  REQUIRED_SESSION_ID, OPTIONAL_SESSION_ID } from "../shared/schemas.mjs";
 import { Storage, isMain, findJob } from "./storage.mjs";
 import { register, registerBoard } from "./board-mcp.mjs";
 import { BoardStore, resolveSession } from "./board-store.mjs";
 import { EngineManager } from "./engine-manager.mjs";
-import { cleanupWorktree, worktreeDiff } from "./worktree.mjs";
+import { createAppService } from "./app-service.mjs";
+import { cleanupWorktree } from "./worktree.mjs";
 import { listLocalSessions, readLocalSession } from "./local-sessions.mjs";
-import { collect, healthReport } from "./capabilities.mjs";
+import { collect } from "./capabilities.mjs";
 import { WorkOrderStore, composeDispatchedPrompt, formatWorkOrdersMarkdown } from "./work-orders.mjs";
-import { FrictionStore, summarizeFriction, formatFrictionMarkdown } from "./friction-store.mjs";
+import { FrictionStore, summarizeFriction } from "./friction-store.mjs";
 import { launchJobTerminal } from "./terminal-launcher.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -51,70 +52,9 @@ export function createCodexServer(options = {}) {
   const engine = options.engine || new EngineManager(store, { ...options, workOrders, openTerminal, friction });
   const server = new McpServer({ name: "codex-bridge", version: "0.2.2" });
   const add = (name, fields, desc, fn, meta) => register(server, name, fields, desc, fn, meta);
-  const app = (name, fields, desc, fn) => add(name, fields, desc, fn, APP_ONLY_META);
-  const health = async (refresh = false) => {
-    const settings = await store.settings();
-    return healthReport(store, engine.info(settings.engineMode), { ...options, refresh });
-  };
-  const listScopedFriction = async (a = {}) => {
-    const view = a.scope || (a.session_id ? "session" : "all");
-    const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
-    const all = await friction.list({ scope: "all", status: a.status, category: a.category });
-    const records = view === "all" ? all : all.filter(r => !r.sessionId || r.sessionId === sid);
-    return typeof a.limit === "number" ? records.slice(0, a.limit) : records;
-  };
-  const exportFrictionReport = async (a = {}) => {
-    let records = await listScopedFriction(a);
-    if (a.friction_ids?.length) {
-      const wanted = new Set(a.friction_ids);
-      records = records.filter(r => wanted.has(r.id));
-    }
-    return {
-      markdown: formatFrictionMarkdown(records),
-      count: records.length,
-      openCount: records.filter(r => r.status === "open").length,
-      frictionIds: records.map(r => r.id),
-    };
-  };
-  async function snapshot(args = {}) {
-    const [all, settings, allBoards, allOrders, allFrictions, report] = await Promise.all([
-      store.jobs(), store.settings(), boards.sessions(), workOrders.list({ scope: "all" }), friction.list({ scope: "all" }), health(),
-    ]);
-    const id = args.session_id ? resolveSession(args.session_id) : all.find(j => j.jobId === args.selected_job_id)?.sessionId;
-    const view = args.scope || (id ? "session" : "all");
-    const jobs = scoped(all, id, view);
-    const scopedOrders = view === "all" ? allOrders : allOrders.filter(o => o.sessionId === id);
-    const scopedFrictions = view === "all" ? allFrictions : allFrictions.filter(f => !f.sessionId || f.sessionId === id);
-    const selected = args.selected_job_id ? jobs.find(j => j.jobId === args.selected_job_id) : jobs[0];
-    let selectedJob = selected && { ...selected };
-    if (args.include_diff && selected?.worktreePath) {
-      try { Object.assign(selectedJob, await worktreeDiff(selected)); }
-      catch (e) { selectedJob.diffStat = "Diff unavailable: " + e.message; }
-    }
-    const ids = new Set([id, ...all.map(j => j.sessionId), ...allBoards.map(b => b.sessionId), ...allOrders.map(o => o.sessionId)].filter(Boolean));
-    const sessions = [...ids].map(sessionId => {
-      const b = allBoards.find(item => item.sessionId === sessionId);
-      return { sessionId, label: sessionId, jobCount: all.filter(j => j.sessionId === sessionId).length,
-        pinCount: b?.pins.length || 0, messageCount: b?.messages.length || 0 };
-    });
-    const board = id ? await boards.read(id) : null;
-    const names = new Set(["overseer", ...all.filter(j => j.sessionId === id).map(j => j.agentName)]);
-    for (const m of board?.messages || []) { names.add(m.from); names.add(m.to); }
-    return SnapshotSchema.parse({ settings, scope: view, activeSessionId: id, requestedTab: args.tab, models: engine.app.models,
-      engine: engine.info(settings.engineMode, all.filter(j => j.status === "running").length),
-      counts: {
-        session: all.filter(j => j.sessionId === id).length,
-        all: all.length,
-        reverseCalls: report.reverseBridge.logEntries,
-        workOrders: scopedOrders.length,
-        draftWorkOrders: allOrders.filter(o => o.status === "draft").length,
-        openFrictions: scopedFrictions.filter(f => f.status === "open").length,
-        totalFrictions: allFrictions.length,
-      },
-      jobs, workOrders: scopedOrders, frictions: scopedFrictions, selectedJob: selectedJob || null, sessions, board, boardAgentNames: [...names],
-      healthSummary: { status: report.status, codexVersion: report.codex.version, agyVersion: report.agy.version,
-        warningCount: report.codex.warnings.length + report.agy.warnings.length + Number(!!report.localSessions.warning) } });
-  }
+  const { snapshot, health, listScopedFriction, exportFrictionReport, registerAppTools } = createAppService({
+    ...options, store, boards, workOrders, friction, engine, openTerminal,
+  });
   server.registerResource("monitor", APP_URI, { mimeType: APP_MIME_TYPE, _meta: borderMeta }, async () => {
     let text;
     const candidates = options.pluginRoot ? [options.pluginRoot] : [root, process.env.PLUGIN_ROOT].filter(Boolean);
@@ -325,256 +265,7 @@ export function createCodexServer(options = {}) {
     friction_ids: z.array(str).optional(),
   }, "Export dispatch/execution friction logs as a Markdown optimization report", a => exportFrictionReport(a));
   registerBoard(server, boards);
-  app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional() }, "Read monitor state", snapshot);
-  const s = SettingsSchema.partial().shape;
-  app("app_update_settings", { ...scope, selected_job_id: optional, model: s.model, reasoningEffort: s.reasoningEffort,
-    engineMode: s.engineMode, sandbox: s.sandbox, workOrderMode: s.workOrderMode,
-    autoOpenTerminal: s.autoOpenTerminal, terminalMode: s.terminalMode, maxWaitSeconds: s.maxWaitSeconds },
-    "Save sidebar settings", async a => {
-      const { session_id, scope: view, selected_job_id, ...changes } = a;
-      await store.updateSettings(changes);
-      return snapshot({ session_id, scope: view, selected_job_id });
-    });
-  app("app_control_engine", { ...scope, selected_job_id: optional, action: z.enum(["connect","reconnect","stop","switch_exec","switch_app_server"]) },
-    "Control the active engine", async a => { await engine.control(a.action); return snapshot(a); });
-  app("app_abort_job", target, "Interrupt a job", async a => { await engine.abort(a.job_id, a.session_id); return snapshot({ ...a, selected_job_id: a.job_id }); });
-  app("app_delete_job", target, "Delete a finished job", async a => {
-    await store.mutateJobs(jobs => {
-      const j = findJob(jobs, a.job_id, a.session_id);
-      if (j.status === "running" || j.worktreePath) throw new Error("Finish the job and clean its worktree before deleting");
-      jobs.splice(jobs.indexOf(j), 1);
-    });
-    return snapshot(a);
-  });
-  app("app_clear_history", scope, "Remove finished history entries", async a => {
-    const view = a.scope || (a.session_id ? "session" : "all");
-    if (view === "session") resolveSession(a.session_id);
-    await store.mutateJobs(jobs => {
-      for (let i = jobs.length - 1; i >= 0; i--) {
-        const j = jobs[i];
-        if ((view === "all" || j.sessionId === a.session_id) && j.status !== "running" && !j.worktreePath) jobs.splice(i, 1);
-      }
-    });
-    return snapshot(a);
-  });
-  const boardApp = (name, fields, action) => app(name, { ...bound, ...fields }, "Update the current session board", async a => {
-    await action(resolveSession(a.session_id), a); return snapshot(a);
-  });
-  const { from, ...appPost } = BOARD_POST_FIELDS;
-  boardApp("app_board_post", appPost, (id, a) => boards.post(id, a));
-  boardApp("app_board_pin", BOARD_PIN_FIELDS, (id, a) => boards.pin(id, a));
-  boardApp("app_board_unpin", { key: BOARD_PIN_FIELDS.key }, (id, a) => boards.unpin(id, a.key));
-  boardApp("app_board_clear", {}, id => boards.clear(id));
-  app("app_list_local_sessions", localList, "Search local sessions", a => listLocalSessions(a, options.home));
-  app("app_read_local_session", localDetail, "Inspect a local session", a => readLocalSession(a, options.home));
-  app("app_list_reverse_logs", { limit: integer(1, LIMITS.maxReverseLogs) }, "Read reverse consultation history", a => store.reverseLogs(a.limit));
-  app("app_run_health_check", { refresh: z.boolean().optional() }, "Inspect CLI capability details", async a => ({ health: await health(a.refresh) }));
-  app("app_open_terminal", { ...scope, job_id: optional, thread_id: TERMINAL_THREAD_ID.optional(), cwd: optional, mode: TERMINAL_MODE_ENUM.optional() },
-    "Open a standalone terminal for a tracked job or local Codex thread", async a => {
-      if (Boolean(a.job_id) === Boolean(a.thread_id)) throw new Error("Provide exactly one of job_id or thread_id");
-      const view = a.scope || (a.session_id ? "session" : "all");
-      const runOpen = async (opts) => {
-        try {
-          const res = await openTerminal(opts);
-          if (res?.terminalKind === "powershell") {
-            await friction.recordSafe({
-              source: "auto",
-              category: "terminal_launch",
-              severity: "low",
-              phase: "terminal",
-              summary: "Windows Terminal (wt.exe) 未命中或路径含分号，回退至 PowerShell 控制台",
-              suggestion: "建议安装/修复 Windows Terminal 或避免在数据/工作路径中使用分号 ;。",
-              jobId: opts.job?.jobId,
-              sessionId: opts.job?.sessionId || a.session_id,
-              cwd: opts.job?.cwd || opts.cwd,
-            });
-          }
-          return res;
-        } catch (err) {
-          await friction.recordSafe({
-            source: "auto",
-            category: "terminal_launch",
-            severity: "medium",
-            phase: "terminal",
-            summary: `独立终端拉起失败: ${err.message.slice(0, 120)}`,
-            detail: err.message,
-            suggestion: "检查健康页 codex resume 探测与系统终端路径（wt.exe / PowerShell）。",
-            jobId: opts.job?.jobId || a.job_id,
-            sessionId: opts.job?.sessionId || a.session_id,
-            cwd: opts.job?.cwd || opts.cwd,
-          });
-          throw err;
-        }
-      };
-      if (a.thread_id) {
-        if (a.mode && a.mode !== "tui-only") throw new Error("A local thread requires tui-only mode");
-        const running = (await store.jobs()).find(j => j.threadId === a.thread_id && j.status === "running");
-        if (running) return runOpen({ dataDir: store.dir, mode: "tui-only", job: running });
-        return runOpen({ dataDir: store.dir, mode: "tui-only", job: null, threadId: a.thread_id, cwd: a.cwd });
-      }
-      const sid = view === "session" ? resolveSession(a.session_id) : undefined;
-      const [jobs, settings] = await Promise.all([store.jobs(), store.settings()]);
-      const job = findJob(jobs, a.job_id, sid);
-      const mode = a.mode ?? settings.terminalMode;
-      if (mode === "tui-only" && job.status !== "running" && !job.threadId) throw new Error("This job has no resumable thread");
-      return runOpen({ dataDir: store.dir, mode, job });
-    });
-  const woEditFields = {
-    work_order_id: str,
-    title: optional,
-    goal: z.string().optional(),
-    scopeFiles: z.array(z.string()).optional(),
-    constraints: z.array(z.string()).optional(),
-    verification: z.array(z.string()).optional(),
-    prompt: z.string().optional(),
-    sandbox: SANDBOX_ENUM.optional(),
-    worktree: z.boolean().optional(),
-    engine: ENGINE_MODE_ENUM.optional(),
-    model: z.string().optional(),
-    reasoningEffort: EFFORT_SCHEMA.optional(),
-    requireCritique: z.boolean().optional(),
-  };
-  app("app_update_work_order", { ...scope, selected_job_id: optional, ...woEditFields, status: WORK_ORDER_STATUS_ENUM.optional(), decisionNote: z.string().optional() },
-    "Edit a draft work order or record a review decision from the sidebar", async a => {
-      const { session_id, scope: view, selected_job_id, work_order_id, ...changes } = a;
-      const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
-      const updated = await workOrders.update(work_order_id, changes, { sessionId: sid });
-      if (changes.status === "cancelled") {
-        await friction.recordSafe({
-          source: "user",
-          category: "work_order_gate",
-          severity: "medium",
-          phase: "work_order",
-          summary: `工单 ${updated.id} 在侧边栏被取消${updated.decisionNote ? `: ${updated.decisionNote.slice(0, 80)}` : ""}`,
-          detail: updated.decisionNote,
-          suggestion: "复盘工单取消原因，减少无效派单或范围错误。",
-          workOrderId: updated.id,
-          sessionId: updated.sessionId || sid,
-          sandbox: updated.sandbox,
-          cwd: updated.cwd,
-        });
-      }
-      return snapshot({ session_id, scope: view, selected_job_id });
-    });
-  app("app_approve_work_order", { ...scope, selected_job_id: optional, ...woEditFields, raiseCeilingIfNeeded: z.boolean().optional() },
-    "Approve, optionally edit, and dispatch a draft work order from the sidebar", async a => {
-      const { session_id, scope: view, selected_job_id, work_order_id, raiseCeilingIfNeeded, ...edits } = a;
-      const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
-      const approved = await workOrders.claimDraft(work_order_id, edits, { sessionId: sid });
-      const settings = await store.settings();
-      if (raiseCeilingIfNeeded && SANDBOX_RANK[approved.sandbox] > SANDBOX_RANK[settings.sandbox]) {
-        await store.updateSettings({ sandbox: approved.sandbox });
-        const gateWaitMs = Number.isFinite(Date.parse(approved.createdAt))
-          ? Math.max(0, Date.now() - Date.parse(approved.createdAt))
-          : undefined;
-        await friction.recordSafe({
-          source: "auto",
-          category: "work_order_gate",
-          severity: "low",
-          phase: "work_order",
-          durationMs: gateWaitMs,
-          summary: `批准可写工单 ${approved.id} 时需同步放行全局沙箱上限 (${settings.sandbox} -> ${approved.sandbox})`,
-          suggestion: "若当前工作区长期允许修改，可在侧边栏设置中预设沙箱上限减少阻塞次数。",
-          workOrderId: approved.id,
-          sessionId: approved.sessionId || session_id,
-          sandbox: approved.sandbox,
-          cwd: approved.cwd,
-        });
-      }
-      try {
-        const job = await engine.dispatch({
-          work_order_id: approved.id,
-          session_id: approved.sessionId || session_id,
-          title: approved.title,
-          agent_name: approved.agentName,
-          cwd: approved.cwd,
-          prompt: composeDispatchedPrompt(approved),
-          sandbox: approved.sandbox,
-          worktree: approved.worktree,
-          enable_board: approved.enableBoard,
-          engine: approved.engine,
-          model: approved.model || undefined,
-          reasoning_effort: approved.reasoningEffort || undefined,
-          require_critique: approved.requireCritique,
-          resume_local_thread_id: approved.resumeLocalThreadId,
-          developer_instructions: approved.developerInstructions,
-          wait_seconds: 0,
-        });
-        return snapshot({ session_id: approved.sessionId || session_id, scope: view, selected_job_id: job.jobId || selected_job_id });
-      } catch (err) {
-        const jobs = await store.jobs();
-        if (!jobs.some(j => j.workOrderId === approved.id)) {
-          await workOrders.revertUnlinkedDispatch(approved.id, "draft", `Dispatch failed: ${err.message}`);
-        }
-        throw err;
-      }
-    });
-  app("app_export_work_orders", { ...scope, work_order_ids: z.array(str).optional() },
-    "Export selected work orders as Markdown", async a => {
-      const view = a.scope || (a.session_id ? "session" : "all");
-      const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
-      let orders = await workOrders.list({ sessionId: sid, scope: view });
-      if (a.work_order_ids?.length) {
-        const wanted = new Set(a.work_order_ids);
-        orders = orders.filter(o => wanted.has(o.id));
-      }
-      const jobsById = new Map((await store.jobs()).map(j => [j.jobId, j]));
-      return { markdown: formatWorkOrdersMarkdown(orders, jobsById), count: orders.length, workOrderIds: orders.map(o => o.id) };
-    });
-  app("app_log_friction", {
-    ...scope,
-    selected_job_id: optional,
-    summary: str,
-    category: FRICTION_CATEGORY_ENUM.optional(),
-    severity: FRICTION_SEVERITY_ENUM.optional(),
-    phase: FRICTION_PHASE_ENUM.optional(),
-    detail: z.string().optional(),
-    suggestion: z.string().optional(),
-  }, "Record a manual friction log entry from the sidebar", async a => {
-    await friction.record({
-      source: "user",
-      category: a.category || "manual_note",
-      severity: a.severity || "medium",
-      phase: a.phase || "other",
-      summary: a.summary,
-      detail: a.detail,
-      suggestion: a.suggestion,
-      jobId: a.selected_job_id,
-      sessionId: a.session_id ? resolveSession(a.session_id) : undefined,
-    });
-    return snapshot({ session_id: a.session_id, scope: a.scope, selected_job_id: a.selected_job_id });
-  });
-  app("app_update_friction", {
-    ...scope,
-    selected_job_id: optional,
-    friction_id: str,
-    status: FRICTION_STATUS_ENUM.optional(),
-    severity: FRICTION_SEVERITY_ENUM.optional(),
-    resolutionNote: z.string().optional(),
-    suggestion: z.string().optional(),
-  }, "Update friction item status or resolution note from the sidebar", async a => {
-    const view = a.scope || (a.session_id ? "session" : "all");
-    const sid = view === "session" ? resolveSession(a.session_id) : undefined;
-    await friction.update(a.friction_id, {
-      status: a.status,
-      severity: a.severity,
-      resolutionNote: a.resolutionNote,
-      suggestion: a.suggestion,
-    }, { sessionId: sid });
-    return snapshot({ session_id: a.session_id, scope: view, selected_job_id: a.selected_job_id });
-  });
-  app("app_clear_friction", {
-    ...scope,
-    selected_job_id: optional,
-    mode: z.enum(["resolved", "all"]).optional(),
-  }, "Clear resolved/dismissed or all friction logs", async a => {
-    const view = a.scope || (a.session_id ? "session" : "all");
-    const sid = view === "session" ? resolveSession(a.session_id) : undefined;
-    await friction.clear({ mode: a.mode || "resolved", scope: view, sessionId: sid });
-    return snapshot({ session_id: a.session_id, scope: view, selected_job_id: a.selected_job_id });
-  });
-  app("app_export_friction", { ...scope, status: FRICTION_STATUS_ENUM.optional(), friction_ids: z.array(str).optional() },
-    "Export friction logs as a Markdown optimization report from the sidebar", a => exportFrictionReport(a));
+  registerAppTools(server);
   return server;
 }
 if (isMain(import.meta.url)) {
@@ -586,10 +277,7 @@ if (isMain(import.meta.url)) {
   const engine = new EngineManager(store, { workOrders, openTerminal, friction });
   const server = createCodexServer({ store, engine, workOrders, openTerminal, friction });
   const shutdown = async () => {
-    const entries = [...engine.live.values()];
-    for (const entry of entries) entry.controller.abort(new Error("Bridge transport closed"));
-    await Promise.allSettled(entries.map(entry => entry.done));
-    engine.app.stop();
+    await engine.dispose();
     await server.close();
   };
   process.stdin.once("end", () => shutdown().catch(e => console.error(e.message)));

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { SANDBOX_ENUM, TERMINAL_MODE_ENUM, TERMINAL_THREAD_ID } from "../shared/schemas.mjs";
 import { probe, resolveExecutable } from "./capabilities.mjs";
+import { ThreadLeaseStore, formatLeaseConflict } from "./thread-leases.mjs";
 
 const defaultWatchScript = fileURLToPath(new URL("../../scripts/watch-terminal.mjs", import.meta.url));
 const resumeFlags = z.object({ includeNonInteractive: z.boolean(), cd: z.boolean(), sandbox: z.boolean() });
@@ -15,6 +16,8 @@ export const TerminalSpecSchema = z.object({
   jobId: z.string().min(1).nullable(),
   whipCount: z.number().int().nonnegative().nullable(),
   threadId: TERMINAL_THREAD_ID.nullable(),
+  leaseId: z.string().min(1).nullable().optional(),
+  newSession: z.boolean().optional(),
   cwd: z.string().min(1),
   sandbox: SANDBOX_ENUM.nullable(),
   title: z.string(),
@@ -22,8 +25,8 @@ export const TerminalSpecSchema = z.object({
   dataDir: z.string().min(1),
   codex: z.object({ command: z.string().min(1), prefixArgs: z.array(z.string()), flags: resumeFlags }).nullable(),
   resumeError: z.string().optional(),
-}).refine(spec => spec.jobId ? spec.whipCount !== null : spec.threadId !== null && spec.mode === "tui-only",
-  "Expected a job round or a local thread in tui-only mode");
+}).refine(spec => spec.jobId ? spec.whipCount !== null : (spec.threadId !== null || spec.newSession === true) && spec.mode === "tui-only",
+  "Expected a job round, a local thread, or newSession in tui-only mode");
 
 export function cleanTerminalEnv(env = process.env) {
   const next = { ...env };
@@ -69,6 +72,13 @@ export function buildResumeArgs({ threadId, cwd, sandbox }, flags) {
   return args;
 }
 
+export function buildNewSessionArgs({ cwd, sandbox }, flags) {
+  const args = [];
+  if (cwd && flags.cd) args.push("--cd", cwd);
+  if (sandbox && flags.sandbox) args.push("--sandbox", SANDBOX_ENUM.parse(sandbox));
+  return args;
+}
+
 export async function resolveCodexExecutable(cap) {
   if (!cap?.found || !cap.path || cap.flags?.resume === false) {
     throw new Error("codex resume is unavailable. Check bridge_health.");
@@ -106,41 +116,69 @@ export function buildTerminalSpawnSpec(terminal, nodeExe, watchScript, specPath)
 }
 
 export async function launchJobTerminal({
-  dataDir, mode = "watch-then-tui", job, threadId, cwd,
+  dataDir, mode = "watch-then-tui", job, threadId, cwd, sandbox, newSession = false,
   env = process.env, platform = process.platform, probeImpl = probe, spawnImpl = spawn,
-  terminalInfo, watchScriptPath = defaultWatchScript,
+  terminalInfo, watchScriptPath = defaultWatchScript, threadLeases,
 } = {}) {
-  if (!job && !threadId) throw new Error("Provide a job or threadId to open in a standalone terminal");
+  if (!job && !threadId && !newSession) throw new Error("Provide a job or threadId (or newSession) to open in a standalone terminal");
   TERMINAL_MODE_ENUM.parse(mode);
-  if (!job && mode !== "tui-only") throw new Error("A local thread requires tui-only mode");
-  const targetThread = job ? job.threadId : threadId;
+  if (!job && mode !== "tui-only") throw new Error("A local thread or new session requires tui-only mode");
+  const targetThread = job ? job.threadId : (newSession ? null : threadId);
   if (targetThread != null) TERMINAL_THREAD_ID.parse(targetThread);
   const terminal = terminalInfo || discoverTerminal({ platform, env });
   if (!terminal) throw new Error(`No supported standalone terminal found on platform ${platform}`);
-  const targetCwd = path.resolve(job?.executionCwd || job?.cwd || cwd || process.cwd());
-  let codex = null, resumeError;
-  if (mode !== "log-only") {
-    // The watcher can still display the job results if interactive Codex
-    // is unavailable. A direct local resume has no log to display.
-    try {
-      const cap = await probeImpl("codex", { env, caller: "antigravity" });
-      codex = {
-        ...await resolveCodexExecutable(cap),
-        flags: {
-          includeNonInteractive: cap.flags?.["resume --include-non-interactive"] === true,
-          cd: cap.flags?.["resume --cd"] === true,
-          sandbox: cap.flags?.["resume --sandbox"] === true,
-        },
-      };
-    } catch (err) {
-      if (mode === "tui-only") throw err;
-      resumeError = err.message;
+  const targetCwd = path.resolve(cwd || job?.executionCwd || job?.cwd || process.cwd());
+  const targetSandbox = sandbox ?? job?.sandbox ?? null;
+  const leases = threadLeases || new ThreadLeaseStore(dataDir);
+  let reservedLeaseId = null;
+
+  if (targetThread && mode !== "log-only") {
+    if (!job || job.status !== "running") {
+      // Reserve thread immediately so rapid double-clicks or parallel dispatches cannot double-occupy it.
+      const lease = await leases.acquire({
+        threadId: targetThread,
+        kind: "terminal_tui",
+        ownerPid: process.pid,
+        cwd: targetCwd,
+        label: String(job?.title || targetThread).slice(0, 120),
+        pendingTtlMs: 15_000,
+      });
+      reservedLeaseId = lease.leaseId;
+    } else {
+      const conflict = await leases.findConflict(targetThread, { excludeJobId: job.jobId });
+      if (conflict) throw new Error(formatLeaseConflict(conflict));
     }
   }
+
+  let codex = null, resumeError;
+  try {
+    if (mode !== "log-only") {
+      try {
+        const cap = await probeImpl("codex", { env, caller: "antigravity" });
+        codex = {
+          ...await resolveCodexExecutable(cap),
+          flags: {
+            includeNonInteractive: cap.flags?.["resume --include-non-interactive"] === true,
+            cd: (newSession ? cap.flags?.["--cd"] : cap.flags?.["resume --cd"]) === true,
+            sandbox: (newSession ? cap.flags?.["--sandbox"] : cap.flags?.["resume --sandbox"]) === true,
+          },
+        };
+      } catch (err) {
+        if (mode === "tui-only") throw err;
+        resumeError = err.message;
+      }
+    }
+  } catch (err) {
+    if (reservedLeaseId) await leases.release({ leaseId: reservedLeaseId }).catch(() => {});
+    throw err;
+  }
+
   const spec = TerminalSpecSchema.parse({
     jobId: job?.jobId ?? null, whipCount: job?.whipCount ?? null,
-    threadId: targetThread ?? null, cwd: targetCwd, sandbox: job?.sandbox ?? null,
-    title: String(job?.title || targetThread || job?.jobId).slice(0, 100),
+    threadId: targetThread ?? null, leaseId: reservedLeaseId,
+    ...(newSession && { newSession: true }),
+    cwd: targetCwd, sandbox: targetSandbox,
+    title: String(job?.title || targetThread || (newSession ? `New Codex · ${path.basename(targetCwd)}` : job?.jobId)).slice(0, 100),
     mode, dataDir: path.resolve(dataDir), codex, resumeError,
   });
   const tmpDir = path.join(spec.dataDir, "tmp");
@@ -148,7 +186,11 @@ export async function launchJobTerminal({
   const specPath = path.join(tmpDir, `term-${randomUUID()}.json`);
   await fs.writeFile(specPath, JSON.stringify(spec), { flag: "wx", mode: 0o600 });
 
-  const cleanup = () => fs.rm(specPath, { force: true }).catch(() => {});
+  const cleanup = () =>
+    Promise.all([
+      fs.rm(specPath, { force: true }).catch(() => {}),
+      reservedLeaseId ? leases.release({ leaseId: reservedLeaseId }).catch(() => {}) : null,
+    ]);
   try {
     const { command, args, terminalKind } = buildTerminalSpawnSpec(terminal, process.execPath, watchScriptPath, specPath);
     const child = spawnImpl(command, args, {

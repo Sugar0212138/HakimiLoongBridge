@@ -1,6 +1,6 @@
 # agy-codex-bridge
 
-双向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 协同插件：内置 **shadcn/ui** 侧边栏监控面板、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
+双向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 协同插件：内置 **shadcn/ui** 侧边栏监控面板与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
 
 > **独立部署说明**：本插件仓库位于 `D:\agy-codex-bridge`，运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认 `D:\agy-codex-bridge-data`），**不会往你当前打开的业务工作区写入桥接运行文件**。
 
@@ -60,6 +60,19 @@ codex mcp list
 ```
 
 如需脱离 Antigravity 宿主单独调试 UI 样式与交互，可直接在浏览器打开 `D:\agy-codex-bridge\dist\monitor.html`（自动进入独立 Preview 模式，操作由 `MOCK_SNAPSHOT` 模拟）。
+
+### 2.4 启动桌面可自由拖拽悬浮窗（Electron HUD，适配纯 CLI 场景）
+
+```powershell
+cd D:\agy-codex-bridge
+npm.cmd run desktop
+```
+
+- **自由拖拽与置顶**：无边框圆角窗体，按住顶栏（或折叠后的迷你胶囊）即可在桌面任意拖动，支持一键 **置顶（Pin）**。
+- **迷你悬浮条 / 完整面板切换**：点 **悬浮条** 折叠为紧凑状态胶囊（显示运行状态、待审工单数、实时 Token 消耗），点 **展开** 或点击待审徽章回到完整 7 页签监控面板；展开尺寸与胶囊坐标分别持久化在 `${DATA_DIR}/desktop-window.json`（多屏/拔屏自动夹紧）。
+- **系统托盘常驻**：点关闭/「—」隐藏到 Windows 系统托盘，左键托盘图标随时唤出，右键菜单提供显示/隐藏、折叠切换、置顶、直达待审工单与安全退出。
+- **Token 消耗统计**：自动采集 `app-server`（`thread/tokenUsage/updated`）、`exec --json`（`turn.completed.usage`）、`~/.codex` rollout（`token_count` / `token_usage_record`）与反向 `agy` 调用的真实 Token 明细（Input / Cached 命中率 / Output / Reasoning / 上下文窗口占用条），汇总在顶栏 Token 抽屉、迷你胶囊、任务卡片、本地历史详情与工单导出 Markdown 中。
+- **安全与打包隔离**：`electron` 仅位于 `devDependencies`（`install:plugin --copy` 仍保持无 Electron 轻量安装）；主进程仅通过私有 `node.exe` worker 与 `bridge-app://` 协议 + CSP 哈希 + 22 个 `app_*` 白名单通信，不开放本地 HTTP 端口。
 
 ---
 
