@@ -30,6 +30,9 @@ Studio 和 Classic 已能切换 Goal 或直接发送 `/goal`。一旦用主输�
 - `node --test tests/backend/task-workflows.test.mjs tests/backend/skill-index.test.mjs tests/contract/help.test.mjs tests/contract/studio-first-snapshot.test.mjs tests/contract/goal-planner.test.mjs tests/backend/task-context.test.mjs` 通过 39 项，含项目禁用、无派单、无隐式带入会话、过期草稿、重复点击、延迟答复及原生长目标解析。
 - 隔离的无界面 Chrome 加载构建产物，模拟桌面接口和模型答复。最初缓存浏览器未能启动，改用已安装的 Chrome。Classic 工单选择器修正后，两种界面各自的主控新建、主控续聊、Codex 新建和 Codex 续聊共 8 个入口均通过。检查了 1220 与 420 像素宽度、仅发一次临时提问、填入后未发送及暂缓答复不填命令。
 - 记录生成器已创建正文，但没有匹配索引的混合换行。保留原有换行，单独补上索引。
+- 本机仓库用 Node.js 24.14.1 执行 `npm.cmd run build:ui`，产物与上述浏览器验证所用版本的 SHA-256 相同。取一条 248 字符的中文草稿，经过建议提取、填入命令、前端解析、Codex 包装与原生目标解析，正文逐字一致，没有发送。分别以本轮工作区基线和 HEAD 检查开发记录，均无问题。变更的空白检查通过。
+- 两次默认并发的 `npm.cmd test` 分别通过 386/387。第一轮 `friction-store.test.mjs` 的同步超时计数为 2，预期 1。第二轮 `job-service.test.mjs` 的提交耗时为 459 ms，预期小于 350 ms。两例各自单独复测都通过。保持原断言和实现，执行 `node --test --test-concurrency=3 tests/backend/*.test.mjs tests/contract/*.test.mjs`，387 项全部通过，无跳过。仅凭这些结果无法确定计时差异的根因。
+- 提交后核对了 15 个文件的内容及 `git diff --check c394814^ c394814`。并行开发加入其他测试文件后，在原仓库再次运行默认并发的 `npm.cmd test`，391 项通过，0 失败、0 跳过。新增的其他测试不属于本功能。
 
 ## 7. 限制与风险
 
@@ -37,6 +40,6 @@ Studio 和 Classic 已能切换 Goal 或直接发送 `/goal`。一旦用主输�
 
 ## 8. Git 提交与可复现实验
 
-未提交，创建记录时的 Git 基线为 b145c9c5614e80d8bd81c9d4f5dcddc91559b67b。
+创建记录时的 Git 基线为 b145c9c5614e80d8bd81c9d4f5dcddc91559b67b。并行工作先提交了前序改动，再由提交 c394814123d8a3500e0fed49e119812492ff9b01 收录本功能的 15 个文件，父提交为 2b334c426a618a037dca3e28b6e39d138e188ac6。使用 `git diff c394814^ c394814` 可单独核对本次实现。本文的全量复测结果在该提交之后补记。
 
 在隔离演示项目输入「判断算法选择是否值得做」，点「拟目标」，选择「增强贡献」，限定仅用已有数据。展开预览，应展示资源限制且没有模型请求。模拟支线返回依据和一行 `/goal`，采用后应只改变原输入框，目标状态与工单数量不变。将答复换成暂缓理由，或在拟定后变更目录，均应保留原输入。再到工作流库检索 `ARIS`，应能看到三个阶段及对应的可选指导。
