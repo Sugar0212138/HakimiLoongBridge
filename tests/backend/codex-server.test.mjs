@@ -15,7 +15,7 @@ const agents = ["open_bridge_monitor","codex_dispatch","codex_list_work_orders",
   "codex_whip","codex_status","codex_trace","codex_abort","codex_worktree_cleanup",
   "codex_list_local_sessions","codex_read_local_session","codex_queue_message","bridge_health",
   "codex_log_friction","codex_list_friction","codex_export_friction","board_read","board_post","board_pin","board_clear"];
-const apps = ["app_get_snapshot","app_update_settings","app_control_engine","app_abort_job","app_delete_job","app_clear_history",
+const apps = ["app_get_snapshot","app_project_relay","app_update_settings","app_control_engine","app_abort_job","app_delete_job","app_clear_history",
   "app_board_post","app_board_pin","app_board_unpin","app_board_clear","app_list_local_sessions","app_read_local_session",
   "app_list_reverse_logs","app_run_health_check","app_open_terminal","app_dispatch_task","app_reply_work_order",
   "app_overseer_send","app_overseer_abort","app_overseer_delete","app_update_work_order","app_approve_work_order",
@@ -50,6 +50,23 @@ test("MCP lists the contract tool names, resource metadata and two host entrypoi
   await fs.mkdir(path.join(dir,"dist")); await fs.writeFile(path.join(dir,"dist","monitor.html"),"<html>actual bundle</html>");
   assert.match((await client.readResource({ uri: APP_URI })).contents[0].text, /actual bundle/);
 });
+test("AGY project takeover can query status but cannot dispatch or resume a job through MCP", async t => {
+  const {client, call, store} = await connection(t, options =>
+    createCodexServer({...options, env: {...options.env, AGY_BRIDGE_RELAY_QUERY: "1"}}));
+  const {jobs} = await call("codex_status");
+  assert.deepEqual(jobs, []);
+  for (const [name, args] of [
+    ["codex_dispatch", {session_id:"receiver", prompt:"test"}],
+    ["codex_whip", {session_id:"receiver", prompt:"test", job_id:"original"}],
+  ]) {
+    const result = await client.callTool({name, arguments:args});
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /接手/);
+  }
+  assert.deepEqual(await store.jobs(), []);
+  assert.equal((await call("codex_list_work_orders")).workOrders.length, 0);
+});
+
 test("schema-validated snapshots reflect dispatch, whips, session isolation, board edits and history controls", async t => {
   const { client, call } = await connection(t);
   const snap = async (name, args) => {

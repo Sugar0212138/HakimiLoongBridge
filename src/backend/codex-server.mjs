@@ -20,6 +20,10 @@ import { collect } from "./capabilities.mjs";
 import { WorkOrderStore, composeDispatchedPrompt, formatWorkOrdersMarkdown } from "./work-orders.mjs";
 import { FrictionStore, summarizeFriction } from "./friction-store.mjs";
 import { launchJobTerminal } from "./terminal-launcher.mjs";
+import { JobService } from "./job-service.mjs";
+import { DaemonClient } from "./job-daemon.mjs";
+import { longWaitSeconds } from "../shared/long-task.mjs";
+import { assertActiveController } from "./controller-gate.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const monitorMeta = { ui: { resourceUri: APP_URI }, "com.google.antigravity/ui": { entrypoints: [
@@ -35,10 +39,11 @@ const turn = { prompt: str, sandbox: SANDBOX_ENUM.optional(), model: optional, r
 const localList = { query: z.string().optional(), cwd_contains: z.string().optional(), limit: integer(1, 200) };
 const localDetail = { thread_id: str, tail_turns: integer(1, 500), include_tools: z.boolean().optional() };
 function scoped(jobs, id, view) { return view === "all" ? jobs : jobs.filter(j => j.sessionId === id); }
-function waitCommand(store, job, cursor) {
+export function waitCommand(store, job, cursor) {
   const argv = [process.execPath, fileURLToPath(new URL("../../scripts/wait-job.mjs", import.meta.url)),
     "--data-dir", store.dir, "--job", job.jobId, "--whip-count", String(job.whipCount)];
   if (job.sessionId) argv.push("--session-id", job.sessionId, "--board-since", String(cursor));
+  if (job.longTask) argv.push("--timeout-seconds", String(longWaitSeconds(job.longTask.policy)));
   const windows = process.platform === "win32";
   const quote = s => "'" + s.replaceAll("'", windows ? "''" : "'\\''") + "'";
   return (windows ? "& " : "") + argv.map(quote).join(" ");
@@ -48,6 +53,12 @@ export function createCodexServer(options = {}) {
   const store = options.store || new Storage(), boards = new BoardStore(store.dir);
   const workOrders = options.workOrders || new WorkOrderStore(store.dir);
   const friction = options.friction || new FrictionStore(store.dir);
+  const jobService = options.jobService || new JobService(store.dir, { autoStart: false, store });
+  const resolveDaemon = async () => {
+    if (options.daemonClient) return options.daemonClient;
+    if (options.useDaemon) return DaemonClient.connect(store.dir);
+    return null;
+  };
   const openTerminal = options.openTerminal || ((opts) => launchJobTerminal({ ...opts, env: options.env, probeImpl: options.probe }));
   const engine = options.engine || new EngineManager(store, { ...options, workOrders, openTerminal, friction });
   const server = new McpServer({ name: "codex-bridge", version: "0.2.2" });
@@ -75,7 +86,7 @@ export function createCodexServer(options = {}) {
     a => snapshot({ ...a, selected_job_id: a.job_id }), monitorMeta);
   const runTurn = async (a, method) => {
     const cursor = a.session_id ? (await boards.read(a.session_id)).seq : 0;
-    const job = await engine[method](a);
+    const job = await engine[method]({...a,fromAgy:true});
     return job.status === "running" ? { ...job, waitCommand: waitCommand(store, job, cursor) } : job;
   };
   add("codex_dispatch", { ...turn, ...session, title: optional, agent_name: AGENT_NAME_SCHEMA.optional(), cwd: optional,
@@ -85,6 +96,12 @@ export function createCodexServer(options = {}) {
     verification: z.array(z.string()).optional(), draft_only: z.boolean().optional() },
     "Start a tracked Codex turn (or create a draft Work Order awaiting user approval for writable tasks)",
     async a => {
+      // Entrypoint B gate: checked BEFORE WorkOrder creation and BEFORE daemon vs EngineManager branching.
+      // Determined strictly by this AGY stdio entrypoint ("agy"), never trusting request payload.
+      if ((options.env || process.env).AGY_BRIDGE_RELAY_QUERY === "1") throw Error("本轮为项目接手查询，请按原 job_id 使用 codex_status");
+      await assertActiveController(store, "agy");
+      if (a.resume_local_thread_id && (await store.jobs()).some(j=>j.changeRequest && j.threadId===a.resume_local_thread_id))
+        throw Error("此会话属于已批准的网页修改申请，查得到，但不能接管");
       const settings = await store.settings();
       const requestedSandbox = a.sandbox || settings.sandbox;
       const isWritable = requestedSandbox !== "read-only";
@@ -121,6 +138,41 @@ export function createCodexServer(options = {}) {
         };
       }
       try {
+        const daemon = await resolveDaemon();
+        const shouldUseDaemon =
+          Boolean(daemon) &&
+          (a.engine !== "app-server") &&
+          (effectiveGrant.sandbox === "read-only" || a.worktree === false);
+        if (shouldUseDaemon) {
+          const waitSeconds = Math.min(a.wait_seconds ?? settings.maxWaitSeconds, settings.maxWaitSeconds);
+          const sessionKey = a.session_id ? resolveSession(a.session_id) : undefined;
+          const cursor = sessionKey ? (await boards.read(sessionKey)).seq : 0;
+          const submitted = await daemon.submitJob({
+            source: "agy",
+            callerId: sessionKey ? `agy:${sessionKey}` : "agy-local",
+            cwd: a.cwd || process.cwd(),
+            sandbox: effectiveGrant.sandbox,
+            model: a.model ?? settings.model,
+            reasoningEffort: a.reasoning_effort || settings.reasoningEffort,
+            resumeSessionId: a.resume_local_thread_id,
+            goal: wo.goal,
+            constraints: wo.constraints,
+            acceptanceCriteria: wo.verification,
+            prompt: composeDispatchedPrompt(wo),
+            title: wo.title,
+            sessionId: sessionKey,
+            workOrderId: wo.id,
+            requireCritique: a.require_critique ?? true,
+            defaultWait:a.wait_seconds===undefined,
+            waitMs: waitSeconds * 1000,
+          });
+          const agyJob = JobDetailSchema.parse(submitted.agyJob);
+          try { await workOrders.syncFromJob(agyJob); } catch { /* non-fatal */ }
+          if (agyJob.status === "running") {
+            return { ...agyJob, waitCommand: waitCommand(store, agyJob, cursor) };
+          }
+          return agyJob;
+        }
         return await runTurn({
           ...a,
           sandbox: effectiveGrant.sandbox,
@@ -129,7 +181,8 @@ export function createCodexServer(options = {}) {
         }, "dispatch");
       } catch (err) {
         const jobs = await store.jobs();
-        if (!jobs.some(j => j.workOrderId === wo.id)) {
+        const svcJobs = await jobService.readJobs().catch(() => []);
+        if (!jobs.some(j => j.workOrderId === wo.id) && !svcJobs.some(j => j.workOrderId === wo.id)) {
           await workOrders.revertUnlinkedDispatch(wo.id, "cancelled", `Dispatch failed: ${err.message}`);
         }
         throw err;
@@ -176,6 +229,44 @@ export function createCodexServer(options = {}) {
     return { markdown: formatWorkOrdersMarkdown(orders, jobsById), count: orders.length, workOrderIds: orders.map(o => o.id) };
   });
   add("codex_whip", { ...turn, ...bound, job_id: str }, "Resume a tracked job for another turn", async a => {
+    if ((options.env || process.env).AGY_BRIDGE_RELAY_QUERY === "1") throw Error("项目接手轮只查询原任务");
+    const svcJob = await jobService.getJob(a.job_id).catch(() => null);
+    if (svcJob) {
+      if (svcJob.controller !== "agy") {
+        throw new Error(
+          `Job ${a.job_id} is controlled by ${svcJob.controller} (read-only from agy: 查得到，但不能接管). Explicit local handoff is required before modifying or resuming.`
+        );
+      }
+      await assertActiveController(store,"agy");
+      const daemon = await resolveDaemon();
+      if (daemon) {
+        const settings = await store.settings();
+        if (settings.workOrderMode !== "auto" && a.sandbox && a.sandbox !== "read-only" && svcJob.sandbox === "read-only") {
+          throw new Error("Escalating a read-only job to writable requires user Work Order approval; create a writable codex_dispatch instead");
+        }
+        if (!svcJob.codexSessionId) throw new Error("No resumable thread");
+        const waitSeconds = Math.min(a.wait_seconds ?? settings.maxWaitSeconds, settings.maxWaitSeconds);
+        const cursor = (await boards.read(a.session_id)).seq;
+        const submitted = await daemon.submitJob({
+          source: "agy",
+          callerId: `agy:${resolveSession(a.session_id)}`,
+          cwd: svcJob.cwd,
+          sandbox: enforceSandbox(a.sandbox ?? svcJob.sandbox, settings.sandbox).sandbox,
+          model: a.model ?? svcJob.model,
+          reasoningEffort: a.reasoning_effort || svcJob.reasoningEffort,
+          resumeSessionId: svcJob.codexSessionId,
+          goal: a.prompt.slice(0, 400),
+          prompt: a.prompt,
+          title: svcJob.title,
+          sessionId: resolveSession(a.session_id),
+          workOrderId: svcJob.workOrderId,
+          defaultWait:a.wait_seconds===undefined,
+          waitMs: waitSeconds * 1000,
+        });
+        const job = JobDetailSchema.parse(submitted.agyJob);
+        return job.status === "running" ? { ...job, waitCommand: waitCommand(store, job, cursor) } : job;
+      }
+    }
     const settings = await store.settings();
     if (settings.workOrderMode !== "auto" && a.sandbox && a.sandbox !== "read-only") {
       const existing = findJob(await store.jobs(), a.job_id, resolveSession(a.session_id));
@@ -183,20 +274,58 @@ export function createCodexServer(options = {}) {
         throw new Error("Escalating a read-only job to writable requires user Work Order approval; create a writable codex_dispatch instead");
       }
     }
+    await assertActiveController(store,"agy");
     return runTurn(a, "whip");
   });
   add("codex_status", { ...scope, job_id: optional }, "Read job status and final response", async a => {
     const jobs = await store.jobs();
-    if (a.job_id) return JobDetailSchema.parse(findJob(jobs, a.job_id, a.session_id));
-    return { jobs: scoped(jobs, a.session_id, a.scope || (a.session_id ? "session" : "all")).map(j => JobSummarySchema.parse(j)) };
+    const sid = a.session_id !== undefined ? resolveSession(a.session_id) : undefined;
+    if (a.job_id) {
+      const legacy = jobs.find(j => j.jobId === a.job_id && (sid === undefined || j.sessionId === sid));
+      if (legacy) return JobDetailSchema.parse(legacy);
+      const shared = await jobService.getJobForAgy(a.job_id, sid);
+      if (shared) return shared;
+      throw new Error("Job not found for this session");
+    }
+    const view = a.scope || (sid ? "session" : "all");
+    const legacyList = scoped(jobs, sid, view).map(j => JobSummarySchema.parse(j));
+    const seen = new Set(legacyList.map(j => j.jobId));
+    const sharedList = (await jobService.listJobsForAgy({ sessionId: sid, scope: view }))
+      .filter(j => !seen.has(j.jobId))
+      .map(j => JobSummarySchema.parse(j));
+    return { jobs: [...legacyList, ...sharedList] };
   });
   add("codex_trace", { ...target, types: z.array(JobEventSchema.shape.type).optional(), offset: integer(0, 1e9), limit: integer(1, 250) },
     "Read filtered job events", async a => {
-      const j = findJob(await store.jobs(), a.job_id, a.session_id);
+      const sid = a.session_id !== undefined ? resolveSession(a.session_id) : undefined;
+      const jobs = await store.jobs();
+      let j = jobs.find(item => item.jobId === a.job_id && (sid === undefined || item.sessionId === sid));
+      if (!j) j = await jobService.getJobForAgy(a.job_id, sid);
+      if (!j) throw new Error("Job not found for this session");
       const events = j.events.filter(e => !a.types || a.types.includes(e.type)), start = a.offset || 0;
       return { events: events.slice(start, start + (a.limit || 50)), total: events.length };
     });
-  add("codex_abort", { ...target, reason: optional }, "Interrupt an active job", a => engine.abort(a.job_id, a.session_id, a.reason));
+  add("codex_abort", { ...target, reason: optional }, "Interrupt an active job", async a => {
+    if ((options.env || process.env).AGY_BRIDGE_RELAY_QUERY === "1") throw Error("项目接手轮只查询原任务");
+    const svcJob = await jobService.getJob(a.job_id).catch(() => null);
+    if (svcJob) {
+      if (svcJob.controller !== "agy") {
+        throw new Error(
+          `Job ${a.job_id} is controlled by ${svcJob.controller} (read-only from agy: 查得到，但不能接管). Explicit local handoff is required before aborting.`
+        );
+      }
+      const daemon = await resolveDaemon();
+      if (daemon) {
+        const res = await daemon.cancelJob({ jobId: a.job_id, actorController: "agy", reason: a.reason });
+        return JobDetailSchema.parse(res.agyJob);
+      }
+      const res = await jobService.cancelJob(a.job_id, { actorController: "agy", reason: a.reason });
+      return jobService.toAgyJobDetail(res.job);
+    }
+    if ((await store.jobs()).some(j=>j.jobId===a.job_id && j.changeRequest))
+      throw Error("此任务由 Gemini 网页申请，查得到，但不能接管。请在本机核对并中止");
+    return engine.abort(a.job_id, a.session_id, a.reason);
+  });
   add("codex_worktree_cleanup", { ...target, force: z.boolean().optional() }, "Remove a finished job's managed Git worktree", a =>
     store.mutateJobs(async jobs => {
       const j = findJob(jobs, a.job_id, a.session_id);
@@ -275,7 +404,7 @@ if (isMain(import.meta.url)) {
   const friction = new FrictionStore(store.dir);
   const openTerminal = launchJobTerminal;
   const engine = new EngineManager(store, { workOrders, openTerminal, friction });
-  const server = createCodexServer({ store, engine, workOrders, openTerminal, friction });
+  const server = createCodexServer({ store, engine, workOrders, openTerminal, friction, useDaemon: true });
   const shutdown = async () => {
     await engine.dispose();
     await server.close();

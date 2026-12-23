@@ -17,6 +17,7 @@ const MAX_OVERSEER_THREADS = 60;
 const MAX_STEPS_PER_TURN = 30;
 const OVERSEER_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
+const MODEL_DISCOVERY_TIMEOUT_MS = 20_000;
 const QUOTA_CACHE_TTL_MS = 3 * 60 * 1000;
 const CONVERSATIONS_CACHE_TTL_MS = 60 * 1000;
 
@@ -157,6 +158,7 @@ function buildOverseerPrompt(thread, rawPrompt, isFirstConversationTurn) {
     `- 当前工作目录：${thread.cwd}`,
     `- 如需派发或协同 Codex（评审/改代码/跑测试），请使用 agy-codex-bridge 的 codex_dispatch / codex_whip / codex_status / codex_trace / board_* 工具，并务必传入 session_id="${thread.sessionId}"，这样生成的工单（WO-xxx）会自动关联在当前主控对话中。`,
     "- 请勿调用 open_bridge_monitor（用户已在 Bridge 桌面浮窗中）。",
+    "- 长任务可设 wait_seconds=0。收到 job_id 后可用返回的 waitCommand 在本地等待一次。等待超时由 Bridge 接收原任务回执，不要轮询模型、查询额度或重复派单。",
     "- 若可写工单在审批模式下生成草稿，请明确写出工单号（WO-xxx），提示用户在下方一键审核放行。",
     "- 若新提问明显跑题或对话过长宜另开，在回复末另起一行附 `[SUGGEST_NEW_THREAD: 标题 | 原因]`（其余情况勿输出）。",
     "",
@@ -186,8 +188,8 @@ export class OverseerManager {
     this.options = options;
     this.live = new Map();
     this.btwChildren = new Set();
-    this.modelsCache = { models: [], fetchedAt: 0, proxyUrl: null, inFlight: null, child: null, timer: null };
-    this.quotaCache = { windows: [], fetchedAt: 0, proxyUrl: null, inFlight: null, child: null, timer: null };
+    this.modelsCache = { models: [], fetchedAt: 0, retryAfter: 0, proxyUrl: null, inFlight: null, child: null, timer: null };
+    this.quotaCache = { windows: [], fetchedAt: 0, retryAfter: 0, proxyUrl: null, inFlight: null, child: null, timer: null };
     this.conversationsCache = { items: [], fetchedAt: 0, inFlight: null, child: null, timer: null };
   }
 
@@ -197,7 +199,8 @@ export class OverseerManager {
       !this.modelsCache.fetchedAt ||
       this.modelsCache.proxyUrl !== cleanProxy ||
       Date.now() - this.modelsCache.fetchedAt > MODEL_CACHE_TTL_MS;
-    if (allowProbe && stale && !this.modelsCache.inFlight) {
+    if (allowProbe && stale && !this.modelsCache.inFlight &&
+        (this.modelsCache.proxyUrl !== cleanProxy || Date.now() >= this.modelsCache.retryAfter)) {
       this.refreshModels({ proxyUrl: cleanProxy }).catch(() => {});
     }
     return this.modelsCache.models;
@@ -205,75 +208,71 @@ export class OverseerManager {
 
   async refreshModels({ proxyUrl = "" } = {}) {
     const cleanProxy = String(proxyUrl || "").trim();
-    if (this.modelsCache.inFlight && this.modelsCache.proxyUrl === cleanProxy) {
-      return this.modelsCache.inFlight;
+    const cache = this.modelsCache;
+    if (cache.inFlight) {
+      if (cache.proxyUrl === cleanProxy) return cache.inFlight;
+      await cache.inFlight.catch(() => {});
+      return this.refreshModels({proxyUrl:cleanProxy});
     }
-    this.modelsCache.proxyUrl = cleanProxy;
-    const task = (async () => {
-      try {
-        if (typeof this.options.listModels === "function") {
-          const list = await this.options.listModels({ proxyUrl: cleanProxy });
-          if (Array.isArray(list) && list.length) {
-            this.modelsCache.models = list;
-            this.modelsCache.fetchedAt = Date.now();
-          }
-          return this.modelsCache.models;
-        }
-        const env = this.options.env || process.env;
-        const hop = parseHopDepth(env[HOP_ENV_VAR]);
-        if (!hop.ok || hop.depth > 0) return this.modelsCache.models;
-        const cap = await (this.options.probe || probe)("agy", { env, caller: "antigravity" });
-        if (!cap.found) return this.modelsCache.models;
-        const modelEnv = applyProxyEnv({ ...env, [HOP_ENV_VAR]: "0" }, cleanProxy);
-        delete modelEnv[BRIDGE_CALLER_ENV_VAR];
-        const child = await (this.options.spawnAgy || defaultSpawnAgy)(cap, ["models"], {
-          cwd: this.dir,
-          env: modelEnv,
-        });
-        this.modelsCache.child = child;
-        const stdout = await new Promise((resolve, reject) => {
-          let out = "";
-          const timer = setTimeout(() => {
-            killTree(child);
-            reject(new Error("agy models timed out"));
-          }, 8000);
-          timer.unref?.();
-          this.modelsCache.timer = timer;
-          child.stdout?.setEncoding("utf8");
-          child.stdout?.on("data", (chunk) => {
-            if (out.length < 128_000) out += chunk;
-          });
-          child.once("error", (err) => {
-            clearTimeout(timer);
-            reject(err);
-          });
-          child.once("close", (code) => {
-            clearTimeout(timer);
-            if (code === 0) resolve(out);
-            else reject(new Error(`agy models exited ${code}`));
-          });
-          child.stdin?.end();
-        });
-        const parsed = parseAgyModelsOutput(stdout);
-        if (parsed.length) {
-          this.modelsCache.models = parsed;
-          this.modelsCache.fetchedAt = Date.now();
-        }
-      } catch {
-        // Non-fatal: keep previous cached models (if any) and retry after short backoff.
-        this.modelsCache.fetchedAt = Date.now() - MODEL_CACHE_TTL_MS + 30_000;
-      } finally {
-        this.modelsCache.child = null;
-        if (this.modelsCache.timer) {
-          clearTimeout(this.modelsCache.timer);
-          this.modelsCache.timer = null;
-        }
-        this.modelsCache.inFlight = null;
-      }
-      return this.modelsCache.models;
-    })();
-    this.modelsCache.inFlight = task;
-    return task;
+    cache.proxyUrl = cleanProxy;
+    cache.inFlight = this.readModels(cleanProxy).then(list => {
+      if (!Array.isArray(list) || !list.length) throw Error("Empty model list");
+      cache.models = list;
+      cache.fetchedAt = Date.now();
+      cache.retryAfter = 0;
+      return list;
+    }).catch(() => {
+      cache.retryAfter = Date.now() + 30_000;
+      cache.fetchedAt = 0;
+      throw Error("无法刷新 AGY 模型，已保留原列表。请检查登录和代理，或在终端运行 agy models。");
+    }).finally(() => {
+      cache.child = null;
+      clearTimeout(cache.timer);
+      cache.timer = null;
+      cache.inFlight = null;
+    });
+    return cache.inFlight;
+  }
+
+  async readModels(cleanProxy) {
+    if (typeof this.options.listModels === "function") return this.options.listModels({ proxyUrl: cleanProxy });
+    const env = this.options.env || process.env;
+    const hop = parseHopDepth(env[HOP_ENV_VAR]);
+    if (!hop.ok || hop.depth > 0) return [];
+    const cap = await (this.options.probe || probe)("agy", { env, caller: "antigravity" });
+    if (!cap.found) return [];
+    const modelEnv = applyProxyEnv({ ...env, [HOP_ENV_VAR]: "0" }, cleanProxy);
+    delete modelEnv[BRIDGE_CALLER_ENV_VAR];
+    const child = await (this.options.spawnAgy || defaultSpawnAgy)(cap, ["models"], {
+      cwd: this.dir,
+      env: modelEnv,
+    });
+    this.modelsCache.child = child;
+    child.stderr?.resume();
+    const stdout = await new Promise((resolve, reject) => {
+      let out = "";
+      const timer = setTimeout(() => {
+        killTree(child);
+        reject(new Error("agy models timed out"));
+      }, MODEL_DISCOVERY_TIMEOUT_MS);
+      timer.unref?.();
+      this.modelsCache.timer = timer;
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        if (out.length < 128_000) out += chunk;
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve(out);
+        else reject(new Error(`agy models exited ${code}`));
+      });
+      child.stdin?.end();
+    });
+    return parseAgyModelsOutput(stdout);
   }
 
   getCachedQuota({ proxyUrl = "", allowProbe = false } = {}) {
@@ -282,7 +281,7 @@ export class OverseerManager {
       !this.quotaCache.fetchedAt ||
       this.quotaCache.proxyUrl !== cleanProxy ||
       Date.now() - this.quotaCache.fetchedAt > QUOTA_CACHE_TTL_MS;
-    if (allowProbe && stale && !this.quotaCache.inFlight) {
+    if (allowProbe && stale && !this.quotaCache.inFlight && Date.now()>=this.quotaCache.retryAfter) {
       this.refreshQuota({ proxyUrl: cleanProxy }).catch(() => {});
     }
     return {
@@ -293,11 +292,14 @@ export class OverseerManager {
 
   async refreshQuota({ proxyUrl = "" } = {}) {
     const cleanProxy = String(proxyUrl || "").trim();
-    if (this.quotaCache.inFlight && this.quotaCache.proxyUrl === cleanProxy) {
+    if (this.quotaCache.inFlight) {
       return this.quotaCache.inFlight;
     }
     this.quotaCache.proxyUrl = cleanProxy;
-    const task = (async () => {
+    // Store the in-flight promise before any synchronous failure or early
+    // return. Only successful observations can change the sample timestamp.
+    const task = Promise.resolve().then(async () => {
+      const previous=this.quotaCache.fetchedAt;
       try {
         if (typeof this.options.fetchUsage === "function") {
           const raw = await this.options.fetchUsage({ proxyUrl: cleanProxy });
@@ -305,8 +307,6 @@ export class OverseerManager {
           if (parsed.length) {
             this.quotaCache.windows = parsed;
             this.quotaCache.fetchedAt = Date.now();
-          } else {
-            this.quotaCache.fetchedAt = Date.now() - QUOTA_CACHE_TTL_MS + 45_000;
           }
           return this.quotaCache.windows;
         }
@@ -349,13 +349,11 @@ export class OverseerManager {
         if (parsed.length) {
           this.quotaCache.windows = parsed;
           this.quotaCache.fetchedAt = Date.now();
-        } else {
-          this.quotaCache.fetchedAt = Date.now() - QUOTA_CACHE_TTL_MS + 45_000;
         }
       } catch {
-        // Non-fatal: keep previous cached quota and retry after short backoff.
-        this.quotaCache.fetchedAt = Date.now() - QUOTA_CACHE_TTL_MS + 45_000;
+        // Failed queries leave the previous sample and its original date intact.
       } finally {
+        this.quotaCache.retryAfter=this.quotaCache.fetchedAt===previous ? Date.now()+45_000 : 0;
         this.quotaCache.child = null;
         if (this.quotaCache.timer) {
           clearTimeout(this.quotaCache.timer);
@@ -364,7 +362,7 @@ export class OverseerManager {
         this.quotaCache.inFlight = null;
       }
       return this.quotaCache.windows;
-    })();
+    });
     this.quotaCache.inFlight = task;
     return task;
   }
@@ -518,9 +516,15 @@ export class OverseerManager {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId)) {
       return { ok: false, reason: "invalid_conversation_id" };
     }
+    if ((await this.list()).some(t=>t.conversationId===cleanId && (t.status==="running" || this.live.has(t.id))))
+      throw Error("AGY 对话正在运行，请先中断后再删除");
+    const invalidate = () => {
+      this.conversationsCache.items=this.conversationsCache.items.filter(c=>c.id!==cleanId);
+      this.conversationsCache.fetchedAt=0;
+    };
     if (typeof this.options.cleanConversation === "function") {
       await this.options.cleanConversation(cleanId);
-      this.conversationsCache.fetchedAt = 0;
+      invalidate();
       return { ok: true };
     }
     const env = this.options.env || process.env;
@@ -550,7 +554,7 @@ export class OverseerManager {
       });
       child.stdin?.end();
     });
-    if (ok) this.conversationsCache.fetchedAt = 0;
+    if (ok) invalidate();
     return { ok };
   }
 
@@ -715,13 +719,14 @@ export class OverseerManager {
     }
     if (thread.model) argv.push("--model", thread.model);
     if (thread.effort) argv.push("--effort", thread.effort);
-    const fullPrompt = buildOverseerPrompt(thread, promptText, isFirstConversationTurn);
+    const fullPrompt = args.relayReadOnly ? promptText : buildOverseerPrompt(thread, promptText, isFirstConversationTurn);
     argv.push("--print", fullPrompt);
 
     // Explicitly pin hop=0 for the human-launched Overseer so it can dispatch Codex (hop=1),
     // while Codex remains blocked from recursing back to Antigravity (hop=1 >= maxHopDepth).
     const configuredProxy = args.proxy_url ?? (await this.options.store?.settings?.().catch(() => null))?.proxyUrl ?? "";
     const overseerEnv = applyProxyEnv({ ...env, [HOP_ENV_VAR]: "0" }, configuredProxy);
+    if (args.relayReadOnly) overseerEnv.AGY_BRIDGE_RELAY_QUERY = "1";
     delete overseerEnv[BRIDGE_CALLER_ENV_VAR];
 
     let child;
@@ -764,14 +769,6 @@ export class OverseerManager {
         if (patch.turnTokenUsage) turn.tokenUsage = patch.turnTokenUsage;
       }
     });
-    const quotaFailed =
-      patch.status === "failed" &&
-      /quota|rate[_\s-]?limit|usage[_\s-]?limit|resource_exhausted|\b429\b|too many requests|exhausted|额度|限额/i.test(
-        String(patch.error || "")
-      );
-    if (quotaFailed || (patch.status === "completed" && this.quotaCache.fetchedAt && Date.now() - this.quotaCache.fetchedAt > 30_000)) {
-      this.quotaCache.fetchedAt = 0;
-    }
     if (patch.status === "completed") {
       this.conversationsCache.fetchedAt = 0;
     }
@@ -995,6 +992,7 @@ export class OverseerManager {
     }
 
     const argv = ["--mode", "plan", "--output-format", "stream-json"];
+    if (cap.flags["--disable-slash-commands"]) argv.push("--disable-slash-commands");
     if (model) argv.push("--model", model);
     if (effort) argv.push("--effort", effort);
     const fullPrompt = [
@@ -1041,8 +1039,8 @@ export class OverseerManager {
       const exitResult = await new Promise((resolve) => {
         const timer = setTimeout(() => {
           killTree(child);
-          resolve({ code: 1, err: new Error("/btw 侧栏查询超时") });
-        }, 90000);
+          resolve({ code: 1, err: new Error("/btw 侧栏查询超时（120s）") });
+        }, 120000);
         timer.unref?.();
         child.stdout?.setEncoding("utf8").on("data", (chunk) => {
           buf += chunk;

@@ -16,12 +16,14 @@ import {
   WindowStateStore,
 } from "../../src/desktop/window-state.mjs";
 import {
+  assertAllowedExternalUrl,
   assertValidDesktopToolCall,
   computeMonitorCsp,
   DESKTOP_ENTRY_URL,
   DESKTOP_ORIGIN,
   formatCompactTokens,
   formatTrayTooltip,
+  getDesktopToolTimeoutMs,
   isAuthorizedDesktopSender,
   pickTrayVariant,
   requiresDangerConfirmation,
@@ -132,6 +134,11 @@ test("desktop security validates sender origin/frame, 22-tool allowlist, CSP has
   assert.throws(() => assertValidDesktopToolCall({ name: "codex_dispatch", args: {} }), /Disallowed/);
   assert.throws(() => assertValidDesktopToolCall({ name: "app_get_snapshot", args: [] }), /plain object/);
 
+  assert.equal(assertAllowedExternalUrl("https://gemini.google.com/app"), "https://gemini.google.com/app");
+  assert.throws(() => assertAllowedExternalUrl("http://gemini.google.com/app"), /https/);
+  assert.throws(() => assertAllowedExternalUrl("https://evil.example/"), /Disallowed/);
+  assert.throws(() => assertAllowedExternalUrl("javascript:alert(1)"), /https/);
+
   assert.ok(requiresDangerConfirmation("app_update_settings", { sandbox: "danger-full-access" }));
   assert.ok(requiresDangerConfirmation("app_reply_work_order", { work_order_id: "WO-001", sandbox: "danger-full-access" }));
   assert.equal(requiresDangerConfirmation("app_update_settings", { sandbox: "workspace-write" }), null);
@@ -142,6 +149,10 @@ test("desktop security validates sender origin/frame, 22-tool allowlist, CSP has
     existsSync: (p) => p === "D:\\nodejs\\node.exe" || p === "C:\\fake\\electron.exe",
   });
   assert.equal(nodeBin, "D:\\nodejs\\node.exe");
+
+  assert.ok(getDesktopToolTimeoutMs("app_btw_ask") >= 150_000);
+  assert.ok(getDesktopToolTimeoutMs("app_compact_thread") >= 90_000);
+  assert.equal(getDesktopToolTimeoutMs("app_get_snapshot"), 45_000);
 
   const html = fs.readFileSync(path.join(root, "dist", "monitor.html"), "utf8");
   const csp = computeMonitorCsp(html);

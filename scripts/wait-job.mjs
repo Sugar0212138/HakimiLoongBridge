@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { BoardStore, resolveSession } from "../src/backend/board-store.mjs";
-import { dataDirectory, isMain, readJSON, safeId, signalFile, signalFor, Storage } from "../src/backend/storage.mjs";
+import { dataDirectory, isMain, readJSON, safeId, signalFile, signalFor } from "../src/backend/storage.mjs";
 import { JobSignalSchema } from "../src/shared/schemas.mjs";
 
 function integer(value, name) {
@@ -29,14 +29,41 @@ export function waitOptions(argv) {
   return { jobs, mode, single: !!v.job, dir: dataDirectory(argv), sessionId: id === undefined ? undefined : resolveSession(id),
     boardSince: integer(v["board-since"] ?? 0, "board cursor"), timeout: integer(v["timeout-seconds"] ?? v.timeout ?? 600, "timeout") };
 }
-export async function scan(opts) {
-  const jobs = await new Storage(opts.dir).jobs();
+// Keep just the selected terminal rows. Rescanning idle stores should not
+// deserialize all historical job logs every five seconds.
+async function terminalRows(opts, filename, cache) {
+  const file = path.join(opts.dir, filename);
+  const stat = await fs.stat(file, { bigint: true }).catch(e => { if (e.code !== "ENOENT") throw e; });
+  if (!stat) return [];
+  const key = [stat.ino, stat.mtimeNs, stat.size].join("-");
+  if (cache.get(file)?.key === key) return cache.get(file).rows;
+  const data = await readJSON(file, []);
+  const rows = [];
+  for (const job of (Array.isArray(data) ? data : data.jobs)) {
+    if (!opts.jobs.some(t => t.jobId === job.jobId)) continue;
+    if (filename === "jobs.json") {
+      if (job.status !== "running") rows.push(signalFor(job));
+    } else if (["succeeded","failed","cancelled","interrupted"].includes(job.status)) {
+      rows.push(signalFor({ ...job, whipCount:0, driver:"exec", finishedAt:job.finishedAt || job.updatedAt,
+        status:job.status === "succeeded" ? "completed" : job.status === "cancelled" ? "aborted" : "failed" }));
+    }
+  }
+  cache.set(file, {key, rows});
+  return rows;
+}
+export async function scan(opts, cache = new Map()) {
+  let local, service;
   const completed = [], pending = [];
   for (const target of opts.jobs) {
     let signal = await readJSON(signalFile(opts.dir, target.jobId, target.whipCount), null);
     if (!signal) {
-      const job = jobs.find(j => j.jobId === target.jobId && j.whipCount === target.whipCount && j.status !== "running");
-      if (job) signal = signalFor(job);
+      local ??= await terminalRows(opts, "jobs.json", cache);
+      const match = j => j.jobId === target.jobId && j.whipCount === target.whipCount;
+      signal = local.find(match);
+      if (!signal && target.whipCount === 0) {
+        service ??= await terminalRows(opts, "service-jobs.json", cache);
+        signal = service.find(match);
+      }
     }
     if (signal) {
       signal = JobSignalSchema.parse(signal);
@@ -61,10 +88,11 @@ export async function waitJob(opts) {
   const watcher = watch(directory, notify);
   watcher.on("error", () => { watcher.close(); notify(); });
   const stop = Date.now() + opts.timeout * 1000;
+  const cache = new Map();
   try {
     for (;;) {
       dirty = false;
-      const result = await scan(opts);
+      const result = await scan(opts, cache);
       if (result) return result;
       const remaining = stop - Date.now();
       if (remaining <= 0) return null;

@@ -12,6 +12,11 @@ import { FrictionStore } from "./friction-store.mjs";
 import { readRolloutTokenUsage } from "./local-sessions.mjs";
 import { TurnControl } from "./turn-control.mjs";
 import { ThreadLeaseStore } from "./thread-leases.mjs";
+import { WorkspaceLockStore } from "./workspace-lock.mjs";
+import { removableHistory } from "./work-orders.mjs";
+import { ProjectRegistry } from "./project-registry.mjs";
+import { LongTaskPolicySchema } from "../shared/schemas.mjs";
+import { startLongTask } from "../shared/long-task.mjs";
 
 const boardScript = fileURLToPath(new URL("./board-mcp.mjs", import.meta.url));
 const reverseScript = fileURLToPath(new URL("./agy-server.mjs", import.meta.url));
@@ -63,8 +68,12 @@ export class EngineManager {
     this.ownerInstanceId = options.ownerInstanceId || randomUUID();
     this.turnControl = options.turnControl ?? new TurnControl(store.dir, this.ownerInstanceId);
     this.threadLeases = options.threadLeases ?? new ThreadLeaseStore(store.dir);
+    this.workspaceLocks = options.workspaceLocks ?? new WorkspaceLockStore(store.dir);
+    this.projects = options.projects ?? new ProjectRegistry(store.dir);
     this.reservations = new Set();
     this.live = new Map(); this.state = "idle"; this.driver = "none";
+    this.disposed = false;
+    this.quotaProbe = null;
     this.app.on?.("lost", e => {
       if (this.driver === "app-server") { this.state = "error"; this.lastError = e.message; }
     });
@@ -88,8 +97,9 @@ export class EngineManager {
     if (entries.length) await Promise.allSettled(entries.map(entry => entry.done));
     this.app.stop?.();
   }
-  dispose() {
-    return this.stopTurns("Bridge transport closed");
+  async dispose() {
+    this.disposed = true;
+    await this.stopTurns("Bridge transport closed");
   }
   async control(action) {
     if (action === "stop") {
@@ -111,12 +121,28 @@ export class EngineManager {
       this.driver = "exec"; this.state = this.fallbackReason ? "degraded" : "ready";
     } catch (e) { this.driver = "none"; this.state = "error"; this.lastError = e.message; throw e; }
   }
+  async applyLongTask(job, requested, fromAgy) {
+    const project = await this.projects.findByCwd(job.cwd);
+    const policy = requested !== undefined ? LongTaskPolicySchema.nullable().parse(requested) :
+      fromAgy ? await this.projects.takeNextAgyTask(project) : project?.longTask;
+    if (project) {
+      job.projectId = project.id;
+      job.registrationId = project.registrationId;
+    }
+    if (policy) job.longTask = {policy};
+    else delete job.longTask;
+  }
   async dispatch(args) {
     childEnvironment("antigravity", this.options.env);
     const settings = await this.store.settings();
     const mode = args.engine || settings.engineMode;
     const grant = enforceSandbox(args.sandbox, settings.sandbox);
     const stamp = now(), threadId = args.resume_local_thread_id;
+    const lifecycle = args.lifecycle;
+    if (lifecycle && grant.downgraded) throw Error("本机授权已变化，不能派发修改任务");
+    if (threadId && !lifecycle && (await this.store.jobs()).some(j=>j.changeRequest && j.threadId===threadId)) {
+      throw Error("修改申请的会话需按原证据申请返工");
+    }
     const job = { jobId: randomUUID(), ...(args.work_order_id && { workOrderId: args.work_order_id }), sessionId: args.session_id && resolveSession(args.session_id), agentName: args.agent_name || "codex",
       title: args.title || args.prompt.slice(0, 100), cwd: path.resolve(args.cwd || process.cwd()), mode,
       driver: mode === "exec" ? "exec" : "app-server", model: args.model ?? settings.model,
@@ -125,6 +151,8 @@ export class EngineManager {
       events: [], prompts: [], turns: [], whipCount: 0, eventCount: 0, status: "running", ownerPid: process.pid, ownerInstanceId: this.ownerInstanceId,
       preferWorktree: args.worktree ?? true, requireCritique: args.require_critique ?? true,
       developerInstructions: args.developer_instructions };
+    if (lifecycle) Object.assign(job,{source:"gemini-web",controller:"gemini-web",
+      changeRequest:lifecycle.changeRequest,projectId:lifecycle.changeRequest.projectId});
     if (job.sessionId && args.enable_board !== false) job.boardConfig = { command: process.execPath,
       args: [boardScript, "--data-dir", this.store.dir, "--session", job.sessionId, "--agent", job.agentName] };
     this.addPrompt(job, args.prompt);
@@ -132,6 +160,8 @@ export class EngineManager {
     return this.reserve(job.jobId, async () => {
       return this.store.mutateJobs(async jobs => {
         assertThreadFree(jobs, threadId);
+        if (threadId && !lifecycle && jobs.some(j=>j.changeRequest && j.threadId===threadId))
+          throw Error("修改申请的会话需按原证据申请返工");
         if (threadId) {
           await this.threadLeases.acquire({
             threadId,
@@ -143,10 +173,36 @@ export class EngineManager {
             label: job.title,
           });
         }
+        if (job.sandbox !== "read-only") {
+          try {
+            await this.workspaceLocks.acquire({
+              workspaceDir: job.cwd,
+              jobId: job.jobId,
+              ownerPid: process.pid,
+              ownerInstanceId: this.ownerInstanceId,
+              controller: job.controller || "agy",
+              excludeJobId: job.jobId,
+            });
+          } catch (lockErr) {
+            if (threadId) await this.threadLeases.release({ jobId: job.jobId }).catch(() => {});
+            throw lockErr;
+          }
+        }
+        // Do not consume a one-shot policy when the workspace or session is busy.
+        try {
+          await this.applyLongTask(job,args.long_task,args.fromAgy);
+          if (lifecycle && job.projectId!==lifecycle.changeRequest.projectId) throw Error("项目已变化，请重新批准");
+        } catch (err) {
+          if (threadId) await this.threadLeases.release({jobId:job.jobId}).catch(()=>{});
+          if (job.sandbox!=="read-only") await this.workspaceLocks.release({jobId:job.jobId}).catch(()=>{});
+          throw err;
+        }
         jobs.unshift(job);
-        // Retain any managed worktree until explicitly cleaned up.
-        for (let i = jobs.length - 1; i >= LIMITS.maxHistoryJobs; i--)
-          if (jobs[i].status !== "running" && !jobs[i].worktreePath) jobs.splice(i, 1);
+        if (jobs.length>LIMITS.maxHistoryJobs) {
+          const removable=await removableHistory(jobs.slice(LIMITS.maxHistoryJobs),this.options.workOrders);
+          for (let i = jobs.length - 1; i >= LIMITS.maxHistoryJobs; i--)
+            if (removable.has(jobs[i].jobId)) jobs.splice(i, 1);
+        }
         return job;
       });
     }, args.prompt, args.wait_seconds, settings, async () => {
@@ -169,6 +225,7 @@ export class EngineManager {
           cwd: job.cwd,
         });
       }
+      return lifecycle;
     });
   }
   async whip(args) {
@@ -177,6 +234,7 @@ export class EngineManager {
     const settings = await this.store.settings();
     return this.reserve(args.job_id, () => this.store.mutateJobs(async jobs => {
       const j = findJob(jobs, args.job_id, id);
+      if (j.changeRequest) throw Error("修改申请需按原任务证据提交返工");
       if (j.status === "running") throw new Error("Job already has a running turn");
       if (!j.threadId) throw new Error("No resumable thread");
       assertThreadFree(jobs, j.threadId, j.jobId);
@@ -195,6 +253,27 @@ export class EngineManager {
       await this.store.ensureSignal(j);
       ensureLegacyTurns(j);
       const grant = enforceSandbox(args.sandbox ?? j.sandbox, settings.sandbox);
+      if (grant.sandbox !== "read-only") {
+        try {
+          await this.workspaceLocks.acquire({
+            workspaceDir: j.cwd,
+            jobId: j.jobId,
+            ownerPid: process.pid,
+            ownerInstanceId: this.ownerInstanceId,
+            controller: "agy",
+            excludeJobId: j.jobId,
+          });
+        } catch (lockErr) {
+          await this.threadLeases.release({ jobId: j.jobId }).catch(() => {});
+          throw lockErr;
+        }
+      }
+      try { await this.applyLongTask(j,args.long_task,args.fromAgy); }
+      catch (err) {
+        await this.threadLeases.release({jobId:j.jobId}).catch(()=>{});
+        if (grant.sandbox!=="read-only") await this.workspaceLocks.release({jobId:j.jobId}).catch(()=>{});
+        throw err;
+      }
       const stamp = now();
       Object.assign(j, { whipCount: j.whipCount + 1, sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded,
         model: args.model ?? j.model, reasoningEffort: args.reasoning_effort || j.reasoningEffort,
@@ -252,7 +331,7 @@ export class EngineManager {
     const entry = { controller, whipCount: job.whipCount };
     this.live.set(job.jobId, entry);
     const prepared = Promise.resolve().then(() => prepare?.(job));
-    entry.done = prepared.then(() => this.execute(job, prompt, controller.signal))
+    entry.done = prepared.then(lifecycle => this.execute(job, prompt, controller.signal, lifecycle))
       .finally(() => {
         if (this.live.get(job.jobId) === entry) this.live.delete(job.jobId);
       });
@@ -277,7 +356,7 @@ export class EngineManager {
           cwd: job.cwd,
         }));
     }
-    const ms = Math.min(wait ?? settings.maxWaitSeconds, settings.maxWaitSeconds) * 1000;
+    const ms = Math.min(wait ?? (job.longTask ? 0 : settings.maxWaitSeconds), settings.maxWaitSeconds) * 1000;
     const waitStartedAt = Date.now();
     let timer;
     try {
@@ -333,14 +412,15 @@ export class EngineManager {
     let timer;
     try {
       return await Promise.race([
-        entry.done.then(() => ({ status: "aborted" })),
-        new Promise(resolve => { timer = setTimeout(() => resolve({ status: "pending" }), 250).unref(); }),
+        entry.done.then(result => ({ status: result?.cancelUnconfirmed ? "pending" : "aborted" })),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ status: "pending" }), 1000).unref(); }),
       ]);
     } finally { clearTimeout(timer); }
   }
-  async abort(id, sessionId, reason = "Aborted by overseer") {
+  async abort(id, sessionId, reason = "Aborted by overseer",expectedRound) {
     const latest = async () => findJob(await this.store.jobs(), id, sessionId);
     const job = await latest();
+    if (expectedRound!==undefined && job.whipCount!==expectedRound) throw Error("此任务已进入另一轮，请重新核对");
     if (job.status !== "running") return JobDetailSchema.parse(job);
     const entry = await this.entryFor(job, reason);
     if (entry) {
@@ -366,6 +446,7 @@ export class EngineManager {
   }
   async steer(jobId, prompt, sessionId) {
     const job = findJob(await this.store.jobs(), jobId, sessionId);
+    if (job.changeRequest) return {steered:false,reason:"已批准的修改申请不能在执行中替换指令，请按新证据返工"};
     if (job.status !== "running") return { steered: false, reason: "Job is not running" };
     if (!this.live.has(jobId) || job.driver !== "app-server" || typeof this.app?.steer !== "function") {
       return { steered: false, reason: "Native turn/steer is only available on a local app-server turn" };
@@ -434,10 +515,10 @@ export class EngineManager {
       platform: this.options.platform,
     });
   }
-  async execute(job, prompt, signal) {
+  async execute(job, prompt, signal, lifecycle) {
     const originalThread = job.threadId;
     const baseline = job.whipCount > 0 ? job.tokenUsage : undefined;
-    let tokenUsage, pendingUsage;
+    let tokenUsage, pendingUsage, deadlineTimer, lastProgressAt, unconfirmed;
     let submitted = false, changes, unloadWarning;
     const buffer = [];
     let count = 0, roundEvents = 0, flushing = Promise.resolve(), timer;
@@ -452,6 +533,7 @@ export class EngineManager {
           j.lastEventText = batch.at(-1).text;
         }
         if (usage) j.tokenUsage = usage;
+        if (j.longTask && lastProgressAt) j.longTask.lastProgressAt = lastProgressAt;
         if (Array.isArray(j.turns)) {
           const turn = j.turns.find(t => t.round === j.whipCount);
           if (turn) {
@@ -466,7 +548,8 @@ export class EngineManager {
     const scheduleFlush = () => {
       timer ??= setTimeout(() => { timer = undefined; flush(); }, 150).unref();
     };
-    const onEvent = (type, value) => {
+    const onEvent = (type, value, progress) => {
+      if (progress === true) lastProgressAt = now();
       const text = String(value).slice(0, 4000);
       if (type === "system" && /did not confirm thread unload/i.test(text)) unloadWarning = text;
       buffer.push({ type, text, ts: now() }); count++; roundEvents++;
@@ -517,10 +600,18 @@ export class EngineManager {
       const inherited = childEnvironment("antigravity", baseEnv);
       // Codex stdio MCP servers filter their inherited environment. Pin these
       // two values on the reverse server itself so the hop survives that filter.
-      const mcpServers = { antigravity: { command: process.execPath, args: [reverseScript, "--data-dir", this.store.dir],
+      const mcpServers = job.changeRequest ? {} : { antigravity: { command: process.execPath, args: [reverseScript, "--data-dir", this.store.dir],
         env: { [HOP_ENV_VAR]: inherited[HOP_ENV_VAR], [BRIDGE_CALLER_ENV_VAR]: inherited[BRIDGE_CALLER_ENV_VAR] } } };
       if (job.boardConfig) mcpServers.bridge_board = job.boardConfig;
+      const recordWorker=async pid=>{
+        if (!pid) return;
+        if (job.sandbox!=="read-only" && !await this.workspaceLocks.update(job.jobId,{childPid:pid}))
+          throw Error("无法确认工作区占用，未提交任务");
+        if (job.longTask || job.changeRequest) await save({childPid:pid});
+      };
       const ctx = { ...this.options, env: baseEnv, cap, signal, dir: this.store.dir, mcpServers, onEvent, onUsage, onSubmitted: v => { submitted = v; },
+        onAppWorker:recordWorker,
+        onSpawn:async(pid,child)=>{await recordWorker(pid);await this.options.onSpawn?.(pid,child);},
         onThread: async id => {
           if (typeof id !== "string" || !id || (originalThread && id !== originalThread)) throw new Error("Unexpected thread id");
           await this.threadLeases.acquire({
@@ -539,6 +630,22 @@ export class EngineManager {
       signal.throwIfAborted();
       if (job.requireCritique) prompt += "\n\nInclude a final section headed ## Plan Critique & Risks with concrete risks or disagreements.";
       if (job.boardConfig) prompt += "\nSession board session_id: " + job.sessionId;
+      await lifecycle?.before?.(job);
+      signal.throwIfAborted();
+      if (job.longTask) {
+        const timing = startLongTask(job.longTask.policy, now());
+        await save({ longTask:timing });
+        const entry = this.live.get(job.jobId);
+        if (timing.deadlineAt && entry?.whipCount === job.whipCount) {
+          deadlineTimer = setTimeout(() => {
+            if (this.live.get(job.jobId) === entry && entry.controller.signal === signal) {
+              entry.controller.abort(new Error("已达到本次执行硬时限"));
+            }
+          }, Math.max(1, Date.parse(timing.deadlineAt)-Date.now()));
+          deadlineTimer.unref?.();
+        }
+        signal.throwIfAborted();
+      }
       let response;
       if (job.mode !== "exec") {
         this.driver = "app-server"; this.state = "starting"; this.fallbackReason = undefined;
@@ -577,6 +684,7 @@ export class EngineManager {
       changes = { status: "completed", lastResponse: response.slice(0, LIMITS.maxStoredResponseChars),
         critiqueExcerpt: critiqueExcerpt(response)?.slice(0, LIMITS.maxModelResponseChars) };
     } catch (e) {
+      if (e.cancelConfirmed === false) unconfirmed = e;
       const uncertain = submitted && job.sandbox !== "read-only" && (!signal.aborted || !/interrupted/i.test(e.message));
       const error = (signal.reason?.message || e.message) + (uncertain ? ". Workspace changes may have been applied. Inspect the diff before retrying." : "");
       changes = { status: signal.aborted && !uncertain ? "aborted" : "failed", error, ...(uncertain && { indeterminateMutation: true }) };
@@ -603,6 +711,15 @@ export class EngineManager {
         sandbox: job.sandbox,
         cwd: job.cwd,
       });
+    }
+    clearTimeout(deadlineTimer);
+    if (unconfirmed) {
+      clearTimeout(timer); flush(); await flushing;
+      await this.workspaceLocks.update(job.jobId,{ cancelUnconfirmed:true,
+        ...(unconfirmed.childPid && {childPid:unconfirmed.childPid}) });
+      await save({ needsHumanAction:true, cancelConfirmed:false, updatedAt:now(),
+        humanActionReason:"无法确认执行已停止，已保留占用。请核对原任务和工作区。", error:changes.error });
+      return { cancelUnconfirmed: true };
     }
     if (unloadWarning) {
       await this.friction.recordSafe({
@@ -635,11 +752,54 @@ export class EngineManager {
     if (tokenUsage) changes.tokenUsage = tokenUsage;
     changes.turnEventCount = roundEvents;
     if (tokenUsage) changes.turnTokenUsage = subtractUsage(tokenUsage, baseline);
+    if (lifecycle?.after) {
+      try { Object.assign(changes,await lifecycle.after(job,changes,signal)); }
+      catch (error) {
+        changes.verificationStatus="insufficient";
+        changes.needsHumanAction=true;
+        changes.humanActionReason="独立验收未完成，请在本机核对。"+String(error.message).slice(0,300);
+      }
+    }
     await this.store.finish(job, changes);
     await this.threadLeases.release({ jobId: job.jobId }).catch(() => {});
+    await this.workspaceLocks.release({ jobId: job.jobId }).catch(() => {});
     if (job.workOrderId) {
       try { await this.options.workOrders?.syncFromJob({ ...job, ...changes }); } catch { /* non-fatal */ }
     }
+  }
+
+  async readCodexQuota({ force = false } = {}) {
+    if (this.disposed) return null;
+    if (!force && this.app?.rateLimits?.windows?.length && Date.now() - this.app.rateLimits.updatedAt < 25_000) {
+      return this.app.rateLimits;
+    }
+    if (typeof this.app?.readRateLimits !== "function") return null;
+    if (this.quotaProbe) return this.quotaProbe;
+    const task = (async () => {
+      try {
+        const { engineMode, proxyUrl } = await this.store.settings();
+        if (this.disposed || engineMode === "exec") return null;
+        const cap = await this.cap(false);
+        if (this.disposed || !cap?.found || !cap.flags?.["app-server"]) return null;
+        const liveEnv = applyProxyEnv(this.options.env || process.env, proxyUrl);
+        const res = await this.app.readRateLimits({ cap, env: liveEnv, dir: this.store.dir });
+        if (this.disposed) {
+          this.app.stop?.();
+          return null;
+        }
+        if (this.driver === "none" && this.app.child) {
+          this.driver = "app-server";
+          if (this.state === "idle") this.state = "ready";
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      if (this.quotaProbe === task) this.quotaProbe = null;
+    });
+    this.quotaProbe = task;
+    return task;
   }
 
   async archiveThread(threadId) {

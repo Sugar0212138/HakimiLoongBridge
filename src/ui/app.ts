@@ -1,6 +1,17 @@
+import { geminiWorkspaceStart, geminiWorkspaceEnd, bindGeminiWorkspace, updateGeminiOutline } from "./gemini-layout.js";
+import { installProjectRelay, selectedProject, selectedCodexTarget, selectedCodexExecution, type WebDispatchHealth } from "./project-relay.js";
+import { consumeWebOnce, webOnce, renderChangeOrder, describeTask } from "./harness.js";
+import { readAgySelection, saveAgySelection } from "./agy-selection.js";
+import { prepareGeminiMessage, finishManualTurn, markManualCopy, reconcileGeminiTurn, hasUnassignedGeminiTurn, geminiMentionButtonHtml, insertGeminiMention, ignoreDuplicateGeminiEnter, webTurnOpen, openGeminiTurn, reviewableGeminiTurn, geminiReplyView, geminiTimeline, appendGeminiTurns, geminiHeaderNotices, visibleGeminiDispatches } from "./gemini-turn.mjs";
+import { geminiHandoffPrompt } from "../shared/gemini-prompt.mjs";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { createStudioFrontend } from "./studio.js";
+import { geminiChatFolder, geminiFolderGroups, savedGeminiDrafts, geminiSidebarChats, filterGeminiChats } from "./gemini-catalog.mjs";
 import { openDeleteOverseerModal, openDeleteWorkOrderModal } from "./delete-order-modal.js";
+import { chooseRemoval, removalButton, type RemovalPlan, type RemovalTarget, type Selection as RemovalSelection } from "./conversation-removal.js";
+import { snapshotInterval, unpackSnapshot } from "../shared/runtime-policy.mjs";
+import { showResources, type ResourceApi } from "./resources.js";
+import { openHelp } from "./help.js";
 import {
   assignSharedThreadOwner,
   bindSharedThreadBanner,
@@ -88,11 +99,10 @@ import {
   getCodexEfforts,
   getCodexModels,
   getSavedOverseerModel,
-  groupOverseerModels,
-  pickTierInFamily,
+  handleOverseerFamilyChange,
   renderEffortOptionsHtml,
   renderModelOptionsHtml,
-  resolveOverseerSelection,
+  syncOverseerFamilySelects,
 } from "./model-presets.js";
 import {
   MOCK_HEALTH,
@@ -102,6 +112,7 @@ import {
   MOCK_SNAPSHOT,
 } from "./mock-snapshot.js";
 import type {
+  ActiveController,
   BoardMessageType,
   DesktopSummary,
   DesktopWindowState,
@@ -134,18 +145,36 @@ import type {
 } from "./types.js";
 
 interface DesktopBridgeApi {
+  previewRemoval(target:RemovalTarget):Promise<RemovalPlan>;
+  removeConversation(plan:RemovalPlan,selection:RemovalSelection):Promise<{cancelled?:boolean}>;
+  startWebMcp?: () => Promise<{reused: boolean}>;
+  checkWebDispatch?: (projectId:string) => Promise<WebDispatchHealth>;
+  startNgrok?: () => Promise<{url: string; owned: boolean}>;
+  stopNgrok?: () => Promise<boolean>;
+  openNgrokInspector?: () => Promise<void>;
+  geminiWeb: {
+    (action:"codex_result",data:object):Promise<{text:string}>;
+    (action:"model_menu",data:object):Promise<{model:string;effort:string;models:string[];efforts:string[]}>;
+    (action:string,data?:object):Promise<GeminiWebState>;
+  };
+  onGeminiWeb: (cb: (state: GeminiWebState) => void) => () => void;
   platform: "desktop";
   invokeTool: <T = unknown>(name: string, args?: Record<string, unknown>) => Promise<T>;
   getDesktopSummary: () => Promise<DesktopSummary>;
+  pollSnapshot?: (args:object, token?:string)=>Promise<any>;
+  resources?: ResourceApi["resources"];
+  setResourceMode?: ResourceApi["setResourceMode"];
   getWindowState: () => Promise<DesktopWindowState>;
   setAlwaysOnTop: (value: boolean) => Promise<DesktopWindowState>;
   setCollapsed: (value: boolean) => Promise<DesktopWindowState>;
   toggleCompactWidth: () => Promise<DesktopWindowState>;
   pickDirectory: (defaultPath?: string) => Promise<{ canceled: boolean; path: string | null }>;
+  openExternalUrl: (url: string) => Promise<{ ok: boolean; url?: string }>;
   minimizeToTray: () => Promise<{ ok: boolean }>;
   quitApp: () => Promise<{ ok: boolean }>;
   onWindowStateChange: (cb: (state: DesktopWindowState) => void) => () => void;
   onSummaryChange: (cb: (summary: DesktopSummary) => void) => () => void;
+  onTurnSettled?: (cb:()=>void)=>()=>void;
   onNavigateTab: (cb: (tab: TabId) => void) => () => void;
 }
 
@@ -168,6 +197,10 @@ let isDesktopMode = false;
 let desktopWindowState: DesktopWindowState | null = null;
 let desktopSummary: DesktopSummary | null = null;
 let snapshotReqSeq = 0;
+let snapshotToken: string | undefined;
+let snapshotPending = 0;
+let pendingTurnUpdate = false;
+let desktopInterval = 0;
 let standalonePreview = false;
 let canSendMessage = false;
 type FrontendMode = "studio" | "classic";
@@ -181,9 +214,10 @@ let activeSessionId: string | undefined;
 let scope: ScopeMode = "session";
 let selectedJobId: string | null = null;
 let selectedOrderId: string | null = null;
-let selectedOverseerId: string | null = null;
-let overseerDraftMode = false;
-let classicResumeAgyConv: { id: string; title: string; cwd?: string } | null = null;
+const classicAgyChoice = readAgySelection("classic");
+let selectedOverseerId: string | null = classicAgyChoice.threadId || null;
+let overseerDraftMode = !!classicAgyChoice.creating;
+let classicResumeAgyConv: { id: string; title: string; cwd?: string } | null = classicAgyChoice.resume || null;
 let classicLocalAgyQuery = "";
 let classicLocalAgyShowAll = false;
 let renderedOverseerKey: string | null = null;
@@ -393,6 +427,7 @@ function renderMarkdown(raw: string): string {
     }
 
     if (/^```/.test(line.trim())) {
+      const lang = /^```\s*([a-zA-Z0-9_+#.-]*)/.exec(line.trim())?.[1] || "";
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !/^```/.test(lines[i].trim())) {
@@ -400,7 +435,15 @@ function renderMarkdown(raw: string): string {
         i++;
       }
       if (i < lines.length) i++;
-      out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      out.push(
+        `<div class="md-code-block">` +
+          `<div class="md-code-head">` +
+            `<span class="md-code-lang">${esc(lang || "text")}</span>` +
+            `<button type="button" class="md-code-copy-btn" data-md-copy-code="1" title="复制内容" aria-label="复制代码块">复制</button>` +
+          `</div>` +
+          `<pre><code>${esc(codeLines.join("\n"))}</code></pre>` +
+        `</div>`
+      );
       continue;
     }
 
@@ -744,6 +787,10 @@ function renderTokenCardHtml(u: TokenUsage | undefined, heading = "Token 消耗�
 
 function renderTokenDrawer(usage?: UsageSummary): void {
   const drawer = $("token-drawer");
+  if (!usage && currentSnapshot?.settings.activeController === "gemini") {
+    drawer.innerHTML = "<bridge-gemini-quota></bridge-gemini-quota>";
+    return;
+  }
   if (!usage) {
     drawer.innerHTML = `<div class="muted">暂无 Token 消耗记录（任务执行或读取本地历史后自动统计）。</div>`;
     return;
@@ -757,10 +804,14 @@ function renderTokenDrawer(usage?: UsageSummary): void {
   const ovTotalTok = (currentSnapshot?.overseerThreads || []).reduce((sum, th) => sum + (th.tokenUsage?.totalTokens || 0), 0);
   const q = currentSnapshot?.quotaSummary;
   const quotaHtml = `
+    ${currentSnapshot?.settings.activeController === "gemini" ? "<bridge-gemini-quota></bridge-gemini-quota>" : ""}
     <div class="token-section">
       <div class="token-section-head">
         <span>账号剩余额度（Antigravity + Codex）</span>
-        <span class="muted">${q?.updatedAt ? fmtRelTime(q.updatedAt) : "读取中"}</span>
+        <span class="row" style="gap:6px; align-items:center">
+          <span class="muted">${q?.updatedAt ? [q.agyUpdatedAt && "AGY "+fmtRelTime(q.agyUpdatedAt),q.codexUpdatedAt && "Codex "+fmtRelTime(q.codexUpdatedAt)].filter(Boolean).join(" · ") || fmtRelTime(q.updatedAt) : "暂无采样"}</span>
+          <button type="button" id="btn-cl-quota-refresh" class="btn btn-xs btn-ghost" style="height:20px; padding:0 6px; font-size:11px" title="立即向本地 Codex / Antigravity 拉取实时剩余额度">↻ 刷新</button>
+        </span>
       </div>
       ${
         q && ((q.agy && q.agy.length) || (q.codex && q.codex.length))
@@ -857,6 +908,17 @@ function renderTokenDrawer(usage?: UsageSummary): void {
         : ""
     }
   `;
+  drawer.querySelector<HTMLButtonElement>("#btn-cl-quota-refresh")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+    try {
+      await fetchSnapshot(false, { refreshQuota: true });
+    } finally {
+      if (currentSnapshot?.usageSummary) renderTokenDrawer(currentSnapshot.usageSummary);
+    }
+  });
   drawer.querySelectorAll<HTMLElement>("[data-jump-wo]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.jumpWo;
@@ -867,8 +929,10 @@ function renderTokenDrawer(usage?: UsageSummary): void {
 
 function applyDesktopWindowState(st: DesktopWindowState | null): void {
   if (!st || !isDesktopMode) return;
+  const restored = desktopWindowState && (desktopWindowState.collapsed || !desktopWindowState.visible) && !st.collapsed && st.visible;
   desktopWindowState = st;
   document.documentElement.dataset.desktopCollapsed = st.collapsed ? "true" : "false";
+  if (st.collapsed) document.querySelector<HTMLDialogElement>("#bridge-help[open]")?.close();
   const widthBtn = $("btn-desktop-width");
   if (widthBtn) {
     const isWide = (st.expandedBounds?.width ?? 860) >= 680;
@@ -887,6 +951,7 @@ function applyDesktopWindowState(st: DesktopWindowState | null): void {
   }
   studioFrontend?.syncDesktopState();
   syncDesktopPolling();
+  if (restored) void fetchSnapshot(false);
 }
 
 function renderDesktopPill(summary: DesktopSummary | null): void {
@@ -926,13 +991,19 @@ function renderDesktopPill(summary: DesktopSummary | null): void {
 
 function syncDesktopPolling(): void {
   if (!isDesktopMode) return;
-  const shouldPollExpanded = !desktopWindowState?.collapsed && desktopWindowState?.visible !== false;
-  if (shouldPollExpanded && !pollTimer) {
-    pollTimer = window.setInterval(() => void fetchSnapshot(true), 2500);
-  } else if (!shouldPollExpanded && pollTimer) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
+  const snap = currentSnapshot;
+  const busy = !!(snap?.engine.runningJobs || snap?.counts.overseerRunning ||
+    snap?.jobs.some(j=>j.status==="running") || snap?.overseerThreads?.some(t=>t.status==="running") ||
+    snap?.settings.activeController==="gemini" && geminiWebState.turns.some(t=>t.dispatchKey && (["sent","generating","tool_confirmation"].includes(t.status) ||
+      (t.receipt?.job_id && !["succeeded","failed","cancelled","interrupted"].includes(t.receipt.status)))));
+  const delay = snapshotInterval(desktopWindowState,busy);
+  syncLiveClock(!!delay && !!(snap?.engine.runningJobs || snap?.counts.overseerRunning));
+  if (desktopInterval === delay) return;
+  desktopInterval = delay;
+  if (pollTimer) window.clearInterval(pollTimer);
+  pollTimer = delay ? window.setInterval(() => {
+    if (!snapshotPending) void fetchSnapshot(true,{periodic:true});
+  }, delay) : null;
 }
 
 function updateLiveTimers(): void {
@@ -1041,10 +1112,18 @@ function applyHostTheme(ctx: Record<string, unknown> | undefined): void {
 }
 
 async function callServer<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (name === "app_overseer_send" && !args.relay_project && currentSnapshot?.settings.projectRelay?.projectId === selectedProject(currentSnapshot)) {
+    args = {...args, relay_project: selectedProject(currentSnapshot), relay_ticket: currentSnapshot?.settings.projectRelay?.ticket};
+  }
   if (desktopBridge) {
     return desktopBridge.invokeTool<T>(name, args);
   }
   if (standalonePreview) {
+    if (name === "app_update_settings") {
+      const next = structuredClone(currentSnapshot || MOCK_SNAPSHOT);
+      Object.assign(next.settings, args, { revision: (next.settings.revision || 0) + 1 });
+      return next as unknown as T;
+    }
     return mockServerCall(name, args) as T;
   }
   const res = (await app.callServerTool({ name, arguments: args })) as ToolCallEnvelope<T>;
@@ -1399,6 +1478,1194 @@ async function openTerminal(params: {
     }
   } catch (err) {
     showToast(`打开终端失败: ${String(err)}`, true);
+  }
+}
+
+const GEMINI_WEB_URL = "https://gemini.google.com/app";
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+interface GeminiWebState {
+  bound: boolean;
+  connected?: boolean;
+  nativeStatus?: "starting" | "missing" | "failed" | "waiting" | "connected";
+  instance?: string;
+  revision?: number;
+  catalogProfile?: string;
+  canReadWebChats?: boolean;
+  canCheckFirst?: boolean;
+  canRefreshPage?: boolean;
+  refreshingPage?: boolean;
+  autoRefreshingPage?: boolean;
+  checkSuccessorId?: string;
+  draftCheck?: {request_id:string; loading:boolean; error?:string; token?:string};
+  firstCheck?: {request_id:string; loading:boolean; error?:string; canonical?:string; title?:string; token?:string};
+  canReadHistory?: boolean;
+  readingHistory?: boolean;
+  hasEarlierHistory?: boolean;
+  historyError?: string;
+  webHistory?: {id:string; query:string; text:string; truncated:boolean}[];
+  webChats?: {loading:boolean; error?:string; chats:{url:string; title:string}[]};
+  projectFolders?: Record<string, string>;
+  conversations?: {url: string; title: string; lastUsedAt: number; project?: string | null; folder?: string | null}[];
+  drafts?: {url: string; title?: string | null; requestId?: string | null; folder?: string | null}[];
+  error?: string;
+  refreshingQuota?: boolean;
+  receiptError?: string;
+  quota?: {status: string; checkedAt: string; value?: {text: string; observedAt: string}};
+  attention?: string;
+  selectionNeedsReview?: boolean;
+  binding?: { profile: string; url: string } | null;
+  turns: { request_id: string; status: string; reply?: string; preview?: string; draft?: string; prompt?: string; detail?: string;
+    preparationFailure?: {version?:string;reason:string;first?:number;fields?:string};
+    conversation?: string; attention?: string; profile?: string; newKey?: string; clickIntentAt?: number; clickedAt?: number; confirmedAt?: number; dispatchKey?: string; optionalDispatch?: boolean; project?:string;
+    receipt?: { job_id?:string; status: string; codex_session_id?:string; summary?:string; model?:string; reasoning_effort?:string;
+      pending_review?:boolean;review_note?:string;work_order_id?:string } }[];
+}
+let geminiWebState: GeminiWebState = { bound: false, turns: [] };
+const nativeConnectionHints = {
+  starting: "正在启动 Gemini 本机通道…",
+  missing: "缺少 GeminiPipe.exe。请在 Bridge 仓库运行 scripts/install-gemini-native.ps1 安装本机通道。",
+  failed: "Gemini 本机通道启动失败。请检查是否已有 Bridge 实例占用通道，以及 GeminiPipe.exe 是否有执行权限。",
+  waiting: "本机通道已就绪，等待 Chrome 扩展连接。请在常用的 Chrome 配置中启用 ACBridge Gemini 扩展。",
+};
+const geminiStatuses: Record<string, string> = {
+  pending: "请求已保存，等待网页准备", click_intent: "已记录即将点击，等待网页确认",
+  sent: "已确认发送，等待回答", generating: "正在生成", tool_confirmation: "等待网页工具确认",
+  interrupted: "生成中断", page_changed: "无法识别页面状态", review: "待核对", completed: "已收到最终回答",
+  rejected: "未授权发送", closed: "已手动结束",
+};
+let choosingGemini = false;
+let failedChoice: {profile: string; url: string; error: string} | null = null;
+const displayedGemini = () => failedChoice || geminiWebState.binding;
+function geminiCanSend() {
+  return !!geminiWebState.bound && !failedChoice && !choosingGemini && !openGeminiTurn(geminiWebState);
+}
+function geminiConversationTitle(url?: string) {
+  if (!url) return "选择对话";
+  if (url === "new") return "新对话草稿";
+  if (url.startsWith("new:")) {
+    const local = readGeminiDraft(geminiWebState.catalogProfile || geminiWebState.binding?.profile, url);
+    const title = (local.text || geminiWebState.drafts?.find(d => d.url === url)?.title || "").replace(/\s+/g, " ").trim().slice(0, 48);
+    return title ? "草稿 · " + title : "新对话";
+  }
+  return geminiWebState.conversations?.find(c => c.url === url)?.title ||
+    "Gemini 对话 · " + url.split("/").pop();
+}
+const geminiDraftKey = (profile?: string, url?: string) => "bridge.gemini.draft." + (profile || "") + "." + (url || "");
+function readGeminiDraft(profile: string | undefined, url: string) {
+  const key = geminiDraftKey(profile, url);
+  return {text: localStorage.getItem(key) || "", request: localStorage.getItem(key + ".request")};
+}
+function syncGeminiControls() {
+  document.querySelectorAll<HTMLElement>("bridge-gemini-notice").forEach(paintGeminiNotice);
+  const b = displayedGemini();
+  const key = geminiDraftKey(b?.profile, b?.url);
+  document.querySelectorAll<HTMLTextAreaElement>("textarea[data-gemini-draft]").forEach(input => {
+    input.readOnly = choosingGemini;
+    if (input.dataset.geminiDraft !== key) {
+      input.dataset.geminiDraft = key;
+      input.value = localStorage.getItem(key) || "";
+      input.oninput = () => {
+        const draftKey = input.dataset.geminiDraft!;
+        localStorage.setItem(draftKey, input.value);
+        localStorage.removeItem(draftKey + ".request");
+        if (b?.url.startsWith("new:")) {
+          document.querySelectorAll<HTMLElement>("bridge-gemini-picker").forEach(paintGeminiPicker);
+          syncGeminiSidebar();
+        }
+      };
+    }
+  });
+  const prior = !choosingGemini && !failedChoice && reviewableGeminiTurn(geminiWebState);
+  document.querySelectorAll<HTMLButtonElement>("[data-gemini-send]").forEach(btn => {
+    btn.disabled = !geminiCanSend();
+    let review = btn.parentElement?.querySelector<HTMLButtonElement>("[data-gemini-check-previous]");
+    if (!prior) { review?.remove(); return; }
+    if (!review) {
+      review = document.createElement("button"); review.type = "button"; review.className = "st-gemini-btn";
+      review.dataset.geminiCheckPrevious = "";
+      btn.after(review);
+    }
+    if (geminiWebState.draftCheck?.request_id === prior.request_id) {
+      setupDraftButton(review, prior, geminiWebState.draftCheck);
+      return;
+    }
+    const check = geminiWebState.firstCheck?.request_id === prior.request_id ? geminiWebState.firstCheck : null;
+    review.textContent = check?.loading ? "正在核对上一轮…" : check?.token ? "确认上一轮提问" : "核对上一轮提问";
+    review.title = check?.error || "核对原网页中的上一轮提问，当前草稿会保留";
+    review.disabled = !!check?.loading;
+    review.onclick = () => { void checkGeminiQuestion(prior); };
+  });
+  document.querySelectorAll<HTMLElement>("[data-gemini-selected-title]").forEach(el => { el.textContent = geminiConversationTitle(b?.url); });
+  document.querySelectorAll<HTMLElement>("bridge-gemini-picker").forEach(paintGeminiPicker);
+  syncGeminiSidebar();
+}
+function syncGeminiSidebar() {
+  document.querySelectorAll<HTMLElement>("bridge-gemini-list").forEach(paintGeminiList);
+  const count = geminiSidebarChats(geminiWebState, readGeminiDraft).length;
+  document.querySelectorAll<HTMLElement>("[data-gemini-count]").forEach(el => { el.textContent = count ? String(count) : ""; });
+}
+async function chooseGemini(url: string, importProfile?: string) {
+  if (choosingGemini || !url || !desktopBridge?.geminiWeb) return;
+  choosingGemini = true;
+  syncGeminiControls();
+  document.querySelectorAll<HTMLElement>("bridge-gemini-replies").forEach(paintGeminiReplies);
+  try {
+    const retryDraft = geminiDraftKey(geminiWebState.binding?.profile, "new");
+    const welcome = localStorage.getItem(retryDraft) || (!geminiWebState.binding && localStorage.getItem(geminiDraftKey()));
+    const current = geminiWebState.binding;
+    const local = current && readGeminiDraft(current.profile, current.url);
+    const assigned = geminiWebState.drafts?.find(d => d.url === current?.url)?.folder;
+    const emptyDraft = current?.url.startsWith("new:") && !assigned && local && !local.text && !local.request ? current : undefined;
+    const state = await desktopBridge.geminiWeb("select", {url, emptyDraft, importProfile});
+    failedChoice = null;
+    if (welcome && state.binding && url === "new") {
+      localStorage.setItem(geminiDraftKey(state.binding.profile, state.binding.url), welcome);
+      localStorage.removeItem(geminiDraftKey());
+      localStorage.removeItem(retryDraft);
+      document.querySelectorAll<HTMLTextAreaElement>("textarea[data-gemini-draft]").forEach(el => { el.dataset.geminiDraft = ""; });
+    }
+    updateGeminiWeb(state);
+    document.querySelector("#st-pop-ov-resume")?.dispatchEvent(new Event("gemini-selected"));
+  } catch (err) {
+    failedChoice = {url, profile: geminiWebState.binding?.profile || "", error: String(err)};
+    showToast(failedChoice.error, true);
+  } finally {
+    choosingGemini = false;
+    syncGeminiControls();
+    document.querySelectorAll<HTMLElement>("bridge-gemini-replies").forEach(paintGeminiReplies);
+    Array.from(document.querySelectorAll<HTMLTextAreaElement>("textarea[data-gemini-draft]"))
+      .find(el => el.getClientRects().length)?.focus();
+  }
+}
+const geminiRailFolds = new Map<string, boolean>();
+const geminiRailQueries = new Map<string, string>();
+let readingWebChats = false;
+async function readWebChats() {
+  if (readingWebChats || geminiWebState.webChats?.loading || !desktopBridge?.geminiWeb) return;
+  readingWebChats = true;
+  try { updateGeminiWeb(await desktopBridge.geminiWeb("discover")); }
+  catch (err) { showToast(String(err), true); }
+  finally { readingWebChats = false; }
+}
+async function removeGeminiDraft(profile:string,url:string,title:string,request_id:string|null) {
+  if (!desktopBridge || !profile || !window.confirm("从 Bridge 移除本地草稿「"+title+"」？网页和 Codex 对话会保留。")) return;
+  const turn=openGeminiTurn(geminiWebState,{profile,url});
+  const selected=geminiWebState.binding?.url===url && geminiWebState.binding?.profile===profile;
+  if (turn && (!selected || turn.request_id!==request_id || turn.status!=="review" || turn.clickIntentAt))
+    throw Error("这条草稿还有待核对的轮次，请先回原对话处理");
+  const state=await desktopBridge.geminiWeb(turn ? "forget" : "forget_draft",{profile,url,request_id});
+  const key=geminiDraftKey(profile,url);
+  localStorage.removeItem(key);
+  localStorage.removeItem(key+".request");
+  if (request_id) finishManualTurn(localStorage,request_id,{profile,url});
+  updateGeminiWeb(state);
+}
+async function requestRemoval(target:RemovalTarget) {
+  const api=desktopBridge;
+  if (!api?.previewRemoval) return showToast("请使用新版 Bridge 桌面端",true);
+  const fail=(message:string)=>showToast(message,true);
+  try {
+    const plan=await api.previewRemoval(target);
+    chooseRemoval(plan,async selection=>{
+      try {
+        if ((await api.removeConversation(plan,selection)).cancelled) return;
+      } catch(e) {
+        if (plan.kind==="gemini") refreshGeminiWeb();
+        await fetchSnapshot(true);
+        throw e;
+      }
+      showToast(selection.original || selection.codex.length ? "已删除勾选的原对话" : "已从 Bridge 移除");
+      if (plan.kind==="gemini") refreshGeminiWeb();
+      if (plan.kind==="overseer" && selectedOverseerId===plan.id) selectedOverseerId=null;
+      if (selection.original && classicResumeAgyConv?.id===plan.original) classicResumeAgyConv=null;
+      const ids=plan.kind==="codex" ? [plan.id] : selection.codex;
+      if (ids.length) {
+        if (dispatchSelectedThread && ids.includes(dispatchSelectedThread.id)) dispatchSelectedThread=null;
+        dispatchThreads=dispatchThreads.filter(t=>!ids.includes(t.id));
+        if (selectedLocalThreadId && ids.includes(selectedLocalThreadId)) {
+          selectedLocalThreadId=null; localSessionDetail=null; renderLocalSessionDetail();
+        }
+        if (localSessions.length) void loadLocalSessions();
+        document.querySelectorAll("bridge-project-relay").forEach(el=>el.dispatchEvent(new Event("project-change")));
+      }
+      studioFrontend?.refreshRemovedConversations(ids,selection.original ? plan.original : "");
+      await fetchSnapshot(true);
+    },fail);
+  } catch(e) { fail(String(e)); }
+}
+function paintGeminiList(panel: HTMLElement) {
+  const profile = geminiWebState.catalogProfile || "";
+  let search = panel.querySelector<HTMLInputElement>("input[type=search]");
+  if (!search) {
+    search = document.createElement("input");
+    search.type = "search"; search.className = "st-local-agy-search";
+    search.placeholder = "搜索标题 / 日期 / ID / 目录…";
+    search.setAttribute("aria-label", "搜索 Gemini 对话");
+    search.oninput = () => {
+      geminiRailQueries.set(panel.dataset.profile || "", search.value);
+      paintGeminiList(panel);
+      if (search.value.trim() && !geminiWebState.webChats && geminiWebState.canReadWebChats) void readWebChats();
+    };
+    panel.append(search, document.createElement("div"));
+  }
+  if (panel.dataset.profile !== profile) { panel.dataset.profile = profile; search.value = geminiRailQueries.get(profile) || ""; }
+  const query = search.value.trim();
+  const chats = geminiSidebarChats(geminiWebState, readGeminiDraft);
+  const binding = displayedGemini();
+  const groups = geminiFolderGroups(filterGeminiChats(chats, query, geminiWebState.projectFolders), geminiWebState.projectFolders);
+  const web = geminiWebState.webChats;
+  const remote = filterGeminiChats(web?.chats || [], query);
+  const signature = JSON.stringify([groups, web, query, profile, binding, choosingGemini, geminiWebState.canReadWebChats, geminiWebState.connected, geminiWebState.instance, !!desktopBridge?.geminiWeb]);
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  const studio = !!panel.closest("#studio-shell");
+  const list = document.createDocumentFragment();
+  function makeGroup(key: string, label: string, path: string, count: number, website = false) {
+    const folder = document.createElement("details");
+    folder.className = studio ? "st-folder" : "folder-group";
+    const foldKey = JSON.stringify([profile, website, key, !!query]);
+    folder.open = geminiRailFolds.get(foldKey) ?? (!!query || !website);
+    const head = document.createElement("summary");
+    head.className = studio ? "st-folder-head" : "folder-group-head";
+    head.title = path || label;
+    head.onclick = () => {
+      geminiRailFolds.set(foldKey, !folder.open);
+      if (website && !folder.open && !geminiWebState.webChats && geminiWebState.canReadWebChats) void readWebChats();
+    };
+    const caret = document.createElement("span");
+    caret.className = studio ? "st-folder-caret" : "folder-caret";
+    caret.textContent = "▸";
+    const name = document.createElement("span");
+    name.className = "truncate";
+    name.textContent = label;
+    const badge = document.createElement("span");
+    badge.className = studio ? "st-folder-count" : "folder-count";
+    badge.textContent = website && !web ? "" : String(count);
+    head.append(caret, name, badge);
+    const rows = document.createElement("div");
+    rows.className = studio ? "st-folder-items" : "folder-group-body";
+    folder.append(head, rows);
+    list.append(folder);
+    return rows;
+  }
+  function addRow(rows: HTMLElement, chat: {url:string; title:string; draftStatus?:string; lastUsedAt?:number}, website = false) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = studio ? "st-row" : "item-row";
+      if (chat.url === binding?.url) {
+        row.classList.add(studio ? "active" : "selected");
+        row.setAttribute("aria-current", "true");
+      }
+      row.disabled = choosingGemini || !desktopBridge?.geminiWeb;
+      const title = document.createElement("span");
+      title.className = studio ? "st-row-title" : "item-title";
+      title.textContent = chat.title || geminiConversationTitle(chat.url);
+      row.title = title.textContent;
+      row.append(title);
+      if (chat.draftStatus) {
+        const status = document.createElement("span");
+        status.className = studio ? "st-row-sub" : "item-meta";
+        status.textContent = chat.draftStatus === "draft" ? "本地草稿" : "草稿 · " + (geminiStatuses[chat.draftStatus] || chat.draftStatus);
+        row.append(status);
+      } else if (chat.lastUsedAt) {
+        const time = document.createElement("time");
+        time.className = studio ? "st-row-sub" : "item-meta";
+        time.dateTime = new Date(chat.lastUsedAt).toISOString();
+        time.textContent = fmtRelTime(time.dateTime);
+        time.title = new Date(chat.lastUsedAt).toLocaleString();
+        row.append(time);
+      }
+      row.onclick = () => void chooseGemini(chat.url, website ? profile : undefined);
+      const entry=document.createElement("div"); entry.className="rail-entry";
+      const remove=document.createElement("button");
+      remove.type="button"; remove.className="rail-remove"; remove.disabled=row.disabled;
+      remove.textContent=chat.draftStatus ? "移除" : "删除";
+      remove.setAttribute("aria-label",remove.textContent+" "+title.textContent);
+      const request=geminiWebState.drafts?.find(d=>d.url===chat.url)?.requestId || null;
+      remove.onclick=()=>void (chat.draftStatus ? removeGeminiDraft(profile,chat.url,chat.title,request) :
+        requestRemoval({kind:"gemini",id:chat.url,profile})).catch(e=>showToast(String(e),true));
+      entry.append(row,remove);
+      rows.append(entry);
+  }
+  for (const group of groups) {
+    const rows = makeGroup(group.key, group.name, group.path, group.chats.length);
+    for (const chat of group.chats) addRow(rows, chat);
+  }
+  if (!groups.length) {
+    const empty = document.createElement("div");
+    empty.className = studio ? "st-rail-empty" : "empty-state";
+    empty.textContent = query ? "没有匹配的本地对话或草稿。" : !geminiWebState.instance ? "正在读取本地对话…" : "还没有已保存的对话。可新建对话，或从下方选择网页旧聊天。";
+    list.append(empty);
+  }
+  const rows = makeGroup("", "Gemini 网页对话", "从当前 Chrome 配置导入网页旧聊天", remote.length, true);
+  const refresh = document.createElement("button");
+  refresh.type = "button"; refresh.className = "st-chip-btn";
+  refresh.textContent = web?.loading ? "正在读取…" : "刷新网页对话";
+  refresh.disabled = !geminiWebState.canReadWebChats || !!web?.loading;
+  refresh.onclick = () => void readWebChats();
+  rows.append(refresh);
+  if (!remote.length && !web?.loading) {
+    const hint = document.createElement("div"); hint.className = "st-local-agy-empty";
+    hint.textContent = !geminiWebState.connected ? "请连接原 Chrome 配置。" : !geminiWebState.canReadWebChats ? "请重新加载 ACBridge Gemini 4.2.0 或更高版本。" :
+      web?.error || (query && web?.chats.length ? "没有匹配的网页对话。" : web ? "没有读到可导入的旧聊天。可在 Gemini 打开旧对话或展开网页侧栏，再点刷新。" : "可读取已打开的聊天和 Gemini 侧栏里已加载的旧聊天。");
+    rows.append(hint);
+  }
+  // The web catalog can contain 200 rows. Avoid recreating a collapsed
+  // catalog (including its delete handlers) on every draft edit.
+  const folder=rows.parentElement as HTMLDetailsElement;
+  const showRemote=()=>{
+    if (!folder.open) return;
+    folder.ontoggle=null;
+    for (const chat of remote) addRow(rows, chat, true);
+  };
+  if (folder.open) showRemote();
+  else folder.ontoggle=showRemote;
+  panel.lastElementChild!.replaceChildren(list);
+}
+function geminiRefreshPageButton(binding: {profile:string; url:string}) {
+  const button = document.createElement("button"); button.type = "button"; button.className = "st-gemini-btn";
+  button.textContent = geminiWebState.refreshingPage ? "正在刷新 Gemini 页面…" : "刷新 Gemini 页面";
+  button.title = "在后台检查所选标签页，页面脚本未响应或版本过旧时刷新原页";
+  button.disabled = choosingGemini || !!geminiWebState.refreshingPage;
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const state = await desktopBridge?.geminiWeb("refresh_page",binding);
+      if (state) updateGeminiWeb(state);
+    } catch (err) { button.disabled = false; showToast(String(err),true); }
+  };
+  return button;
+}
+function paintGeminiPicker(panel: HTMLElement) {
+  const {conversations = []} = geminiWebState;
+  const drafts = savedGeminiDrafts(geminiWebState, readGeminiDraft);
+  const binding = displayedGemini();
+  const profile = geminiWebState.catalogProfile || geminiWebState.binding?.profile;
+  const draftRequests = new Map(geminiWebState.drafts?.map(d => [d.url, d.requestId || null]));
+  const chat = conversations.find(c => c.url === binding?.url) || geminiWebState.drafts?.find(d => d.url === binding?.url);
+  const folder = geminiChatFolder(chat, geminiWebState.projectFolders);
+  const signature = JSON.stringify([profile, binding, conversations, drafts, [...draftRequests], folder, choosingGemini, geminiWebState.connected, geminiWebState.bound, geminiWebState.canRefreshPage, geminiWebState.refreshingPage, geminiWebState.error]);
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  const select = document.createElement("select");
+  select.className = "select select-compact st-inline-select";
+  select.setAttribute("aria-label", "选择 Gemini 对话");
+  select.disabled = choosingGemini || !desktopBridge?.geminiWeb;
+  select.add(new Option("选择对话", ""));
+  select.options[0].disabled = true;
+  select.add(new Option("＋ 新建对话", "new"));
+  const selectedDraft = drafts.find(d => d.url === binding?.url);
+  if (!panel.hasAttribute("data-menu") && selectedDraft) select.add(new Option(selectedDraft.title, selectedDraft.url));
+  if (conversations.length) {
+    const group = document.createElement("optgroup"); group.label = "最近对话";
+    for (const c of conversations) {
+      const time = c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleString() : "";
+      group.append(new Option([geminiConversationTitle(c.url), time].filter(Boolean).join(" · "), c.url));
+    }
+    select.append(group);
+  }
+  select.value = binding?.url.startsWith("new:") && !drafts.some(d => d.url === binding.url) ? "new" : binding?.url || "";
+  select.onchange = () => void chooseGemini(select.value);
+  const draftsOpen = panel.querySelector<HTMLDetailsElement>("details")?.open || false;
+  if (panel.hasAttribute("data-menu")) {
+    panel.replaceChildren();
+    for (const group of [select, ...Array.from(select.querySelectorAll("optgroup"))]) {
+      if (group.tagName === "OPTGROUP") {
+        const heading = document.createElement("div"); heading.className = "st-pop-label";
+        heading.textContent = (group as HTMLOptGroupElement).label; panel.append(heading);
+      }
+      for (const opt of Array.from(group.children)) {
+        if (!(opt instanceof HTMLOptionElement) || !opt.value) continue;
+        const button = document.createElement("button"); button.type = "button";
+        button.className = "st-text-action"; button.style.display = "block"; button.textContent = opt.text;
+        button.disabled = select.disabled; button.onclick = () => void chooseGemini(opt.value);
+        panel.append(button);
+      }
+    }
+  } else panel.replaceChildren(select);
+  if (drafts.length) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.className = "st-pop-label";
+    summary.textContent = "已保存草稿（" + drafts.length + "）";
+    details.open = draftsOpen;
+    details.append(summary);
+    for (const draft of drafts) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "st-text-action truncate";
+      open.textContent = open.title = draft.title;
+      open.disabled = select.disabled;
+      open.onclick = () => void chooseGemini(draft.url);
+      const remove = document.createElement("button");
+      remove.type = "button"; remove.className = "st-chip-btn"; remove.textContent = "移除";
+      remove.setAttribute("aria-label", "移除本地草稿 " + draft.title);
+      remove.disabled = select.disabled || !profile;
+      remove.onclick = () => void removeGeminiDraft(profile || "",draft.url,draft.title,draftRequests.get(draft.url)||null)
+        .catch(err=>showToast(String(err),true));
+      row.append(open, remove);
+      details.append(row);
+    }
+    panel.append(details);
+  }
+  const canRefresh = binding && !failedChoice && geminiWebState.canRefreshPage;
+  if (canRefresh) panel.append(geminiRefreshPageButton(binding));
+  if (binding && (!geminiWebState.bound || failedChoice) && !(canRefresh && (geminiWebState.refreshingPage || /旧脚本|页面脚本未响应/.test(geminiWebState.error || "")))) {
+    const retry = document.createElement("button"); retry.type = "button"; retry.className = "st-chip-btn";
+    retry.textContent = "重新打开"; retry.disabled = choosingGemini || !geminiWebState.connected;
+    retry.onclick = () => void chooseGemini(binding.url);
+    panel.append(retry);
+  }
+  if (binding && !failedChoice) {
+    const assign = document.createElement("button"); assign.type = "button"; assign.className = "st-chip-btn";
+    assign.textContent = folder ? "更改本地目录" : "关联本地目录";
+    assign.title = folder || "选择此对话在左栏归入的项目目录";
+    assign.disabled = choosingGemini || !desktopBridge?.pickDirectory;
+    assign.onclick = async () => {
+      try {
+        const picked = await desktopBridge?.pickDirectory(folder || undefined);
+        if (picked?.canceled || !picked?.path || !desktopBridge) return;
+        updateGeminiWeb(await desktopBridge.geminiWeb("set_folder", {...binding, folder:picked.path}));
+      } catch (err) { showToast(String(err), true); }
+    };
+    panel.append(assign);
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "st-chip-btn";
+    remove.textContent = binding.url.startsWith("new:") ? "移除草稿" : "移除或删除对话";
+    remove.disabled = choosingGemini;
+    remove.onclick = async () => {
+      const turn = openGeminiTurn(geminiWebState, binding);
+      if (!turn && !binding.url.startsWith("new:")) return requestRemoval({kind:"gemini",id:binding.url,profile:binding.profile});
+      const activeHere = !!turn;
+      if (!window.confirm("从 Bridge 列表移除这个对话？" + (activeHere ? "同时停止跟踪这一轮。" : "") + "Gemini 网页和 Codex 任务会保留。")) return;
+      try {
+        const state = await desktopBridge?.geminiWeb("forget", {profile:binding.profile, url:binding.url, request_id:activeHere ? turn.request_id : undefined});
+        if (state) updateGeminiWeb(state);
+      } catch (e) { showToast(String(e), true); }
+    };
+    panel.append(remove);
+  }
+}
+function attendGemini(request_id?: string) {
+  void desktopBridge?.geminiWeb("attend", {request_id}).catch(err => showToast(String(err), true));
+}
+function geminiAttentionButton(request?: string, label = "去 Gemini 处理") {
+  const button = document.createElement("button"); button.type = "button"; button.className = "st-gemini-btn";
+  button.textContent = label; button.onclick = () => attendGemini(request);
+  return button;
+}
+function setupDraftButton(button:HTMLButtonElement, turn:GeminiWebState["turns"][number], check:NonNullable<GeminiWebState["draftCheck"]>) {
+  button.textContent = check.loading ? "正在核对原草稿…" : check.token ? "继续发送原草稿" : "重新核对原草稿";
+  button.title = check.error || "沿用原项目和 Codex 对话，仅发送已核对的网页草稿";
+  button.disabled = check.loading;
+  button.onclick = async () => {
+    if (check.loading || choosingGemini || failedChoice || !desktopBridge ||
+        reviewableGeminiTurn(geminiWebState)?.request_id !== turn.request_id) return;
+    if (check.token && (selectedProject(currentSnapshot) !== turn.project ||
+        localStorage.getItem(geminiDraftKey(turn.profile,turn.conversation)) !== turn.draft)) {
+      showToast("Bridge 草稿或项目已变化，请先核对原任务。",true);
+      return;
+    }
+    button.disabled = true;
+    try {
+      updateGeminiWeb(await desktopBridge.geminiWeb(check.token ? "continue_draft" : "check_draft",
+        {request_id:turn.request_id, token:check.token}));
+    } catch (e) { showToast(String(e),true); syncGeminiControls(); }
+  };
+}
+async function checkGeminiQuestion(turn: GeminiWebState["turns"][number]) {
+  if (turn.profile !== geminiWebState.binding?.profile || turn.conversation !== geminiWebState.binding?.url) return;
+  const check = geminiWebState.firstCheck?.request_id === turn.request_id ? geminiWebState.firstCheck : null;
+  if (check?.loading) return;
+  if (check?.token && !window.confirm(["确认这是上一轮发送的提问？", check.title, check.canonical, turn.draft || turn.prompt].filter(Boolean).join("\n"))) return;
+  try {
+    const state = await desktopBridge?.geminiWeb(check?.token ? "confirm_first" : "find_first", {request_id:turn.request_id, token:check?.token});
+    if (state) updateGeminiWeb(state);
+  } catch (err) { showToast(String(err), true); }
+}
+function paintGeminiNotice(host: HTMLElement) {
+  const notices = currentSnapshot?.settings.activeController === "gemini" ? geminiHeaderNotices(geminiWebState) : [];
+  const notice = notices.find(n => n.turn.request_id === host.dataset.request) || notices[0];
+  host.hidden = !notice;
+  if (!notice) {
+    if (host.firstChild) host.replaceChildren();
+    return;
+  }
+  const {turn, selected} = notice;
+  // Keep the open popover and keyboard focus through status polls for the same turn.
+  host.dataset.request = turn.request_id;
+  if (!host.firstChild) {
+    host.innerHTML = `<button type="button" class="badge badge-amber" data-notice-toggle></button>
+      <section popover="auto" class="gemini-notice-panel" aria-label="Gemini 轮次状态">
+        <select data-turns aria-label="选择要查看的 Gemini 轮次"></select><strong></strong><p></p><small></small>
+        <details data-continue-picker hidden><summary>选择已有网页对话继续</summary>
+          <select data-continue-chat aria-label="选择要接续的 Gemini 网页对话"></select>
+          <small data-continue-status role="status"></small>
+        </details>
+        <div class="gemini-notice-actions">
+          <button type="button" class="st-gemini-btn" data-select>切回原对话</button>
+          <button type="button" class="st-gemini-btn" data-attend>去 Gemini 处理</button>
+          <button type="button" class="st-gemini-btn" data-find-first>找回网页回复</button>
+          <button type="button" class="st-gemini-btn" data-release>结束本轮</button>
+        </div>
+      </section>`;
+  }
+  const panel = host.querySelector<HTMLElement>("[popover]")!;
+  const turns = panel.querySelector<HTMLSelectElement>("[data-turns]")!;
+  turns.hidden = notices.length < 2;
+  if (!turns.hidden) {
+    const options = notices.map(n => new Option(geminiConversationTitle(n.turn.conversation) + " · " + geminiStatuses[n.turn.status], n.turn.request_id));
+    if (options.some((o,i) => o.value !== turns.options[i]?.value || o.text !== turns.options[i]?.text) || options.length !== turns.length)
+      turns.replaceChildren(...options);
+    turns.value = turn.request_id;
+    turns.onchange = () => { host.dataset.request = turns.value; paintGeminiNotice(host); };
+  }
+  const toggle = host.querySelector<HTMLButtonElement>("[data-notice-toggle]")!;
+  toggle.popoverTargetElement = panel;
+  const review = turn.status === "review" || (selected && geminiWebState.selectionNeedsReview);
+  const resumeClosed = selected && turn.status === "closed" && turn.clickedAt && !turn.confirmedAt && turn.conversation?.startsWith("new:");
+  const picker = panel.querySelector<HTMLDetailsElement>("[data-continue-picker]")!;
+  picker.hidden = !resumeClosed;
+  if (!resumeClosed) picker.open = false;
+  if (resumeClosed) {
+    const dropdown = picker.querySelector<HTMLSelectElement>("[data-continue-chat]")!;
+    const web = geminiWebState.webChats;
+    const chats = [...(geminiWebState.conversations || []), ...(web?.chats || [])];
+    const signature = JSON.stringify(chats.map(c => [c.url, c.title]));
+    if (dropdown.dataset.signature !== signature) {
+      dropdown.dataset.signature = signature;
+      dropdown.replaceChildren(new Option("请选择原聊天", ""), ...chats.map(c => new Option(c.title || c.url, c.url)));
+      dropdown.options[0].disabled = true;
+    }
+    dropdown.disabled = choosingGemini || !geminiWebState.connected || !chats.length;
+    picker.querySelector("[data-continue-status]")!.textContent = web?.loading ? "正在读取网页对话…" : web?.error ||
+      (chats.length ? "" : "请在原 Chrome 配置中打开旧聊天，再展开此列表。");
+    picker.ontoggle = () => { if (picker.open && !picker.hidden && geminiWebState.canReadWebChats) void readWebChats(); };
+    dropdown.onchange = () => {
+      const url = dropdown.value;
+      if (!url) return;
+      const imported = web?.chats.some(c => c.url === url);
+      picker.open = false; panel.hidePopover();
+      dropdown.selectedIndex = 0;
+      void chooseGemini(url, imported ? geminiWebState.catalogProfile : undefined);
+    };
+  }
+  toggle.textContent = resumeClosed ? "Gemini 待接续" : review ? "Gemini 待核对" : turn.status === "tool_confirmation" ? "Gemini 待确认" :
+    ["page_changed", "interrupted"].includes(turn.status) ? "Gemini 待处理" : "Gemini 处理中";
+  panel.querySelector("strong")!.textContent = geminiConversationTitle(turn.conversation);
+  if (notices.length > 1) toggle.textContent += " · " + notices.length;
+  panel.querySelector("p")!.textContent = [selected && geminiWebState.error, turn.detail || geminiStatuses[turn.status]].filter(Boolean).join("\n");
+  panel.querySelector("small")!.textContent = turn.request_id;
+  const select = panel.querySelector<HTMLButtonElement>("[data-select]")!;
+  select.hidden = selected && !failedChoice;
+  select.disabled = choosingGemini;
+  select.onclick = () => { panel.hidePopover(); void chooseGemini(turn.conversation); };
+  const attend = panel.querySelector<HTMLButtonElement>("[data-attend]")!;
+  attend.disabled = !geminiWebState.connected;
+  attend.onclick = () => { panel.hidePopover(); attendGemini(turn.request_id); };
+  const find = panel.querySelector<HTMLButtonElement>("[data-find-first]")!;
+  const check = geminiWebState.firstCheck?.request_id === turn.request_id ? geminiWebState.firstCheck : null;
+  const successor = turn.request_id === geminiWebState.checkSuccessorId;
+  find.hidden = !(selected && geminiWebState.canCheckFirst && (turn.conversation?.startsWith("new:") || successor) && turn.clickedAt && !turn.confirmedAt && (turn.status === "review" || resumeClosed));
+  find.disabled = !!check?.loading;
+  find.textContent = check?.loading ? "正在核对原页…" : resumeClosed ? (check?.token ? "确认并接续" : "接续原对话") :
+    check?.token ? "确认并读取回答" : successor ? "查找本轮提问" : "找回网页回复";
+  if (!find.hidden && (check?.error || check?.canonical)) {
+    panel.querySelector("p")!.textContent = check.error ? check.error + (resumeClosed ? "\n也可以从左栏「Gemini 网页对话」选中原聊天，直接在那段对话里追问。" : "") :
+      [successor ? "已在原位置找到本轮完整提问，请核对。" : "已找到完整首条提问，请核对对话。", check.title, check.canonical].filter(Boolean).join("\n");
+  }
+  find.onclick = () => { void checkGeminiQuestion(turn); };
+  const draft = geminiWebState.draftCheck;
+  if (selected && draft?.request_id === turn.request_id && !turn.receipt && !turn.clickIntentAt) {
+    find.hidden = false;
+    setupDraftButton(find,turn,draft);
+    toggle.textContent = draft.token ? "Gemini 草稿未发送" : "Gemini 待核对";
+    panel.querySelector("p")!.textContent = draft.loading ? "正在核对原页，未点击发送。" : draft.token
+      ? "原页仍有本轮完整草稿，尚未点击发送。将沿用原项目和 Codex 对话。"
+      : [turn.preparationFailure?.reason || turn.detail,draft.error,
+        turn.preparationFailure?.version && "扩展 "+turn.preparationFailure.version+" · 尚未点击发送"].filter(Boolean).join("\n");
+  }
+  const release = panel.querySelector<HTMLButtonElement>("[data-release]")!;
+  release.hidden = !selected || !!failedChoice || turn.status !== "review";
+  release.onclick = () => { panel.hidePopover(); void closeGeminiTurn(turn.request_id); };
+}
+function paintGeminiQuota(panel: HTMLElement) {
+  const {quota, refreshingQuota, connected} = geminiWebState;
+  const refresh = document.createElement("button"); refresh.type = "button"; refresh.className = "st-gemini-btn";
+  refresh.textContent = refreshingQuota ? "正在读取官方面板…" : "刷新额度"; refresh.disabled = !connected || !!refreshingQuota;
+  refresh.onclick = () => {
+    refresh.disabled = true;
+    void desktopBridge?.geminiWeb("quota").then(updateGeminiWeb).catch(err => { paintGeminiQuota(panel); showToast(String(err), true); });
+  };
+  const value = document.createElement("div");
+  const lines = ["Gemini 官方用量"];
+  if (quota?.value) lines.push(quota.value.text, "读取于 " + new Date(quota.value.observedAt).toLocaleString());
+  if (quota && quota.status !== "ok") lines.push((quota.status === "login" ? "需要登录" : "未读到当前用量") +
+    " · 查询于 " + new Date(quota.checkedAt).toLocaleString());
+  value.textContent = lines.join("\n"); value.style.whiteSpace = "pre-wrap";
+  panel.replaceChildren(value, refresh);
+  if (quota?.status === "login") panel.append(geminiAttentionButton());
+}
+let webMcpStarting = false;
+let webMcpHint = "";
+let ngrokStarting = false;
+let ngrokOwned = false;
+let ngrokHint = "";
+function paintGeminiTunnel(panel: HTMLElement) {
+  panel.hidden = !desktopBridge?.startNgrok;
+  if (panel.hidden) { panel.replaceChildren(); return; }
+  const row = document.createElement("div"); row.className = "st-gemini-tunnel-controls";
+  const btn = document.createElement("button"); btn.type = "button"; btn.className = "st-gemini-btn";
+  btn.textContent = ngrokStarting ? "正在启动 ngrok…" : "启动 ngrok"; btn.disabled = ngrokStarting;
+  btn.onclick = async () => {
+    if (ngrokStarting || !desktopBridge?.startNgrok) return;
+    ngrokStarting = true; ngrokHint = "";
+    repaint();
+    try {
+      const state = await desktopBridge.startNgrok();
+      ngrokOwned = state.owned;
+      ngrokHint = "隧道已上线 · " + state.url;
+    } catch (err) { ngrokHint = (err as Error).message.replace(/^.*?Error: /, ""); }
+    finally { ngrokStarting = false; repaint(); }
+  };
+  const repaint = () => document.querySelectorAll<HTMLElement>("bridge-gemini-tunnel").forEach(paintGeminiTunnel);
+  if (desktopBridge?.startWebMcp) {
+    const startWeb = document.createElement("button"); startWeb.type = "button"; startWeb.className = "st-gemini-btn";
+    startWeb.textContent = webMcpStarting ? "正在启动 Web MCP…" : "启动 Web MCP";
+    startWeb.disabled = webMcpStarting;
+    startWeb.onclick = async () => {
+      if (webMcpStarting) return;
+      webMcpStarting = true; webMcpHint = ""; repaint();
+      try {
+        const state = await desktopBridge!.startWebMcp!();
+        webMcpHint = state.reused ? "Web MCP 已在运行" : "Web MCP 已就绪，可以启动 ngrok";
+      } catch (err) { webMcpHint = (err as Error).message.replace(/^.*?Error: /, ""); }
+      finally { webMcpStarting = false; repaint(); }
+    };
+    row.append(startWeb);
+  }
+  btn.disabled ||= webMcpStarting;
+  row.append(btn);
+  if (desktopBridge?.openNgrokInspector) {
+    const inspect = document.createElement("button"); inspect.type = "button"; inspect.className = "st-gemini-btn";
+    inspect.textContent = "查看 HTTP 请求";
+    inspect.onclick = () => {
+      void desktopBridge?.openNgrokInspector?.().catch(err => showToast((err as Error).message.replace(/^.*?Error: /, ""), true));
+    };
+    row.append(inspect);
+  }
+  if (ngrokOwned && desktopBridge?.stopNgrok) {
+    const stop = document.createElement("button"); stop.type = "button"; stop.className = "st-gemini-btn";
+    stop.textContent = "停止 ngrok"; stop.disabled = ngrokStarting;
+    stop.onclick = async () => {
+      try { await desktopBridge?.stopNgrok?.(); ngrokOwned = false; ngrokHint = "Bridge 启动的隧道已停止"; }
+      catch (err) { ngrokHint = (err as Error).message; }
+      repaint();
+    };
+    row.append(stop);
+  }
+  if (webMcpHint || ngrokHint) {
+    const status = document.createElement("span"); status.setAttribute("role", "status");
+    status.textContent = [webMcpHint, ngrokHint].filter(Boolean).join(" · "); status.style.overflowWrap = "anywhere"; row.append(status);
+  }
+  panel.replaceChildren(row);
+}
+const panelSignatures = new WeakMap<HTMLElement,string>();
+function readCodexReply(request_id:string,receipt:NonNullable<GeminiWebState["turns"][number]["receipt"]>) {
+  const dialog=document.createElement("dialog");
+  dialog.className="codex-result-reader";
+  dialog.setAttribute("aria-label","Codex 回复");
+  const bar=document.createElement("header");
+  const title=document.createElement("strong");
+  title.textContent="Codex 回复 · 摘要";
+  const body=document.createElement("div");
+  body.className="codex-result-text";
+  body.tabIndex=0;
+  body.textContent=receipt.summary || "";
+  const meta=document.createElement("small");
+  meta.textContent=[receipt.job_id,receipt.codex_session_id,receipt.model,receipt.reasoning_effort].filter(Boolean).join(" · ");
+  bar.append(title);
+  const button=(text:string, action:()=>void)=>{
+    const b=document.createElement("button");
+    b.type="button"; b.className="st-gemini-btn"; b.textContent=text; b.onclick=action;
+    bar.append(b);
+  };
+  let size=17;
+  const resize=(delta:number)=>{ size=Math.min(30,Math.max(13,size+delta)); body.style.fontSize=size+"px"; };
+  button("字号 −",()=>resize(-2));
+  button("字号 ＋",()=>resize(2));
+  button("复制",()=>void copyTextWithFallback(body.textContent || "").then(ok=>showToast(ok?"已复制":"复制失败",!ok)));
+  button("关闭",()=>dialog.close());
+  dialog.append(bar,meta,body);
+  dialog.onclose=()=>dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  body.focus();
+  void desktopBridge?.geminiWeb("codex_result",{request_id,job_id:receipt.job_id}).then(({text})=>{
+    if (!dialog.open) return;
+    title.textContent="Codex 回复 · 本地记录";
+    if (body.textContent!==text) body.textContent=text;
+  }).catch(()=>{title.textContent="Codex 回复 · 仅有摘要";});
+}
+function paintGeminiReplies(panel: HTMLElement) {
+  if (choosingGemini) {
+    panelSignatures.delete(panel);
+    updateGeminiOutline(panel,[],esc);
+    panel.textContent = "正在切换 Gemini 对话…";
+    return;
+  }
+  const b = displayedGemini();
+  const {current,showPageAction,pageRequestId} = geminiReplyView(geminiWebState,b);
+  const timeline = geminiTimeline(geminiWebState,b);
+  const selected = !!b && !failedChoice && b.url === geminiWebState.binding?.url && b.profile === geminiWebState.binding?.profile;
+  const native = geminiWebState.nativeStatus;
+  const connectionHint = !geminiWebState.connected && native && native !== "connected" ? nativeConnectionHints[native] : "";
+  const review = selected && (geminiWebState.selectionNeedsReview || current.at(-1)?.status === "review");
+  const error = failedChoice?.error || connectionHint || (!review && geminiWebState.error) || "";
+  const scope = JSON.stringify([b?.profile,b?.url]);
+  const signature = JSON.stringify([scope,timeline,current,showPageAction,pageRequestId,error,selected,geminiWebState.bound,
+    geminiWebState.canRefreshPage, geminiWebState.refreshingPage,
+    geminiWebState.canReadHistory,geminiWebState.readingHistory,geminiWebState.hasEarlierHistory,geminiWebState.historyError,geminiWebState.receiptError,
+    geminiWebState.canReadWebChats,geminiWebState.webChats,geminiWebState.conversations]);
+  if (panelSignatures.get(panel) === signature) return;
+  const scroll = panel.closest<HTMLElement>(".st-stage-body, .wo-chat-scroll");
+  const previousHeight = scroll?.scrollHeight || 0;
+  const previousTop = scroll?.scrollTop || 0;
+  const firstIndex = timeline.find(row => row.web)?.web?.index;
+  const prepended = panel.dataset.scope === scope && firstIndex < Number(panel.dataset.firstIndex);
+  panel.dataset.firstIndex = String(firstIndex);
+  const follow = panel.dataset.scope !== scope || (scroll && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 64);
+  panel.dataset.scope = scope;
+  panelSignatures.set(panel,signature);
+  const header = document.createElement("header");
+  const title = document.createElement("strong");
+  title.textContent = b?.url.startsWith("https:") ? geminiConversationTitle(b.url) : "Gemini 对话";
+  header.append(title);
+  const expanded=new Set(Array.from(panel.querySelectorAll<HTMLDetailsElement>(".codex-result-row details[open]"),d=>d.dataset.request));
+  panel.replaceChildren(header);
+  if (selected && geminiWebState.canReadHistory) {
+    const controls = document.createElement("span");
+    function historyButton(label:string, earlier:boolean) {
+      const button = document.createElement("button");
+      button.type = "button"; button.className = "st-gemini-btn";
+      button.disabled = !!geminiWebState.readingHistory; button.textContent = label;
+      button.onclick = () => void desktopBridge?.geminiWeb("refresh_history", {profile:b?.profile,url:b?.url,earlier})
+        .then(updateGeminiWeb).catch(err => showToast(String(err),true));
+      controls.append(button);
+    }
+    if (geminiWebState.hasEarlierHistory) historyButton("查看更早问答",true);
+    historyButton(geminiWebState.readingHistory ? "正在读取…" : "刷新网页回复",false);
+    header.append(controls);
+  }
+  if (error || (selected && geminiWebState.historyError)) {
+    const status = document.createElement("p"); status.setAttribute("role","status");
+    status.textContent = [error,selected && geminiWebState.historyError].filter(Boolean).join(" · ");
+    panel.append(status);
+  }
+  if (selected && b && geminiWebState.canRefreshPage && (geminiWebState.refreshingPage || /页面脚本|旧脚本/.test(error)))
+    panel.append(geminiRefreshPageButton(b));
+  else if (showPageAction) panel.append(geminiAttentionButton(pageRequestId));
+  if (!timeline.length) {
+    const empty = document.createElement("p");
+    empty.textContent = b?.url.startsWith("https:") ? "尚未读到此对话中能配对的提问和回复。" : "新对话将在这里显示每轮提问和回复。";
+    panel.append(empty);
+    if (!b?.url.startsWith("https:") && geminiWebState.canReadWebChats) {
+      const web = geminiWebState.webChats;
+      const read = document.createElement("button");
+      read.type = "button"; read.className = "st-gemini-btn"; read.disabled = !!web?.loading;
+      read.textContent = web?.loading ? "正在读取…" : "查找已有网页对话"; read.onclick = () => void readWebChats();
+      panel.append(read);
+      if (web && !web.loading) {
+        const chats = [...(geminiWebState.conversations || []), ...web.chats];
+        if (chats.length) {
+          const picker = document.createElement("select"); picker.className = "select select-compact";
+          picker.setAttribute("aria-label","选择已有网页对话");
+          picker.add(new Option("选择已有网页对话",""));
+          for (const chat of chats) picker.add(new Option(chat.title || chat.url,chat.url));
+          picker.onchange = () => { if (picker.value) void chooseGemini(picker.value,
+            web.chats.some(c => c.url === picker.value) ? geminiWebState.catalogProfile : undefined); };
+          panel.append(picker);
+        } else empty.textContent = web.error || "未发现可读取的网页对话。请在原 Chrome 配置中打开需要的聊天。";
+      }
+    }
+  }
+  appendGeminiTurns(panel,timeline,geminiStatuses);
+  if ((follow || prepended) && scroll && timeline.length) queueMicrotask(() => {
+    if (panel.isConnected) scroll.scrollTop = prepended ? previousTop + scroll.scrollHeight - previousHeight : scroll.scrollHeight;
+  });
+  const dispatches = visibleGeminiDispatches(current);
+  if (dispatches.length) {
+    const articles=panel.querySelectorAll<HTMLElement>(".gemini-chat-turn");
+    if (geminiWebState.receiptError || dispatches.some(t => !t.receipt?.job_id)) {
+      const refresh = document.createElement("button");
+      refresh.type = "button"; refresh.className = "st-gemini-btn"; refresh.textContent = "刷新回执";
+      refresh.onclick = refreshGeminiWeb;
+      panel.append(refresh);
+    }
+    for (const turn of dispatches) {
+      const article=articles[timeline.findIndex(item=>item.turn===turn)] || panel;
+      const heading = document.createElement("strong");
+      heading.textContent = "Codex 派单回执";
+      article.append(heading);
+      const row = document.createElement("div");
+      row.className="codex-result-row";
+      if (turn.receipt?.status === "rejected") {
+        row.textContent = "派单被拒绝 · " + turn.receipt.summary;
+        article.append(row);
+        continue;
+      }
+      row.textContent = turn.receipt ? [turn.receipt.work_order_id, turn.receipt.job_id, turn.receipt.status,
+        turn.receipt.review_note || (turn.receipt.pending_review && "结果待主控读取")].filter(Boolean).join(" · ") :
+        geminiWebState.receiptError || "网页已确认提问，尚未收到 Codex 派单回执";
+      row.title = turn.request_id;
+      if (turn.receipt?.codex_session_id) {
+        const id = document.createElement("div");
+        id.textContent = "Codex 对话 · " + turn.receipt.codex_session_id;
+        row.append(id);
+      }
+      if (turn.receipt?.summary) {
+        const receipt=turn.receipt;
+        const open=document.createElement("button");
+        open.type="button"; open.className="st-gemini-btn"; open.textContent="大窗阅读";
+        open.onclick=()=>readCodexReply(turn.request_id,receipt);
+        row.append(open);
+        if (receipt.model || receipt.reasoning_effort) row.append(" · "+(receipt.model || "CLI 默认")+" / "+receipt.reasoning_effort);
+        const details = document.createElement("details");
+        details.dataset.request=turn.request_id;
+        details.open=expanded.has(turn.request_id);
+        const summary = document.createElement("summary"); summary.textContent = "查看 Codex 结果";
+        const result = document.createElement("div"); result.className="codex-result-text"; result.textContent = turn.receipt.summary;
+        details.append(summary, result);
+        row.append(details);
+      }
+      article.append(row);
+    }
+  }
+  updateGeminiOutline(panel,timeline,esc);
+}
+function openGeminiModels(trigger: HTMLButtonElement) {
+  const binding=displayedGemini();
+  if (!binding || !desktopBridge?.geminiWeb || !geminiWebState.bound) return showToast("请先选择已就绪的 Gemini 对话",true);
+  const dialog=document.createElement("dialog");
+  dialog.className="gemini-model-dialog";
+  dialog.setAttribute("aria-label","Gemini 模型与思考级别");
+  const title=document.createElement("strong");
+  title.textContent="Gemini 网页 · 模型与思考级别";
+  const status=document.createElement("p");
+  status.setAttribute("role","status");
+  const controls=document.createElement("div");
+  const hint=document.createElement("p");
+  hint.textContent="选择后立即切换当前网页对话。只列出可识别且未锁定的选项，不发送消息。";
+  const close=document.createElement("button"), retry=document.createElement("button");
+  close.type=retry.type="button";
+  close.className=retry.className="st-gemini-btn";
+  close.textContent="关闭"; retry.textContent="重新读取";
+  close.onclick=()=>dialog.close();
+  dialog.append(title,hint,status,controls,retry,close);
+  dialog.onclose=()=>dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  const read=async (change?:{key:string;name:string})=>{
+    retry.disabled=true;
+    controls.replaceChildren();
+    status.textContent=change ? "正在切换并核对网页选择…" : "正在读取当前对话的模型菜单…";
+    try {
+      const options=await desktopBridge.geminiWeb("model_menu",{...binding,change});
+      if (!dialog.open) return;
+      const value=[options.model,options.effort].filter(Boolean).join(" · ");
+      status.textContent=value ? "网页当前选择 · "+value : "网页没有明确标出当前选择";
+      if (trigger.isConnected) trigger.textContent=value ? "Gemini · "+value : "Gemini 模型与思考";
+      for (const key of ["models","efforts"] as const) {
+        const label=document.createElement("label");
+        label.textContent=key==="models" ? "模型" : "思考级别";
+        const select=document.createElement("select");
+        select.className="select";
+        select.add(new Option(options[key].length ? "选择…" : "网页当前未提供可识别选项",""));
+        select.options[0].disabled=true;
+        for (const name of options[key]) select.add(new Option(name,name));
+        select.value=(key==="models" ? options.model : options.effort) || "";
+        select.disabled=!options[key].length;
+        select.onchange=()=>void read({key,name:select.value});
+        label.append(select);
+        controls.append(label);
+      }
+    } catch (err) { status.textContent=String(err); }
+    finally { retry.disabled=false; }
+  };
+  retry.onclick=()=>void read();
+  void read();
+}
+if (window.customElements && !customElements.get("bridge-gemini-replies")) {
+  customElements.define("bridge-gemini-workspace",class extends HTMLElement {
+    connectedCallback() {
+      if (this.querySelector(".gemini-height-grip")) return;
+      bindGeminiWorkspace(this, text=>void copyGeminiTaskPrompt(text,selectedProject(currentSnapshot)),()=>void openGeminiWeb());
+    }
+  });
+  customElements.define("bridge-gemini-models",class extends HTMLElement {
+    connectedCallback() {
+      const button=document.createElement("button");
+      button.className="st-gemini-btn"; button.type="button"; button.textContent="Gemini 模型与思考";
+      button.onclick=()=>openGeminiModels(button);
+      this.replaceChildren(button);
+    }
+  });
+  customElements.define("bridge-gemini-notice", class extends HTMLElement {
+    connectedCallback() { paintGeminiNotice(this); }
+  });
+  customElements.define("bridge-gemini-tunnel", class extends HTMLElement {
+    connectedCallback() { paintGeminiTunnel(this); }
+  });
+  customElements.define("bridge-gemini-quota", class extends HTMLElement {
+    connectedCallback() { paintGeminiQuota(this); }
+  });
+  customElements.define("bridge-gemini-picker", class extends HTMLElement {
+    connectedCallback() { paintGeminiPicker(this); }
+  });
+  customElements.define("bridge-gemini-list", class extends HTMLElement {
+    connectedCallback() { paintGeminiList(this); }
+  });
+  customElements.define("bridge-gemini-replies", class extends HTMLElement {
+    connectedCallback() { paintGeminiReplies(this); queueMicrotask(syncGeminiControls); }
+  });
+}
+function updateGeminiWeb(state: GeminiWebState) {
+  const before = geminiWebState;
+  if (state.instance === before.instance && (state.revision || 0) < (before.revision || 0)) return;
+  if (before.refreshingPage && !before.autoRefreshingPage && !state.refreshingPage && state.instance === before.instance && state.bound &&
+      before.binding?.url === state.binding?.url && before.binding?.profile === state.binding?.profile) showToast("Gemini 页面已就绪");
+  for (const turn of state.turns) {
+    const existing = before.turns.find(t => t.request_id === turn.request_id);
+    reconcileGeminiTurn(localStorage, turn);
+    if (turn.newKey && turn.conversation) {
+      const oldKey = geminiDraftKey(turn.profile, turn.newKey);
+      const oldDraft = localStorage.getItem(oldKey);
+      if (oldDraft !== null) {
+        const key = geminiDraftKey(turn.profile, turn.conversation);
+        localStorage.setItem(key, oldDraft);
+        const request = localStorage.getItem(oldKey + ".request");
+        if (request) localStorage.setItem(key + ".request", request);
+        localStorage.removeItem(oldKey + ".request");
+        localStorage.removeItem(oldKey);
+      }
+    }
+    if (turn.confirmedAt && !existing?.confirmedAt && turn.draft) {
+      const key = geminiDraftKey(turn.profile, turn.conversation);
+      if (localStorage.getItem(key + ".request") === turn.request_id && localStorage.getItem(key) === turn.draft) {
+        localStorage.removeItem(key + ".request");
+        localStorage.removeItem(key);
+        document.querySelectorAll<HTMLTextAreaElement>("textarea[data-gemini-draft]").forEach(el => {
+          if (el.dataset.geminiDraft === key && el.value === turn.draft) el.value = "";
+        });
+      }
+    }
+    if (!turn.receipt && existing?.receipt) turn.receipt = existing.receipt;
+  }
+  geminiWebState = state;
+  syncDesktopPolling();
+  if (before.binding?.profile !== state.binding?.profile || before.binding?.url !== state.binding?.url) {
+    document.querySelectorAll("bridge-project-relay").forEach(el => el.dispatchEvent(new Event("project-change")));
+  }
+  document.querySelectorAll<HTMLElement>("bridge-gemini-quota").forEach(paintGeminiQuota);
+  syncGeminiControls();
+  document.querySelectorAll<HTMLElement>("bridge-gemini-replies").forEach(paintGeminiReplies);
+  if (state.turns.some(turn => turn.dispatchKey && turn.status === "completed" &&
+      !before.turns.some(t => t.request_id === turn.request_id && t.status === "completed"))) refreshGeminiWeb();
+}
+let geminiRefreshPending = false;
+let lastGeminiRefreshAt = 0;
+function refreshGeminiWeb() {
+  if (geminiRefreshPending || !desktopBridge?.geminiWeb) return;
+  geminiRefreshPending = true;
+  lastGeminiRefreshAt = Date.now();
+  void desktopBridge.geminiWeb("status").then(updateGeminiWeb).catch(() => {}).finally(() => { geminiRefreshPending = false; });
+}
+const submittingGeminiChats = new Set<string>();
+function prepareWebDispatch(project:string, draft:string, binding:ReturnType<typeof displayedGemini>, handoff = false) {
+  const choice = handoff ? undefined : selectedCodexTarget(project, binding);
+  const execution = handoff ? undefined : selectedCodexExecution(project);
+  const once = handoff ? undefined : webOnce(project,binding);
+  return prepareGeminiMessage(localStorage, project, draft, binding, choice, handoff ? undefined : async (target:Record<string,unknown>) => {
+    let codex_target=target;
+    if (desktopBridge && binding?.profile && binding.url) {
+      const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([binding.profile,binding.url])));
+      const chat_key=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");
+      codex_target={...target,chat_key};
+    }
+    await callServer("app_project_relay", {project_id:project, codex_target});
+    const current = displayedGemini();
+    if (current?.profile !== binding?.profile || current?.url !== binding?.url ||
+        selectedProject(currentSnapshot) !== project || selectedCodexTarget(project, current) !== choice ||
+        selectedCodexExecution(project) !== execution || webOnce(project,current) !== once) {
+      throw Error("所选项目或对话已变化，请核对草稿后重试");
+    }
+  },once ? {...execution,...once} : execution);
+}
+async function sendGeminiWeb(raw: string, projectId?: string, relay_ticket?: string) {
+  const binding = geminiWebState.binding;
+  const scope = JSON.stringify([binding?.profile,binding?.url]);
+  if (!raw.trim() || submittingGeminiChats.has(scope)) return;
+  submittingGeminiChats.add(scope);
+  try {
+    if (!desktopBridge?.geminiWeb) throw new Error("请从 Bridge 桌面窗口发送");
+    const selection = binding?.url;
+    if (!selection || !geminiCanSend()) throw new Error(geminiWebState.error || "请等待所选对话就绪和上一轮结束");
+    localStorage.setItem(geminiDraftKey(geminiWebState.binding?.profile, selection), raw);
+    const project = selectedProject(currentSnapshot) || projectId || "";
+    const once = !relay_ticket ? webOnce(project,binding) : undefined;
+    const {copied, ...message} = await prepareWebDispatch(project, raw, binding, !!relay_ticket);
+    if (copied) throw new Error("本轮消息已复制，请先核对网页是否已手动发送");
+    if (selection !== displayedGemini()?.url || binding?.profile !== displayedGemini()?.profile || !geminiCanSend()) throw new Error("所选对话已变化，请核对草稿");
+    localStorage.setItem(geminiDraftKey(geminiWebState.binding?.profile, selection) + ".request", message.request_id);
+    const state = await desktopBridge.geminiWeb("send", {selection, profile:binding.profile, relay_ticket, ...message});
+    if (state.turns.some(t=>t.request_id===message.request_id && t.status!=="rejected")) consumeWebOnce(project,binding,once);
+    updateGeminiWeb(state);
+  } catch (e) { showToast(String(e), true); }
+  finally { submittingGeminiChats.delete(scope); }
+}
+async function closeGeminiTurn(requestId?: string) {
+  try {
+    const binding = geminiWebState.binding;
+    const latest = openGeminiTurn(geminiWebState);
+    if (requestId && (latest?.request_id !== requestId || latest.status !== "review")) return;
+    if (latest && webTurnOpen(latest.status)) {
+      if (latest.conversation !== geminiWebState.binding?.url) throw new Error("请先选择发出本轮提问的对话");
+      if (!["review", "interrupted", "page_changed", "tool_confirmation"].includes(latest.status)) throw new Error("网页正在处理本轮消息");
+      if (!window.confirm("请先核对网页。确认结束本轮并停止找回回答？")) return;
+      await desktopBridge?.geminiWeb("release", { request_id: latest.request_id });
+    }
+    if (binding && !latest && hasUnassignedGeminiTurn(localStorage) &&
+        window.confirm("还有一条尚未关联对话的手动任务。已核对原网页，结束这条手动任务？")) finishManualTurn(localStorage);
+    finishManualTurn(window.localStorage, latest?.request_id, binding);
+    const project=selectedProject(currentSnapshot);
+    consumeWebOnce(project,binding,webOnce(project,binding));
+    showToast("已结束本轮");
+  } catch (e) { showToast(String(e), true); }
+}
+async function copyGeminiTaskPrompt(rawTask: string, projectId?: string): Promise<boolean> {
+  const binding = displayedGemini();
+  if (openGeminiTurn(geminiWebState, binding)) {
+    showToast("请先核对当前网页消息并结束本轮", true);
+    return false;
+  }
+  const project = selectedProject(currentSnapshot) || projectId || "";
+  let formatted: string;
+  let requestId: string;
+  try {
+    const message = await prepareWebDispatch(project, rawTask, binding);
+    requestId = message.request_id;
+    formatted = message.text;
+    if (currentSnapshot?.settings.projectRelay?.projectId === project) {
+      const card = await callServer<{handoffText?: string; handoffHasJobs?: boolean}>("app_project_relay", {project_id: project});
+      if (card.handoffText) formatted = geminiHandoffPrompt(formatted, rawTask, requestId, {text: card.handoffText, hasJobs: card.handoffHasJobs ?? true});
+    }
+  } catch (error) {
+    showToast(String(error), true);
+    return false;
+  }
+  const ok = await copyTextWithFallback(formatted);
+  if (ok) {
+    markManualCopy(window.localStorage, requestId, binding);
+    showToast("已复制给 Gemini 的消息，请在原对话核对后手动发送。");
+  } else {
+    showToast("复制失败，请手动选中文本复制", true);
+  }
+  return ok;
+}
+
+async function openGeminiWeb(): Promise<void> {
+  try {
+    if (desktopBridge?.geminiWeb && geminiWebState.connected) {
+      await desktopBridge.geminiWeb("attend");
+      return;
+    }
+    if (desktopBridge?.openExternalUrl) {
+      await desktopBridge.openExternalUrl(GEMINI_WEB_URL);
+      showToast("已在默认浏览器打开 Gemini 网页");
+      return;
+    }
+    window.open(GEMINI_WEB_URL, "_blank", "noopener,noreferrer");
+  } catch (err) {
+    showToast(`打开 Gemini 失败: ${String(err)}`, true);
+  }
+}
+
+const saveRelay = installProjectRelay(() => currentSnapshot, callServer, async project => {
+  const pending = currentSnapshot?.settings.projectRelay;
+  if (!pending || pending.projectId !== project) throw new Error("此项目没有待接手的任务");
+  const prompt = "请接手这个项目，先核对原任务状态，再告诉我下一步。";
+  if (pending.controller === "gemini") await sendGeminiWeb(prompt, project, pending.ticket);
+  else {
+    const snap = await callServer<Snapshot>("app_overseer_send", {prompt, relay_project: project,
+      relay_ticket: pending.ticket, session_id: activeSessionId, scope});
+    const id = snap.overseerThreads?.[0]?.id;
+    if (id) { selectedOverseerId = id; overseerDraftMode = false; }
+    applySnapshot(snap);
+    if (id && frontendMode === "studio") studioFrontend?.openOverseerThread(id);
+  }
+}, message => showToast(message, true), displayedGemini, () => desktopBridge?.checkWebDispatch,
+async (project,target,packet,binding)=>{
+  if (selectedProject(currentSnapshot)!==project) throw Error("项目已变化，请重新预览");
+  if (target==="gemini") {
+    if (!desktopBridge || !binding?.profile || !binding.url || !geminiCanSend() ||
+        displayedGemini()?.profile!==binding.profile || displayedGemini()?.url!==binding.url) throw Error("请先核对原网页对话");
+    updateGeminiWeb(await desktopBridge.geminiWeb("send",{project,taskContext:true,selection:binding.url,
+      profile:binding.profile,request_id:packet.ticket,text:packet.prompt}));
+    return;
+  }
+  const result=await callServer<{thread?:string;job?:string}>("app_project_relay",{project_id:project,
+    context:{op:"deliver",ticket:packet.ticket}});
+  if (result.thread) {selectedOverseerId=result.thread;overseerDraftMode=false;}
+  if (result.job) selectedJobId=result.job;
+  await fetchSnapshot(true);
+  if (result.thread && frontendMode==="studio") studioFrontend?.openOverseerThread(result.thread);
+  if (result.job) showToast("已创建只读任务 "+result.job);
+});
+
+async function switchActiveController(next: ActiveController): Promise<Snapshot | null> {
+  try {
+    const project = selectedProject(currentSnapshot);
+    if (project) await saveRelay(project);
+    const snap = await callServer<Snapshot>("app_update_settings", {
+      session_id: activeSessionId,
+      scope,
+      selected_job_id: selectedJobId || undefined,
+      ...(project && {relay_project: project}), activeController: next,
+    });
+    renderedOverseerKey = null;
+    applySnapshot(snap);
+    const confirmed = snap.settings.activeController || "agy";
+    if (confirmed === "gemini" && desktopBridge?.geminiWeb) void desktopBridge.geminiWeb("activate").then(updateGeminiWeb).catch(e => showToast(String(e), true));
+    showToast(
+      confirmed === "gemini"
+        ? "服务端已切换主控为：Gemini 网页（仅 Gemini 网页可派新任务，AGY 派单已暂停）"
+        : "服务端已切换主控为：AGY（仅 AGY 可派新任务，Gemini 网页派单已暂停）"
+    );
+    return snap;
+  } catch (err) {
+    showToast(`切换主控失败: ${String(err)}`, true);
+    return null;
   }
 }
 
@@ -1826,58 +3093,6 @@ function overseerModeLabel(mode: string): string {
   return "plan 只读";
 }
 
-function syncOverseerFamilySelects(
-  snap: Snapshot | null,
-  famSel: HTMLSelectElement,
-  tierSel: HTMLSelectElement,
-  modelId: string,
-  defaultLabel: string
-): void {
-  const families = groupOverseerModels(snap, modelId);
-  const sel = resolveOverseerSelection(families, modelId);
-  famSel.innerHTML = [
-    `<option value=""${!sel.family ? " selected" : ""}>${esc(defaultLabel)}</option>`,
-    ...families.map((g) => `<option value="${esc(g.family)}"${g.family === sel.family ? " selected" : ""}>${esc(g.family)}</option>`),
-  ].join("");
-  famSel.value = sel.family;
-  const group = families.find((g) => g.family === sel.family);
-  if (group) {
-    tierSel.disabled = false;
-    tierSel.innerHTML = group.tiers
-      .map((t) => `<option value="${esc(t.id)}"${t.id === sel.id ? " selected" : ""}>${esc(t.tier)}</option>`)
-      .join("");
-    tierSel.value = sel.id;
-  } else {
-    tierSel.disabled = true;
-    tierSel.innerHTML = `<option value="">跟随默认</option>`;
-    tierSel.value = "";
-  }
-}
-
-function handleOverseerFamilyChange(
-  snap: Snapshot | null,
-  famSel: HTMLSelectElement,
-  tierSel: HTMLSelectElement
-): string {
-  const famName = famSel.value;
-  if (!famName) {
-    tierSel.disabled = true;
-    tierSel.innerHTML = `<option value="">跟随默认</option>`;
-    tierSel.value = "";
-    return "";
-  }
-  const families = groupOverseerModels(snap);
-  const group = families.find((g) => g.family === famName);
-  if (!group) return "";
-  const prevTier = tierSel.options[tierSel.selectedIndex]?.textContent || "";
-  const picked = pickTierInFamily(group, prevTier);
-  tierSel.disabled = false;
-  tierSel.innerHTML = group.tiers
-    .map((t) => `<option value="${esc(t.id)}"${t.id === picked.id ? " selected" : ""}>${esc(t.tier)}</option>`)
-    .join("");
-  tierSel.value = picked.id;
-  return picked.id;
-}
 
 const GOAL_ICON_SVG = `<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`;
 let classicNewOvGoalOn = false;
@@ -2301,6 +3516,14 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
   const listEl = $("overseer-list");
   const detailEl = $("overseer-detail-container");
   if (!listEl || !detailEl) return;
+  if (snap.settings.activeController === "gemini") {
+    if (lastClassicOvListSig !== "gemini") {
+      listEl.innerHTML = "<bridge-gemini-list></bridge-gemini-list>";
+      lastClassicOvListSig = "gemini";
+    }
+    renderOverseerDetail(null, snap, preserveDetail);
+    return;
+  }
 
   const threads = snap.overseerThreads || [];
   const allOrders = snap.workOrders || [];
@@ -2308,6 +3531,7 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
   if (threads.length && !overseerDraftMode && (!selectedOverseerId || !threads.some((t) => t.id === selectedOverseerId))) {
     selectedOverseerId = threads[0].id;
   }
+  saveAgySelection("classic", {threadId: selectedOverseerId, creating: overseerDraftMode, resume: classicResumeAgyConv});
   const clOvSig = [
     selectedOverseerId || "",
     overseerDraftMode ? "1" : "0",
@@ -2341,6 +3565,7 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
       .slice(0, limit)
       .map(
         (c) => `
+        <div class="rail-entry">
         <div class="item-row" data-resume-agy-conv="${esc(c.id)}" data-resume-agy-title="${esc(c.title)}" style="cursor:pointer" title="点击接续：${esc(c.title)} (${esc(c.id)})">
           <div class="item-row-top">
             <div class="row grow" style="min-width:0; gap:6px">
@@ -2353,6 +3578,8 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
             <span>${esc(c.modifiedAt || "")}</span>
             ${c.size ? `<span class="mono">${esc(c.size)}</span>` : ""}
           </div>
+        </div>
+        ${isDesktopMode ? removalButton("agy",esc(c.id),esc(c.title || c.id)) : ""}
         </div>`
       )
       .join("");
@@ -2475,6 +3702,7 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
           const draftCount = linkedWos.filter((o) => o.status === "draft").length;
           const runningWo = linkedWos.some((o) => o.status === "dispatched" || o.status === "rework");
           return `
+            <div class="rail-entry">
             <div class="item-row${sel}" data-ov-id="${esc(t.id)}">
               <div class="item-row-top">
                 <div class="row grow" style="min-width:0; gap:6px">
@@ -2489,6 +3717,8 @@ function renderOverseer(snap: Snapshot, preserveDetail = false): void {
                 <span class="grow"></span>
                 <span>${fmtRelTime(t.updatedAt)}</span>
               </div>
+            </div>
+            ${isDesktopMode ? removalButton("overseer",esc(t.id),esc(t.title || t.id)) : ""}
             </div>
           `;
         })
@@ -2530,14 +3760,18 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
   if (!host) return;
 
   if (!thread) {
+    const activeCtrl: ActiveController = snap.settings.activeController || "agy";
+    const isGeminiCtrl = activeCtrl === "gemini";
+    const regProjects = snap.registeredProjects?.length ? snap.registeredProjects : ["bridge-smoke"];
+    const newStageKey = `NEW:${activeCtrl}`;
     // New Overseer conversation composer — preserve user input during background polls
-    if (preserveDetail && host.querySelector('[data-ov-new="1"]')) {
+    if (preserveDetail && renderedOverseerKey === newStageKey && host.querySelector('[data-ov-new="1"]')) {
       return;
     }
-    renderedOverseerKey = "NEW";
+    renderedOverseerKey = newStageKey;
     const recentDirs = collectRecentDirectories(snap);
     const defaultCwd = classicResumeAgyConv?.cwd || recentDirs[0] || "";
-    const savedPrompt = overseerDraftByThread.get("__new__") || "";
+    const savedPrompt = isGeminiCtrl ? "" : overseerDraftByThread.get("__new__") || "";
     const localAgyConvs = snap.agyConversations || [];
     const mountedByConvId = new Map<string, OverseerThread>();
     for (const t of snap.overseerThreads || []) {
@@ -2545,13 +3779,24 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
     }
     host.innerHTML = `
       <div class="wo-chat-shell" data-ov-new="1">
+        ${isGeminiCtrl ? geminiWorkspaceStart : ""}
         <div class="wo-chat-scroll">
-          <div class="wo-chat-inner ov-welcome-inner">
+          <div class="wo-chat-inner ov-welcome-inner${isGeminiCtrl ? " gemini-welcome" : ""}">
             <div class="ov-welcome-hero">
               <div class="ov-hero-copy">
-                <div class="ov-eyebrow mono">ANTIGRAVITY · OVERSEER</div>
-                <h2 class="ov-hero-title">向主控下达命令</h2>
-                <p class="ov-hero-sub">主控负责拆解方案、派发 Codex 写码与评审，并在验收前独立核查 Diff 与测试。</p>
+                <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:6px">
+                  <div class="ov-eyebrow mono" style="margin-bottom:0">${isGeminiCtrl ? "GEMINI WEB · ACTIVE CONTROLLER" : "ANTIGRAVITY · OVERSEER"}</div>
+                  <div class="st-ctrl-switch" role="group" aria-label="切换主控">
+                    <button type="button" class="st-ctrl-btn${activeCtrl === "agy" ? " active" : ""}" data-cl-switch-ctrl="agy">AGY</button>
+                    <button type="button" class="st-ctrl-btn${activeCtrl === "gemini" ? " active" : ""}" data-cl-switch-ctrl="gemini">Gemini 网页</button>
+                  </div>
+                </div>
+                <h2 class="ov-hero-title">${isGeminiCtrl ? "Gemini 网页主控模式" : "向主控下达命令"}</h2>
+                <p class="ov-hero-sub">${
+                  isGeminiCtrl
+                    ? "选择或新建 Gemini 对话，在这里发送消息并查看回答。"
+                    : "主控负责拆解方案、派发 Codex 写码与评审，并在验收前独立核查 Diff 与测试。"
+                }</p>
               </div>
               <div class="ov-flow-steps">
                 <div class="ov-flow-step"><span class="ov-step-num mono">01</span><strong>下达目标</strong><span>说明需求与硬约束</span></div>
@@ -2562,7 +3807,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
 
             <div class="card ov-setup-card">
               <div class="card-body" style="gap:12px">
-                <div>
+                ${isGeminiCtrl ? "" : `<div>
                   <label class="field-label" for="inp-ov-cwd">项目工作目录</label>
                   <div class="row" style="gap:6px">
                     <input id="inp-ov-cwd" class="input grow mono" value="${esc(defaultCwd)}" placeholder="例如 D:\\agy-codex-bridge" />
@@ -2590,7 +3835,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
                   </div>
                   <div class="grow" style="min-width:165px">
                     <label class="field-label" for="sel-ov-new-family">主控模型</label>
-                    <select id="sel-ov-new-family" class="select select-compact"></select>
+                    <select id="sel-ov-new-family" data-agy-tiers="sel-ov-new-model" class="select select-compact"></select>
                   </div>
                   <div style="min-width:110px">
                     <label class="field-label" for="sel-ov-new-model">主控推理</label>
@@ -2609,7 +3854,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
                   ${
                     localAgyConvs.length
                       ? `<div class="grow" style="min-width:220px">
-                          <label class="field-label" for="sel-ov-resume-conv">续接本机 Antigravity 对话（可选）</label>
+                          <label class="field-label" for="sel-ov-resume-conv">选择对话</label>
                           <select id="sel-ov-resume-conv" class="select select-compact">
                             <option value="">+ 新建全新 Antigravity 对话</option>
                             ${localAgyConvs
@@ -2631,16 +3876,17 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
                       ${classicResumeAgyConv ? `<button id="btn-ov-resume-clear" class="btn btn-xs btn-ghost" type="button">清除</button>` : ""}
                     </div>
                   </div>
-                </div>
+                </div>`}
               </div>
             </div>
+            ${isGeminiCtrl ? "<bridge-gemini-replies></bridge-gemini-replies>" : ""}
           </div>
         </div>
 
         <div class="wo-composer">
           <div class="conv-composer-box">
             ${
-              classicResumeAgyConv
+              !isGeminiCtrl && classicResumeAgyConv
                 ? `<div class="st-resume-banner">
                     <span class="st-resume-banner-tag">续接本地主控</span>
                     <span class="truncate">${esc(classicResumeAgyConv.title)}</span>
@@ -2649,19 +3895,44 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
                   </div>`
                 : ""
             }
-            <div id="cl-new-ov-goal-dock">${renderClassicGoalDockHtml(classicNewOvGoalOn, classicNewOvGoalText, "cl-new-ov-goal-input", `data-cl-new-ov-goal-off="1"`)}</div>
-            <textarea id="ov-new-prompt" class="conv-composer-input" rows="3" placeholder="告诉 Antigravity 主控你想做什么（例如：让 Codex 先只读评审某模块风险，再开 worktree 重构并跑完测试向我汇报）…">${esc(savedPrompt)}</textarea>
+            <div id="cl-new-ov-goal-dock">${isGeminiCtrl ? "" : renderClassicGoalDockHtml(classicNewOvGoalOn, classicNewOvGoalText, "cl-new-ov-goal-input", `data-cl-new-ov-goal-off="1"`)}</div>
+            ${isGeminiCtrl ? "" : "<bridge-project-relay></bridge-project-relay>"}
+            <textarea id="ov-new-prompt" ${isGeminiCtrl ? "data-gemini-draft" : ""} class="conv-composer-input" rows="3" placeholder="${
+              isGeminiCtrl
+                ? "告诉 Gemini 你想达成什么…"
+                : "告诉 Antigravity 主控你想做什么（例如：让 Codex 先只读评审某模块风险，再开 worktree 重构并跑完测试向我汇报）…"
+            }">${esc(savedPrompt)}</textarea>
             <div class="conv-composer-bar">
-              <div class="row" style="gap:8px; min-width:0; flex:1">
-                <button id="btn-cl-new-ov-goal" type="button" class="st-goal-toggle${classicNewOvGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">${GOAL_ICON_SVG}<span>Goal</span></button>
-                <span class="muted truncate" style="font-size:11.5px">主控将在本地以 hop=0 运行，可自动调用 Codex Bridge · Enter 发送</span>
-              </div>
-              <button id="btn-ov-start" type="button" class="btn btn-xs btn-primary"${overseerSending ? " disabled" : ""}>${overseerSending ? "启动中…" : "发给主控 ↵"}</button>
+              ${
+                isGeminiCtrl
+                  ? `<div class="row" style="gap:6px; margin-left:auto; flex-wrap:wrap">
+                      ${geminiMentionButtonHtml}
+                      <button type="button" id="btn-cl-gemini-send" data-gemini-send${geminiCanSend() ? "" : " disabled"} class="st-gemini-btn primary">发送到 Gemini</button>
+                    </div>`
+                  : `<div class="row" style="gap:8px; min-width:0; flex:1">
+                      <button id="btn-cl-new-ov-goal" type="button" class="st-goal-toggle${classicNewOvGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">${GOAL_ICON_SVG}<span>Goal</span></button>
+                      <span class="muted truncate" style="font-size:11.5px">主控将在本地以 hop=0 运行，可自动调用 Codex Bridge · Enter 发送</span>
+                    </div>
+                    <button id="btn-ov-start" type="button" class="btn btn-xs btn-primary"${overseerSending ? " disabled" : ""}>${overseerSending ? "启动中…" : "发给主控 ↵"}</button>`
+              }
             </div>
           </div>
         </div>
+        ${isGeminiCtrl ? geminiWorkspaceEnd : ""}
       </div>
     `;
+
+    host.querySelectorAll<HTMLButtonElement>("[data-cl-switch-ctrl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.clSwitchCtrl as ActiveController;
+        if (next && next !== activeCtrl) void switchActiveController(next);
+      });
+    });
+    $("btn-cl-gemini-send")?.addEventListener("click", () => {
+      const input = $("ov-new-prompt") as HTMLTextAreaElement | null;
+      const project = selectedProject(currentSnapshot);
+      void sendGeminiWeb(input?.value || "", project);
+    });
 
     host.querySelectorAll<HTMLButtonElement>("[data-ov-pick-cwd]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2739,6 +4010,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
           cwd: ($("inp-ov-cwd") as HTMLInputElement | null)?.value.trim() || undefined,
         };
       }
+      saveAgySelection("classic", {threadId: selectedOverseerId, creating: overseerDraftMode, resume: classicResumeAgyConv});
     });
 
     const newPromptEl = $("ov-new-prompt") as HTMLTextAreaElement | null;
@@ -2820,7 +4092,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
         return cmds;
       });
       newPromptEl.addEventListener("input", () => {
-        overseerDraftByThread.set("__new__", newPromptEl.value);
+        if (!isGeminiCtrl) overseerDraftByThread.set("__new__", newPromptEl.value);
         resize();
       });
       newPromptEl.addEventListener("keydown", (e) => {
@@ -2859,9 +4131,14 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
     .join(",");
   const qKey = queueKeyForOverseer(thread.id);
   const gKey = goalKeyForOverseer(thread.id);
-  const nextKey = `${thread.id}:${thread.status}:${thread.updatedAt}:${thread.turns.length}:${lastTurn?.response?.length || 0}:${lastTurn?.steps?.length || 0}:${thread.tokenUsage?.totalTokens || 0}:${linkedSig}:${queueSignature(qKey)}:${goalSignature(gKey)}:${scheduledRetrySignature(qKey)}:${handoffLinksSignature(`OV:${thread.id}`, thread.id, "overseer")}:${snap.quotaSummary?.updatedAt || ""}`;
+  const activeCtrl: ActiveController = snap.settings.activeController || "agy";
+  const isGeminiCtrl = activeCtrl === "gemini";
+  const regProjects = snap.registeredProjects?.length ? snap.registeredProjects : ["bridge-smoke"];
+  const nextKey = `${thread.id}:${activeCtrl}:${thread.status}:${thread.updatedAt}:${thread.turns.length}:${lastTurn?.response?.length || 0}:${lastTurn?.steps?.length || 0}:${thread.tokenUsage?.totalTokens || 0}:${linkedSig}:${queueSignature(qKey)}:${goalSignature(gKey)}:${scheduledRetrySignature(qKey)}:${handoffLinksSignature(`OV:${thread.id}`, thread.id, "overseer")}:${snap.quotaSummary?.updatedAt || ""}`;
 
-  const existingShell = host.querySelector<HTMLElement>(`.wo-chat-shell[data-ov-thread="${CSS.escape(thread.id)}"]`);
+  const existingShell = host.querySelector<HTMLElement>(
+    `.wo-chat-shell[data-ov-thread="${CSS.escape(thread.id)}"][data-ov-ctrl="${CSS.escape(activeCtrl)}"]`
+  );
   if (preserveDetail && existingShell && renderedOverseerKey === nextKey) {
     return;
   }
@@ -2902,11 +4179,15 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
   const headerHtml = `
     <div class="wo-anchor-top">
       <div class="grow" style="min-width:0">
-        <div class="row-wrap" style="gap:5px">
+        <div class="row-wrap" style="gap:5px; align-items:center">
           <span class="badge ${statusBadgeClass(thread.status)}" style="font-size:11px; padding:1px 7px">${esc(overseerStatusLabel(thread.status))}</span>
           <span class="badge badge-mono badge-outline" style="font-size:11px; padding:1px 7px">${esc(thread.id)}</span>
           <span class="badge badge-outline" style="font-size:11px; padding:1px 7px">${esc(overseerModeLabel(thread.mode))}</span>
           ${thread.tokenUsage ? `<span class="badge badge-mono" style="font-size:11px; padding:1px 7px" title="${esc(fmtUsageTooltip(thread.tokenUsage))}">主控 ${fmtTokens(thread.tokenUsage.totalTokens)} tok</span>` : ""}
+          <div class="st-ctrl-switch" role="group" aria-label="切换主控">
+            <button type="button" class="st-ctrl-btn${activeCtrl === "agy" ? " active" : ""}" data-cl-switch-ctrl="agy">AGY</button>
+            <button type="button" class="st-ctrl-btn${activeCtrl === "gemini" ? " active" : ""}" data-cl-switch-ctrl="gemini">Gemini 网页</button>
+          </div>
         </div>
         <div class="wo-anchor-title" title="${esc(thread.title)}">${esc(thread.title)}</div>
         <div class="muted mono truncate" style="font-size:11px; margin-top:1px">${esc(thread.cwd)}${thread.conversationId ? ` · conv ${esc(thread.conversationId.slice(0, 8))}` : ""}</div>
@@ -3036,7 +4317,8 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
     wasNearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 64;
     headerEl.innerHTML = headerHtml;
     const inner = scrollEl.querySelector(".wo-chat-inner") as HTMLElement;
-    inner.innerHTML = `<div class="conv-stream">${turnsHtml}</div>`;
+    if (!isGeminiCtrl || !inner.querySelector("bridge-gemini-replies"))
+      inner.innerHTML = isGeminiCtrl ? "<bridge-gemini-replies></bridge-gemini-replies>" : `<div class="conv-stream">${turnsHtml}</div>`;
     const queueSlot = existingShell.querySelector(".conv-queue-slot");
     if (queueSlot) queueSlot.innerHTML = ovQueueHtml;
     const qgSlot = existingShell.querySelector("#cl-ov-qguard") as HTMLElement | null;
@@ -3061,7 +4343,12 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
     if (statusSlot) statusSlot.innerHTML = composerStatusHtml;
     const actionSlot = existingShell.querySelector(".conv-composer-action");
     if (actionSlot) {
-      actionSlot.innerHTML = isRunning
+      actionSlot.innerHTML = isGeminiCtrl
+        ? `<div class="row" style="gap:5px">
+             ${geminiMentionButtonHtml}
+             <button type="button" id="btn-cl-ov-gemini-send" data-gemini-send${geminiCanSend() ? "" : " disabled"} class="st-gemini-btn primary">发送到 Gemini</button>
+           </div>`
+        : isRunning
         ? `<div class="row" style="gap:5px">
              <button id="btn-ov-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
              <button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮完成后自动发）">排队 ↵</button>
@@ -3070,13 +4357,14 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
     }
   } else {
     host.innerHTML = `
-      <div class="wo-chat-shell" data-ov-thread="${esc(thread.id)}">
+      <div class="wo-chat-shell" data-ov-thread="${esc(thread.id)}" data-ov-ctrl="${esc(activeCtrl)}">
         <div class="wo-anchor-header">${headerHtml}</div>
+        ${isGeminiCtrl ? geminiWorkspaceStart : ""}
         <div class="turn-stage-split">
           <div class="wo-chat-scroll">
-            <div class="wo-chat-inner"><div class="conv-stream">${turnsHtml}</div></div>
+            <div class="wo-chat-inner">${isGeminiCtrl ? "<bridge-gemini-replies></bridge-gemini-replies>" : `<div class="conv-stream">${turnsHtml}</div>`}</div>
           </div>
-          <aside class="turn-rail" id="cl-ov-turn-rail"></aside>
+          ${isGeminiCtrl ? "" : '<aside class="turn-rail" id="cl-ov-turn-rail"></aside>'}
         </div>
         <div class="wo-composer">
           <div class="conv-composer-box">
@@ -3084,16 +4372,21 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
             <div id="cl-ov-handoff" class="hoff-slot"></div>
             <div id="cl-ov-advisor" class="tadv-slot"></div>
             <div class="conv-queue-slot">${ovQueueHtml}</div>
-            <div id="cl-ov-goal-dock">${ovGoalDockHtml}</div>
-            <textarea id="ov-reply-input" class="conv-composer-input" rows="2" placeholder="继续向 Antigravity 主控下达指令（思考中回车自动排队，Ctrl+Enter 立即打断并引导）…">${esc(overseerDraftByThread.get(thread.id) || "")}</textarea>
+            <div id="cl-ov-goal-dock">${isGeminiCtrl ? "" : ovGoalDockHtml}</div>
+            ${isGeminiCtrl ? "" : "<bridge-project-relay></bridge-project-relay>"}
+            <textarea id="ov-reply-input" ${isGeminiCtrl ? "data-gemini-draft" : ""} class="conv-composer-input" rows="2" placeholder="${
+              isGeminiCtrl
+                ? "告诉 Gemini 你想达成什么…"
+                : "继续向 Antigravity 主控下达指令（思考中回车自动排队，Ctrl+Enter 立即打断并引导）…"
+            }">${esc(isGeminiCtrl ? "" : overseerDraftByThread.get(thread.id) || "")}</textarea>
             <div class="conv-composer-bar">
-              <div class="row" style="gap:6px; min-width:0; flex:1; flex-wrap:wrap">
+              <div class="row" style="gap:6px; min-width:0; flex:1; flex-wrap:wrap" ${isGeminiCtrl ? "hidden" : ""}>
                 <select id="sel-ov-reply-mode" class="select select-compact conv-sandbox-select" title="本轮主控模式">
                   <option value="auto"${thread.mode === "auto" ? " selected" : ""}>auto</option>
                   <option value="accept-edits"${thread.mode === "accept-edits" ? " selected" : ""}>accept-edits</option>
                   <option value="plan"${thread.mode === "plan" ? " selected" : ""}>plan</option>
                 </select>
-                <select id="sel-ov-reply-family" class="select select-compact conv-sandbox-select" style="max-width:140px" title="本轮主控模型家族"></select>
+                <select id="sel-ov-reply-family" data-agy-tiers="sel-ov-reply-model" class="select select-compact conv-sandbox-select" style="max-width:140px" title="本轮主控模型家族"></select>
                 <select id="sel-ov-reply-model" class="select select-compact conv-sandbox-select" style="max-width:88px" title="本轮主控推理强度 / 档位"></select>
                 <select id="sel-ov-codex-model" class="select select-compact conv-sandbox-select" style="max-width:145px" title="Codex 被控端模型（主控派发时生效）">
                   ${renderModelOptionsHtml(getCodexModels(snap, snap.settings.model), snap.settings.model || "", "Codex: 默认", esc)}
@@ -3109,7 +4402,12 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
               </div>
               <div class="conv-composer-action">
                 ${
-                  isRunning
+                  isGeminiCtrl
+                    ? `<div class="row" style="gap:5px">
+                         ${geminiMentionButtonHtml}
+                         <button type="button" id="btn-cl-ov-gemini-send" data-gemini-send${geminiCanSend() ? "" : " disabled"} class="st-gemini-btn primary">发送到 Gemini</button>
+                       </div>`
+                    : isRunning
                     ? `<div class="row" style="gap:5px">
                          <button id="btn-ov-composer-abort" type="button" class="btn btn-xs btn-destructive">停止</button>
                          <button id="btn-ov-composer-send" type="button" class="btn btn-xs btn-primary" title="加入待发队列（本轮完成后自动发）">排队 ↵</button>
@@ -3120,6 +4418,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
             </div>
           </div>
         </div>
+        ${isGeminiCtrl ? geminiWorkspaceEnd : ""}
       </div>
     `;
     headerEl = host.querySelector(".wo-anchor-header") as HTMLElement;
@@ -3272,7 +4571,7 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
         return cmds;
       });
       replyEl.addEventListener("input", () => {
-        overseerDraftByThread.set(thread.id, replyEl.value);
+        if (!isGeminiCtrl) overseerDraftByThread.set(thread.id, replyEl.value);
         autoResize();
         window.clearTimeout(classicAdvisorTimer);
         classicAdvisorTimer = window.setTimeout(() => {
@@ -3511,6 +4810,17 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
   scrollEl.querySelectorAll<HTMLButtonElement>("[data-ov-abort]").forEach((btn) => {
     btn.addEventListener("click", () => void doAbort());
   });
+  host.querySelectorAll<HTMLButtonElement>("[data-cl-switch-ctrl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.clSwitchCtrl as ActiveController;
+      if (next && next !== activeCtrl) void switchActiveController(next);
+    });
+  });
+  $("btn-cl-ov-gemini-send")?.addEventListener("click", () => {
+      const input = $("ov-reply-input") as HTMLTextAreaElement | null;
+      const project = selectedProject(currentSnapshot);
+      void sendGeminiWeb(input?.value || "", project);
+    });
   $("btn-ov-composer-abort")?.addEventListener("click", () => void doAbort());
   $("btn-ov-composer-send")?.addEventListener("click", () => void sendOverseerMessage(thread.id));
   bindClassicQueueTray(host, qKey, "ov-reply-input", overseerDraftByThread, thread.id);
@@ -3592,6 +4902,11 @@ async function sendOverseerMessage(threadId: string | null, overridePrompt?: str
   const isNew = !threadId;
   const inputEl = (isNew ? $("ov-new-prompt") : $("ov-reply-input")) as HTMLTextAreaElement | null;
   const rawPrompt = (overridePrompt ?? inputEl?.value ?? overseerDraftByThread.get(threadId || "__new__") ?? "").trim();
+  if (currentSnapshot?.settings.activeController === "gemini") {
+    const project = selectedProject(currentSnapshot);
+    await sendGeminiWeb(rawPrompt, project);
+    return;
+  }
   if (!rawPrompt) {
     showToast("请先输入要发给 Antigravity 主控的指令", true);
     inputEl?.focus();
@@ -4058,6 +5373,11 @@ function renderTurnResponseBodyHtml(turn: JobTurn, isLastTurn: boolean, linkedJo
 
 function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDetail = false): void {
   const host = $("order-detail-container");
+  if (wo?.changeRequest) {
+    renderedOrderKey=null;
+    renderChangeOrder(host,wo,snap,callServer,applySnapshot);
+    return;
+  }
   if (!wo) {
     renderedOrderKey = null;
     host.innerHTML = `<div class="empty-state">在左侧选择一份工单，或点右上角「+ 派活」发起新对话</div>`;
@@ -5013,6 +6333,7 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
       activeReviewSubtab = btn.dataset.reviewTab as typeof activeReviewSubtab;
       renderedOrderKey = null;
       renderWorkOrderDetail(wo, snap, false);
+      if (activeReviewSubtab==="diff") void fetchSnapshot(false);
     });
   });
 
@@ -5605,6 +6926,7 @@ function renderJobDetail(job: JobDetail | null): void {
     btn.addEventListener("click", () => {
       activeJobSubtab = btn.dataset.subtab as typeof activeJobSubtab;
       renderJobDetail(job);
+      if (activeJobSubtab==="diff") void fetchSnapshot(false);
     });
   });
 
@@ -5964,6 +7286,7 @@ function renderLocalSessions(): void {
           const sel = s.id === selectedLocalThreadId ? " selected" : "";
           const lease = getThreadLease(s.id);
           return `
+            <div class="rail-entry">
             <div class="item-row${sel}" data-local-id="${esc(s.id)}">
               <div class="item-row-top">
                 <span class="item-title" title="${esc(s.title)}">${esc(s.title || s.id)}</span>
@@ -5979,6 +7302,8 @@ function renderLocalSessions(): void {
                 <span class="grow"></span>
                 <span>${fmtRelTime(s.updatedAt)}</span>
               </div>
+            </div>
+            ${isDesktopMode ? removalButton("codex",esc(s.id),esc(s.title || s.id)) : ""}
             </div>
           `;
         })
@@ -6869,11 +8194,47 @@ function maybeAdvanceGoals(snap: Snapshot): void {
   }
 }
 
-function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
+function applySnapshot(snap: Snapshot, isSilentPoll = false, token?:string, unchanged=false): void {
   if (currentSnapshot && snap.settings.revision < currentSnapshot.settings.revision) {
     snap = { ...snap, settings: currentSnapshot.settings };
+    token = undefined;
   }
+  snapshotToken = token;
+  // Preserved composers and open popovers survive a background catalog update.
+  // Keep unsent local selections, even when they differ from the saved default.
+  if (!unchanged && currentSnapshot && snap.overseerModels !== currentSnapshot.overseerModels &&
+      JSON.stringify(snap.overseerModels) !== JSON.stringify(currentSnapshot.overseerModels)) {
+    document.querySelectorAll<HTMLSelectElement>("select[data-agy-tiers]").forEach(family=>{
+      const tier = $<HTMLSelectElement>(family.dataset.agyTiers!);
+      if (tier) syncOverseerFamilySelects(snap, family, tier, tier.value, family.options[0]?.text || "主控默认模型");
+    });
+  }
+  const relayChanged = snap.settings.activeController !== currentSnapshot?.settings.activeController ||
+    JSON.stringify(snap.projectLongTasks)!==JSON.stringify(currentSnapshot?.projectLongTasks) ||
+    snap.settings.projectRelay?.ticket !== currentSnapshot?.settings.projectRelay?.ticket ||
+    String(snap.registeredProjects) !== String(currentSnapshot?.registeredProjects);
   currentSnapshot = snap;
+  document.querySelectorAll<HTMLElement>("bridge-gemini-notice").forEach(paintGeminiNotice);
+  if (relayChanged) document.querySelectorAll("bridge-project-relay").forEach(el => el.dispatchEvent(new Event("project-change")));
+  document.querySelectorAll<HTMLElement>("[data-long-project]").forEach(el=>{
+    const row=snap.longTasks?.find(j=>j.status==="running" && j.projectId===el.dataset.longProject);
+    const text=row?describeTask(row):"";
+    if (el.textContent!==text) el.textContent=text;
+  });
+  const binding = geminiWebState.binding;
+  const checkLateReceipt = Date.now() - lastGeminiRefreshAt >= 30000;
+  if (snap.settings.activeController === "gemini" && geminiWebState.turns.some(t => t.dispatchKey &&
+    (["sent", "generating", "tool_confirmation"].includes(t.status) || (t.receipt?.job_id && !["succeeded", "failed", "cancelled", "interrupted"].includes(t.receipt.status)) ||
+      (checkLateReceipt && !t.receipt?.job_id && t.confirmedAt && binding && t.conversation === binding.url && t.profile === binding.profile)))) {
+    refreshGeminiWeb();
+  }
+  if (unchanged) {
+    // Queue retries, goals and late receipts have timers independent of the snapshot.
+    maybeDrainQueues(snap);
+    maybeAdvanceGoals(snap);
+    syncDesktopPolling();
+    return;
+  }
   if (snap.activeSessionId && !activeSessionId && !(isDesktopMode && scope === "all")) {
     activeSessionId = snap.activeSessionId;
   }
@@ -6940,19 +8301,32 @@ function applySnapshot(snap: Snapshot, isSilentPoll = false): void {
   }
 }
 
-async function fetchSnapshot(silent = false): Promise<void> {
+async function fetchSnapshot(silent = false, opts?: { refreshQuota?: boolean; periodic?: boolean }): Promise<void> {
   const reqId = ++snapshotReqSeq;
+  snapshotPending++;
   try {
-    const snap = await callServer<Snapshot>("app_get_snapshot", {
+    const args = {
       session_id: activeSessionId,
       scope,
       selected_job_id: selectedJobId || undefined,
-      include_diff: activeTab === "orders" || activeJobSubtab === "diff" || activeJobSubtab === "overview",
-    });
+      include_diff: frontendMode==="studio" ? !!document.querySelector('[data-st-otab="diff"].active') :
+        (activeTab==="orders" && activeReviewSubtab==="diff") || (activeTab==="tasks" && activeJobSubtab==="diff"),
+      ...(opts?.refreshQuota ? { refresh_quota: true } : {}),
+    };
+    const base=currentSnapshot;
+    const packet=desktopBridge?.pollSnapshot && await desktopBridge.pollSnapshot(args,base ? snapshotToken : undefined);
+    const snap = packet ? unpackSnapshot(packet,base) : await callServer<Snapshot>("app_get_snapshot",args);
     if (reqId !== snapshotReqSeq) return;
-    applySnapshot(snap, silent);
+    if (packet && base!==currentSnapshot && opts?.periodic) return;
+    applySnapshot(snap, silent && !args.include_diff,packet?.token,!!(opts?.periodic && packet?.same));
   } catch (err) {
     if (reqId === snapshotReqSeq && !silent) showToast(`刷新失败: ${String(err)}`, true);
+  } finally {
+    snapshotPending--;
+    if (!snapshotPending && pendingTurnUpdate) {
+      pendingTurnUpdate=false;
+      if (desktopInterval) void fetchSnapshot(true);
+    }
   }
 }
 
@@ -7000,8 +8374,88 @@ function openOrResumeAgyConversation(convId: string, title?: string, explicitCwd
 }
 
 function bindEvents(): void {
+  document.addEventListener("click", async event => {
+    const button = (event.target as Element)?.closest?.<HTMLButtonElement>("button[data-refresh-agy-models]");
+    if (!button || button.disabled) return;
+    const settings = currentSnapshot?.settings;
+    if (settings?.activeController !== "agy") return showToast("请先切换到 AGY 主控", true);
+    if (standalonePreview) return showToast("预览模式无法读取本机 AGY 模型", true);
+    button.disabled = true;
+    button.textContent = "读取中…";
+    try {
+      const result = await callServer<Snapshot>("app_get_snapshot", {refresh_models:true, scope, session_id:activeSessionId});
+      if (!currentSnapshot || currentSnapshot.settings.activeController !== "agy" ||
+          currentSnapshot.settings.proxyUrl !== settings.proxyUrl) return;
+      // Polls and edits continue while the CLI is running. Only take its new model list.
+      applySnapshot({...currentSnapshot, overseerModels:result.overseerModels}, true);
+      showToast("已刷新 AGY 模型");
+    } catch (error) {
+      showToast(String(error), true);
+    } finally {
+      button.disabled = false;
+      button.textContent = "刷新模型";
+    }
+  });
+  document.addEventListener("keydown", e => ignoreDuplicateGeminiEnter(e,geminiCanSend),true);
+  document.addEventListener("click", e => {
+    const target = e.target as HTMLElement;
+    const mention = target?.closest?.("[data-gemini-mention]");
+    if (mention) {
+      const input = mention.closest(".st-composer, .conv-composer-box")?.querySelector<HTMLTextAreaElement>("textarea[data-gemini-draft]");
+      if (input && !choosingGemini) insertGeminiMention(input);
+    } else if (target?.closest?.("[data-gemini-finish-turn]")) {
+      void closeGeminiTurn();
+    }
+  });
   document.addEventListener("click", (e) => {
-    const convBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-resume-agy-conv]");
+    const target = e.target as HTMLElement | null;
+    const copyBtn = target?.closest<HTMLButtonElement>("[data-md-copy-code]");
+    if (copyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const text = copyBtn.closest(".md-code-block")?.querySelector("pre code")?.textContent ?? "";
+      const markCopied = () => {
+        copyBtn.textContent = "✓ 已复制";
+        copyBtn.classList.add("is-copied");
+        const prevTimer = Number(copyBtn.dataset.copyTimer || 0);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const timer = window.setTimeout(() => {
+          copyBtn.textContent = "复制";
+          copyBtn.classList.remove("is-copied");
+          delete copyBtn.dataset.copyTimer;
+        }, 1600);
+        copyBtn.dataset.copyTimer = String(timer);
+        showToast("已复制到剪贴板");
+      };
+      void (async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          markCopied();
+        } catch {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+            markCopied();
+          } catch {
+            showToast("复制失败，请手动选中文本复制", true);
+          }
+        }
+      })();
+      return;
+    }
+
+    const remove = target?.closest<HTMLElement>("[data-remove-kind]");
+    if (remove && remove.closest("#st-rail-list, #history-list, #overseer-list")) {
+      void requestRemoval({kind:remove.dataset.removeKind as RemovalTarget["kind"],id:remove.dataset.removeId!});
+      return;
+    }
+    const convBtn = target?.closest<HTMLElement>("[data-resume-agy-conv]");
     if (!convBtn) return;
     const convId = (convBtn.dataset.resumeAgyConv || "").trim();
     if (!convId) return;
@@ -7202,9 +8656,15 @@ function bindEvents(): void {
   });
 
   $("btn-switch-studio")?.addEventListener("click", () => toggleFrontendMode());
+  $("btn-help").addEventListener("click", openHelp);
 
   window.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "F1" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat) openHelp();
+      return;
+    }
     if (e.key === "F2" || (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "v")) {
       e.preventDefault();
       toggleFrontendMode();
@@ -7421,6 +8881,11 @@ function bindEvents(): void {
   $("btn-pill-close")?.addEventListener("click", () => void desktopBridge?.quitApp());
 
   $("btn-overseer-new")?.addEventListener("click", () => {
+    if (currentSnapshot?.settings.activeController === "gemini") {
+      switchTab("overseer");
+      void chooseGemini("new");
+      return;
+    }
     overseerDraftMode = true;
     renderedOverseerKey = null;
     switchTab("overseer");
@@ -7734,6 +9199,13 @@ async function init(): Promise<void> {
       openBtwDrawer: (btwCtx, initialQuestion, autoSend) => getBtwDrawer().open(btwCtx, initialQuestion, autoSend),
       toggleBtwDrawer: (btwCtx) => getBtwDrawer().toggle(btwCtx),
       compactWorkOrder,
+      openGeminiWeb,
+      copyGeminiTaskPrompt,
+      sendGeminiWeb,
+      geminiCanSend,
+      geminiConversationCount: () => geminiSidebarChats(geminiWebState, readGeminiDraft).length,
+      chooseGemini,
+      switchActiveController,
     });
   }
   applyFrontendMode(savedFrontend === "classic" ? "classic" : "studio", false);
@@ -7741,6 +9213,13 @@ async function init(): Promise<void> {
 
   if (window.codexBridgeDesktop?.platform === "desktop") {
     desktopBridge = window.codexBridgeDesktop;
+    document.addEventListener("click",e=>{
+      if (!(e.target as HTMLElement)?.closest?.("[data-bridge-resources]")) return;
+      if (!desktopBridge?.resources || !desktopBridge.setResourceMode) return showToast("请重启新版桌面端",true);
+      showResources(desktopBridge as ResourceApi,()=>void fetchSnapshot(true),()=>currentSnapshot,callServer);
+    });
+    desktopBridge.onGeminiWeb?.(updateGeminiWeb);
+    refreshGeminiWeb();
     isDesktopMode = true;
     scope = "all";
     activeSessionId = undefined;
@@ -7749,6 +9228,10 @@ async function init(): Promise<void> {
     if (healthTitle) healthTitle.textContent = "桌面端引擎控制与版本探测（不影响 CLI 会话）";
 
     desktopBridge.onWindowStateChange((st) => applyDesktopWindowState(st));
+    desktopBridge.onTurnSettled?.(()=>{
+      if (snapshotPending) pendingTurnUpdate=true;
+      else if (desktopInterval) void fetchSnapshot(true);
+    });
     desktopBridge.onSummaryChange((summary) => {
       desktopSummary = summary;
       renderDesktopPill(summary);
@@ -7759,16 +9242,12 @@ async function init(): Promise<void> {
     });
 
     try {
-      const [st, summary] = await Promise.all([
-        desktopBridge.getWindowState(),
-        desktopBridge.getDesktopSummary().catch(() => null),
-      ]);
+      const st = await desktopBridge.getWindowState();
       applyDesktopWindowState(st);
-      if (summary) {
-        desktopSummary = summary;
-        renderDesktopPill(summary);
-      }
-      await fetchSnapshot(false);
+      if (st.collapsed || !st.visible) {
+        desktopSummary = await desktopBridge.getDesktopSummary().catch(()=>null);
+        renderDesktopPill(desktopSummary);
+      } else await fetchSnapshot(false);
       syncDesktopPolling();
     } catch (err) {
       showToast(`桌面桥接初始化失败: ${String(err)}`, true);

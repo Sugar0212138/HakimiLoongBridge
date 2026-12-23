@@ -76,6 +76,7 @@ export const MOCK_SNAPSHOT: Snapshot = {
   settings: {
     model: "gpt-6.2-astra",
     reasoningEffort: "high",
+    activeController: "agy",
     sandbox: "read-only",
     engineMode: "auto",
     workOrderMode: "write-confirm",

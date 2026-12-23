@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "ACBridge Gemini",
+  "version": "4.2.20",
+  "incognito": "not_allowed",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyza7L96iTVUMx7WYfrLQZcmPN/Us+ULcp4Zu4xilGt81NHZ+mXzANpejPxdj9vfiRv/SXauJCv6SjXh3B/qagJdZaCl0+7JsLC7YHYINrTsOMZIl+oNOeU6V8Fz8GgwrwKKXYntACVFvdiDXhObZRSIM+80C4IXzEtIQU0O2CZSpo7k7Z7QJNA4Ei+I2ywVq8LZBobEbnuXgobxV1HVkIgeZWHQsEWpI/QtIXmzn2vMq4qJWS/lMJOAJtl3r5i1BQxK4Uos/pMpQWhC8XYsCcFqrlwPOCh7cUGOBOJLcOuYXKW100+3pfn23I5KjLeujyGSt6+GgWJkDBeiWF4nXYwIDAQAB",
+  "permissions": ["nativeMessaging", "storage", "alarms", "scripting"],
+  "host_permissions": ["https://gemini.google.com/*"],
+  "background": {"service_worker": "worker.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "绑定 Gemini 对话"},
+  "content_scripts": [{"matches": ["https://gemini.google.com/*"], "js": ["page.js", "usage.js", "deletions.js"], "run_at": "document_idle"}]
+}

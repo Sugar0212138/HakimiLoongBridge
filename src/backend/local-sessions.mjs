@@ -123,6 +123,31 @@ async function metadata(file) {
   }
   return {};
 }
+// Resume must verify the actual rollout, even when a stale index row still exists.
+export async function localSessionCwd(id, home = codexHome()) {
+  const { rows, locate } = await catalog(home, false);
+  return verifiedSessionCwd(id,rows,locate);
+}
+// Share a single directory scan across the picker, including stale rows for
+// sessions removed by Codex or the desktop client.
+export async function localSessionCwds(ids, home = codexHome()) {
+  const result = new Map();
+  if (!ids.length) return result;
+  const { rows, locate } = await catalog(home,false);
+  for (const id of ids) {
+    const cwd = await verifiedSessionCwd(id,rows,locate).catch(()=>undefined);
+    if (cwd) result.set(id,cwd);
+  }
+  return result;
+}
+async function verifiedSessionCwd(id,rows,locate) {
+  const { file } = await locate(rows.get(id) || { id });
+  if (!file) return;
+  const meta = await metadata(file);
+  if (meta.id === id && typeof meta.cwd === "string" && path.isAbsolute(meta.cwd)) {
+    return fs.realpath(meta.cwd);
+  }
+}
 function summary(row, meta, lookupStatus) {
   return { id: row.id, title: row.thread_name || row.title || row.id, updatedAt: row.updated_at || meta.timestamp || "",
     cwd: meta.cwd || row.cwd, cliVersion: meta.cli_version, source: typeof meta.source === "string" ? meta.source : undefined,
@@ -175,10 +200,19 @@ export async function readRolloutTokenUsage(threadId, home = codexHome()) {
 }
 
 export async function readLocalSession({ thread_id, tail_turns = 12, include_tools = false,
-  max_chars_per_turn = 4000, max_total_chars = 32000 }, home = codexHome()) {
+  max_chars_per_turn = 4000, max_total_chars = 32000 }, home = codexHome(), cache) {
   const { rows, locate } = await catalog(home, false);
   const row = rows.get(thread_id) || { id: thread_id };
   const { file, lookupStatus } = await locate(row);
+  const version = async () => {
+    const stat = await fs.stat(file, {bigint:true});
+    return JSON.stringify([file,String(stat.ino),String(stat.mtimeNs),String(stat.ctimeNs),String(stat.size),
+      thread_id,row.thread_name,row.title,row.updated_at,row.cwd,tail_turns,include_tools,max_chars_per_turn,max_total_chars]);
+  };
+  const generation = cache?.generation;
+  const key = cache && file && await version();
+  const hit = key && cache.get(key);
+  if (hit) return hit;
   const warnings = new Set(), turns = [];
   let total = 0, truncated = false, meta = {}, chars = 0, previous, tokenUsage;
   if (file) for await (const record of records(file, w => warnings.add(w))) {
@@ -204,8 +238,30 @@ export async function readLocalSession({ thread_id, tail_turns = 12, include_too
     turns.push({ role: turn.role, text, ts: record.timestamp }); chars += text.length;
     while (turns.length > tail_turns || chars > max_total_chars) { chars -= turns.shift().text.length; truncated = true; }
   }
-  return LocalSessionDetailSchema.parse({ ...summary(row, meta, lookupStatus), truncated, turns,
+  const detail = LocalSessionDetailSchema.parse({ ...summary(row, meta, lookupStatus), truncated, turns,
     totalTurnsFound: total, parseWarnings: [...warnings], ...(tokenUsage && { tokenUsage }) });
+  if (key && key === await version().catch(()=>null)) cache.put(key,detail,generation);
+  return detail;
+}
+
+export function createModelReader(home = codexHome()) {
+  // The source includes long model instructions. Retain only UI presets.
+  let previous;
+  const files = ["models_cache.json","config.toml"].map(name=>path.join(home,name));
+  return async () => {
+    const versions = await Promise.all(files.map(async file=>{
+      try {
+        const s = await fs.stat(file,{bigint:true});
+        return [s.ino,s.size,s.mtimeNs,s.ctimeNs].join(":");
+      } catch(e) { return e.code==="ENOENT" ? "-" : null; }
+    }));
+    const key=versions.join("/");
+    if (!versions.includes(null) && previous?.key===key) return previous.presets;
+    const presets=await readCachedCodexModels(home);
+    if (presets.length && !versions.includes(null)) previous={key,presets};
+    else previous=undefined;
+    return presets;
+  };
 }
 
 export async function readCachedCodexModels(home = codexHome()) {
@@ -255,45 +311,71 @@ export async function readCachedCodexModels(home = codexHome()) {
   return presets;
 }
 
-function formatCodexWindowLabel(windowMinutes, fallbackName) {
+function formatCodexWindowLabel(windowMinutes, fallbackName, prefix = "Codex") {
   const mins = Number(windowMinutes);
-  if (mins === 10080) return "Codex · 周限额";
-  if (mins === 300) return "Codex · 5小时限额";
-  if (Number.isFinite(mins) && mins >= 1440) return `Codex · ${Math.round(mins / 1440)}天限额`;
-  if (Number.isFinite(mins) && mins >= 60) return `Codex · ${Math.round(mins / 60)}小时限额`;
-  return fallbackName ? `Codex · ${fallbackName}` : "Codex · 限额";
+  if (mins === 10080) return `${prefix} · 周限额`;
+  if (mins === 300) return `${prefix} · 5小时限额`;
+  if (Number.isFinite(mins) && mins >= 1440) return `${prefix} · ${Math.round(mins / 1440)}天限额`;
+  if (Number.isFinite(mins) && mins >= 60) return `${prefix} · ${Math.round(mins / 60)}小时限额`;
+  return fallbackName ? `${prefix} · ${fallbackName}` : `${prefix} · 限额`;
 }
 
-function parseCodexRateLimits(rl) {
-  if (!rl || typeof rl !== "object") return [];
+function parseResetTimestamp(resetsRaw) {
+  if (typeof resetsRaw === "number" && Number.isFinite(resetsRaw)) {
+    if (resetsRaw > 1_000_000_000_000) return new Date(resetsRaw).toISOString();
+    if (resetsRaw > 1_000_000_000) return new Date(resetsRaw * 1000).toISOString();
+  } else if (typeof resetsRaw === "string" && Date.parse(resetsRaw) > 86_400_000) {
+    return new Date(Date.parse(resetsRaw)).toISOString();
+  }
+  return undefined;
+}
+
+export function parseCodexRateLimits(raw) {
+  if (!raw || typeof raw !== "object") return [];
   const windows = [];
-  const addWindow = (win, fallbackName) => {
-    if (!win || typeof win !== "object") return;
-    const used = Number(win.used_percent ?? win.usedPercent);
-    if (!Number.isFinite(used)) return;
-    const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
-    const resetsRaw = win.resets_at ?? win.resetsAt;
-    let resetAt;
-    if (typeof resetsRaw === "number" && resetsRaw > 1_000_000_000) {
-      resetAt = new Date(resetsRaw * 1000).toISOString();
-    } else if (typeof resetsRaw === "string" && Date.parse(resetsRaw) > 86_400_000) {
-      resetAt = new Date(Date.parse(resetsRaw)).toISOString();
-    }
-    windows.push({
-      label: formatCodexWindowLabel(win.window_minutes ?? win.windowMinutes, fallbackName),
-      remainingPercent,
-      ...(resetAt ? { resetAt } : {}),
-    });
+  const seenLabels = new Set();
+
+  const collectBucket = (bucket, prefix = "Codex") => {
+    if (!bucket || typeof bucket !== "object") return;
+    const addWindow = (win, fallbackName) => {
+      if (!win || typeof win !== "object") return;
+      const used = Number(win.used_percent ?? win.usedPercent);
+      if (!Number.isFinite(used)) return;
+      const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
+      const resetAt = parseResetTimestamp(win.resets_at ?? win.resetsAt);
+      const mins = win.window_minutes ?? win.windowMinutes ?? win.windowDurationMins ?? win.window_duration_mins;
+      const label = formatCodexWindowLabel(mins, fallbackName, prefix);
+      if (seenLabels.has(label)) return;
+      seenLabels.add(label);
+      windows.push({
+        label,
+        remainingPercent,
+        ...(resetAt ? { resetAt } : {}),
+      });
+    };
+    addWindow(bucket.primary, "主窗口");
+    addWindow(bucket.secondary, "次窗口");
   };
-  addWindow(rl.primary, "主窗口");
-  addWindow(rl.secondary, "次窗口");
+
+  const primaryBucket = raw.rateLimits || raw.rate_limits || raw;
+  collectBucket(primaryBucket, "Codex");
+
+  const byId = raw.rateLimitsByLimitId || raw.rate_limits_by_limit_id;
+  if (byId && typeof byId === "object") {
+    for (const [id, bucket] of Object.entries(byId)) {
+      if (!bucket || typeof bucket !== "object") continue;
+      if (id === "codex" || id === primaryBucket?.limitId) continue;
+      const tag = String(bucket.limitName || bucket.normalModelSlug || id || "").trim();
+      collectBucket(bucket, tag ? `Codex (${tag})` : "Codex");
+    }
+  }
   return windows;
 }
 
 export async function readCodexQuota(home = codexHome()) {
   const { days } = await dateScan(home);
   const candidates = [];
-  for (const dir of days.slice(0, 5)) {
+  for (const dir of days.slice(0, 14)) {
     const items = await entries(dir);
     for (const entry of items) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
@@ -305,12 +387,14 @@ export async function readCodexQuota(home = codexHome()) {
         // Ignore racing/removed rollout files.
       }
     }
-    if (candidates.length >= 6) break;
+    if (candidates.length >= 80) break;
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  const TAIL_BYTES = 128 * 1024;
-  for (const file of candidates.slice(0, 4)) {
+  const TAIL_BYTES = 512 * 1024;
+  const nowMs = Date.now();
+  let staleFallback = [];
+  for (const file of candidates.slice(0, 6)) {
     let fh;
     try {
       fh = await fs.open(file.path, "r");
@@ -325,7 +409,12 @@ export async function readCodexQuota(home = codexHome()) {
           const parsed = JSON.parse(line);
           const rl = parsed?.payload?.rate_limits || parsed?.rate_limits;
           const windows = parseCodexRateLimits(rl);
-          if (windows.length) return windows;
+          if (windows.length) {
+            const allExpired = windows.every((w) => w.resetAt && Date.parse(w.resetAt) <= nowMs);
+            if (!allExpired) return windows;
+            if (!staleFallback.length) staleFallback = windows;
+            break;
+          }
         } catch {
           // Skip truncated boundary line.
         }
@@ -336,7 +425,7 @@ export async function readCodexQuota(home = codexHome()) {
       await fh?.close().catch(() => {});
     }
   }
-  return [];
+  return staleFallback;
 }
 
 

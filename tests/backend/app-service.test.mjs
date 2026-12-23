@@ -34,6 +34,90 @@ async function setup(t) {
   return { ...options, service: createAppService(options) };
 }
 
+test("explicit AGY model refresh bypasses the TTL, shares in-flight discovery and retains the last good list", async t=>{
+  const {OverseerManager,parseAgyModelsOutput} = await import("../../src/backend/overseer-manager.mjs");
+  const opts = await setup(t);
+  let reads = 0, release, notify;
+  const pending = new Promise(resolve=>{ release=resolve; });
+  const entered = new Promise(resolve=>{ notify=resolve; });
+  const overseer = new OverseerManager(opts.store.dir, {env:{}, listModels:async()=>{
+    reads++;
+    if (reads===1) return parseAgyModelsOutput("gemini-4-neon-high\tGemini Neon (High)");
+    if (reads===2) { notify(); return pending; }
+    return [];
+  }});
+  t.after(()=>overseer.dispose());
+  overseer.getCachedConversations=()=>[];
+  const health=async()=>({...await opts.health(),agy:{found:true,warnings:[]}});
+  const app=createAppService({...opts,overseer,desktop:true,health});
+  const refresh=()=>app.invokeAppTool("app_get_snapshot",{refresh_models:true});
+  await overseer.refreshModels();
+  assert.equal((await app.snapshot()).overseerModels[0].id,"gemini-4-neon-high");
+  assert.equal(reads,1);
+  const first=refresh();
+  await Promise.race([entered, first.then(()=>assert.fail("Refresh returned before discovery"))]);
+  const second=overseer.refreshModels();
+  release(parseAgyModelsOutput("gemini-helium-high\tGemini Helium (High)"));
+  assert.deepEqual((await first).overseerModels.map(m=>m.id),["gemini-helium-high"]);
+  assert.equal((await second)[0].id,"gemini-helium-high");
+  assert.equal(reads,2);
+  await assert.rejects(refresh(),/agy models/);
+  assert.equal((await app.snapshot()).overseerModels[0].id,"gemini-helium-high");
+  await opts.store.updateSettings({activeController:"gemini"});
+  await assert.rejects(refresh(),/AGY/);
+  assert.equal(reads,3);
+});
+
+test("desktop idle polling uses cached quota without spawning Codex and explicit refresh can wake it", async t=>{
+  const opts=await setup(t);
+  const health=async()=>({...await opts.health(),codex:{found:true,flags:{"app-server":true},warnings:[]}});
+  let requests=0;
+  opts.engine.readCodexQuota=async()=>{
+    requests++;
+    return {windows:[{label:"Codex",remainingPercent:70,windowMinutes:300}],updatedAt:Date.now()};
+  };
+  const desktop=createAppService({...opts,desktop:true,health});
+  await desktop.snapshot();
+  await desktop.snapshot();
+  assert.equal(requests,0);
+  const result=await desktop.snapshot({refresh_quota:true});
+  assert.equal(result.quotaSummary.codex[0].remainingPercent,70);
+  assert.equal(requests,1);
+  await desktop.snapshot();
+  assert.equal(requests,1);
+});
+
+test("switching master captures only the registered project's in-flight IDs and rechecks them at actual takeover", async t => {
+  const { service, store, ...options } = await setup(t);
+  const { ProjectRegistry } = await import("../../src/backend/project-registry.mjs");
+  const { atomicJSON, readJSON } = await import("../../src/backend/storage.mjs");
+  const registry = new ProjectRegistry(store.dir);
+  await registry.register({id:"ray",rootDir:store.dir});
+  const file = path.join(store.dir, "service-jobs.json");
+  const jobs = [{jobId:"cuda",projectId:"ray",goal:"initial",status:"running", source:"gemini-web"},
+    {jobId:"unrelated",projectId:"other",status:"running",source:"gemini-web"}];
+  await atomicJSON(file,{jobs}); await store.updateSettings({activeController:"gemini"});
+  const notes = {revision:0,goal:"验证误差上界",decisions:"同批已枚举路径做非相干求和",next:"核对 CUDA 结果"};
+  await service.invokeAppTool("app_project_relay",{project_id:"ray",notes});
+  await assert.rejects(service.invokeAppTool("app_project_relay",{project_id:"ray",notes}),/已更新/);
+  const next = await service.invokeAppTool("app_update_settings",{activeController:"agy",relay_project:"ray"});
+  assert.deepEqual(next.settings.projectRelay.jobIds, ["cuda"]);
+  jobs[0].status = "succeeded"; await atomicJSON(file,{jobs});
+  const received = [];
+  const inbox = createAppService({...options,store,overseer:{list:async()=>[],send:async args=>{received.push(args);}}});
+  const args = {relay_project:"ray",relay_ticket:next.settings.projectRelay.ticket,prompt:"接手"};
+  const attempts = await Promise.allSettled([1, 2].map(() => inbox.invokeAppTool("app_overseer_send", args)));
+  assert.equal(attempts.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(String(attempts.find(r => r.status === "rejected").reason), /已经处理/);
+  assert.equal(received.length, 1);
+  const [accepted] = received;
+  assert.equal(accepted.cwd, store.dir); assert.equal(accepted.relayReadOnly,true);
+  assert.match(accepted.prompt,/cuda \(succeeded\)/); assert.match(accepted.prompt,/同批已枚举/);
+  assert.doesNotMatch(accepted.prompt,/unrelated/);
+  assert.deepEqual((await readJSON(file)).jobs,jobs);
+  await assert.rejects(inbox.invokeAppTool("app_overseer_send",args),/已经处理/);
+});
+
 test("all app tools are ordered by the registry and callable directly with Zod validation", async t => {
   const { service, engine, workOrders } = await setup(t);
   const invoke = service.invokeAppTool;
@@ -224,4 +308,40 @@ test("app_reply_work_order runs multi-turn follow-ups, preserves per-round turns
   } finally {
     await engine.threadLeases.release({ leaseId: lease.leaseId });
   }
+});
+
+test("parallel passive views do not wake AGY in Gemini mode and failed quota requests preserve the sample time",async t=>{
+  const {OverseerManager}=await import("../../src/backend/overseer-manager.mjs");
+  const options=await setup(t);
+  await options.store.updateSettings({activeController:"gemini"});
+  const {setTimeout:delay}=await import("node:timers/promises");
+  const counters={agy:0,codex:0,lookups:0};
+  const overseer=new OverseerManager(options.store.dir,{env:{},store:options.store,fetchUsage:async()=>{
+    counters.agy++;
+    if (counters.agy>1) throw Error("offline");
+    await delay(100);
+    return [{label:"AGY",remainingPercent:24,windowMinutes:300}];
+  }});
+  t.after(()=>overseer.dispose());
+  for (const method of ["getCachedModels","getCachedConversations"]) overseer[method]=({allowProbe})=>{
+    if (allowProbe) counters.lookups++;
+    return [];
+  };
+  options.engine.readCodexQuota=async()=>{
+    counters.codex++;
+    if (counters.codex>1) return null;
+    await delay(100);
+    return {windows:[{label:"Codex",remainingPercent:68,windowMinutes:300}],updatedAt:Date.now()};
+  };
+  const health=async()=>({...await options.health(),codex:{found:true,warnings:[]},agy:{found:true,warnings:[]}});
+  const app=createAppService({...options,overseer,desktop:true,health});
+  await Promise.all(Array.from({length:8},()=>Promise.all([app.snapshot(),app.getDesktopSummary()])));
+  assert.deepEqual(counters,{agy:0,codex:0,lookups:0});
+  const [first,second]=await Promise.all([app.snapshot({refresh_quota:true}),app.snapshot({refresh_quota:true})]);
+  assert.deepEqual(counters,{agy:1,codex:1,lookups:0});
+  assert.ok(first.quotaSummary.agyUpdatedAt && first.quotaSummary.codexUpdatedAt);
+  assert.deepEqual(first.quotaSummary,second.quotaSummary);
+  const failed=await app.snapshot({refresh_quota:true});
+  assert.deepEqual(failed.quotaSummary,first.quotaSummary);
+  assert.deepEqual(counters,{agy:2,codex:2,lookups:0});
 });

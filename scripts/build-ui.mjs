@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { buildHelp } from "./build-help.mjs";
 
 const projectUrl = new URL("../", import.meta.url);
 const fromRoot = (rel) => fileURLToPath(new URL(rel, projectUrl));
@@ -19,16 +20,21 @@ function spliceSlot(documentHtml, slotToken, replacement) {
 }
 
 async function bundleSidebar() {
+  const manual = await readFile(fromRoot("docs/user-manual.md"), "utf8");
   const [templateHtml, rawCss, studioCss, compiled] = await Promise.all([
     readFile(fromRoot("src/ui/index.html"), "utf8"),
     readFile(fromRoot("src/ui/styles.css"), "utf8"),
     readFile(fromRoot("src/ui/studio.css"), "utf8"),
     esbuild.build({
       entryPoints: [fromRoot("src/ui/app.ts")],
+      define: { __BRIDGE_HELP__: JSON.stringify(buildHelp(manual)) },
       bundle: true,
       format: "esm",
       platform: "browser",
       target: "es2022",
+      // Both the HTML template and the desktop response declare UTF-8.
+      // Keep Chinese UI and manual text in that encoding instead of JS escapes.
+      charset: "utf8",
       minify: true,
       write: false,
       metafile: true,

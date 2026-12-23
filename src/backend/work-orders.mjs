@@ -22,6 +22,25 @@ function usageDiffers(prev, next) {
 
 const MAX_WORK_ORDERS = 120;
 
+// Executing the last turn and closing the corresponding review are separate
+// events. Keep the underlying job while approval, review or rework is pending.
+export async function removableHistory(jobs,workOrders,{includeChanges=true}={}) {
+  const done=jobs.filter(job=>job.status!=="running" && !job.worktreePath);
+  const ids=new Set(done.filter(job=>!job.changeRequest).map(job=>job.jobId));
+  if (!includeChanges || !done.some(job=>job.changeRequest) || !workOrders?.list) return ids;
+  let orders;
+  try { orders=await workOrders.list({scope:"all"}); }
+  catch { return ids; }
+  const byId=new Map(orders.map(order=>[order.id,order]));
+  for (const job of done) {
+    if (!job.changeRequest) continue;
+    const order=byId.get(job.workOrderId);
+    if (!order || (["approved","cancelled"].includes(order.status) &&
+        order.changeRequest?.key===job.changeRequest.key && order.jobId===job.jobId)) ids.add(job.jobId);
+  }
+  return ids;
+}
+
 const LEGAL_TRANSITIONS = Object.freeze({
   draft: new Set(["draft", "cancelled"]),
   dispatched: new Set(["dispatched", "reviewing", "rework", "approved", "cancelled"]),
@@ -48,6 +67,11 @@ export function composeDispatchedPrompt(wo) {
     return (base || `Work Order ${wo.id}: ${wo.title}`).slice(0, LIMITS.maxStoredPromptChars);
   }
   const specBlock = `## Approved Work Order (${wo.id})\n${sections.join("\n")}`;
+  if (wo.changeRequest) {
+    const full=[base,specBlock].filter(Boolean).join("\n\n");
+    if (full.length>LIMITS.maxStoredPromptChars) throw Error("申请过长，不能截断已批准的范围或验收条件，请拆分任务");
+    return full;
+  }
   if (!base) return specBlock.slice(0, LIMITS.maxStoredPromptChars);
   if (base.includes(`## Approved Work Order (${wo.id})`)) return base.slice(0, LIMITS.maxStoredPromptChars);
   return `${base}\n\n${specBlock}`.slice(0, LIMITS.maxStoredPromptChars);
@@ -118,6 +142,7 @@ export class WorkOrderStore {
     return {
       nextSeq: Number.isSafeInteger(raw?.nextSeq) && raw.nextSeq >= 1 ? raw.nextSeq : 1,
       orders: Array.isArray(raw?.orders) ? raw.orders : [],
+      proposals: raw?.proposals ?? {},
       threadOwners,
     };
   }
@@ -179,12 +204,21 @@ export class WorkOrderStore {
   async create(input) {
     return withLock(this.file, async () => {
       const state = await this.readState();
+      const proposal = input.changeRequest;
+      if (proposal && Object.hasOwn(state.proposals,proposal.key)) {
+        const prior = state.proposals[proposal.key];
+        if (prior.fingerprint !== proposal.fingerprint) throw Error("同一申请标识已绑定不同内容");
+        const order = state.orders.find(o=>o.id===prior.id);
+        if (!order) throw Error("原申请已移除，不能重新执行");
+        return WorkOrderSchema.parse(order);
+      }
       const seq = state.nextSeq;
       state.nextSeq = seq + 1;
       const id = `WO-${String(seq).padStart(3, "0")}`;
       const stamp = now();
       const order = WorkOrderSchema.parse({
         id,
+        ...(proposal && {changeRequest:proposal}),
         sessionId: input.sessionId,
         jobId: input.jobId,
         title: String(input.title || input.goal || input.prompt || id).split(/\r?\n/)[0].slice(0, 100),
@@ -211,6 +245,7 @@ export class WorkOrderStore {
         dispatchedAt: input.status === "dispatched" ? stamp : undefined,
       });
       state.orders.unshift(order);
+      if (proposal) state.proposals[proposal.key] = {id,fingerprint:proposal.fingerprint};
       for (let i = state.orders.length - 1; i >= MAX_WORK_ORDERS; i--) {
         if (["approved", "cancelled"].includes(state.orders[i].status)) {
           state.orders.splice(i, 1);
@@ -225,14 +260,24 @@ export class WorkOrderStore {
    * Atomically claim a draft Work Order (draft -> dispatched) under file lock
    * so concurrent approvals cannot double-dispatch or revive a cancelled draft.
    */
-  async claimDraft(id, edits = {}, { sessionId } = {}) {
+  async claimDraft(id, edits = {}, { sessionId, approvedFingerprint } = {}) {
     return withLock(this.file, async () => {
       const state = await this.readState();
       const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
       if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
       const current = state.orders[idx];
+      if (current.changeRequest && (approvedFingerprint !== current.changeRequest.fingerprint || Object.keys(edits).length)) {
+        throw Error("请在本机核对并批准原始修改申请，内容变化需重新申请");
+      }
       if (current.status !== "draft") {
         throw new Error(`Work order ${id} cannot be approved because its status is '${current.status}'`);
+      }
+      const parent=current.changeRequest?.parentJobId;
+      if (parent) {
+        if (Object.values(state.proposals).some(p=>p.id!==id && p.claimedParent===parent))
+          throw Error("这个父任务已派发返工，请先读取新一轮证据");
+        // Retained even when old orders are pruned or removed.
+        state.proposals[current.changeRequest.key].claimedParent=parent;
       }
       const stamp = now();
       const merged = {
@@ -272,6 +317,7 @@ export class WorkOrderStore {
       if (idx < 0) return null;
       const cur = state.orders[idx];
       if (cur.jobId || cur.status !== "dispatched") return cur;
+      if (cur.changeRequest?.parentJobId) delete state.proposals[cur.changeRequest.key].claimedParent;
       const next = {
         ...cur,
         status: targetStatus,
@@ -287,13 +333,23 @@ export class WorkOrderStore {
     });
   }
 
-  async update(id, changes, { sessionId } = {}) {
+  async update(id, changes, { sessionId, verifiedChange } = {}) {
     return withLock(this.file, async () => {
       const state = await this.readState();
       const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
       if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
       const current = state.orders[idx];
 
+      if (current.changeRequest) {
+        // Recheck under the same lock as claiming, even for a stale draft dialog.
+        if (current.status==="dispatched" && changes.status==="cancelled") throw Error("请先核对并中止运行中的任务");
+        if (Object.keys(changes).some(k => !["status","decisionNote"].includes(k) && changes[k] !== undefined)) {
+          throw Error("修改申请不可直接编辑，请重新申请");
+        }
+        if (!verifiedChange || !["approved","cancelled"].includes(changes.status)) {
+          throw Error("修改申请需在本机核对本轮证据");
+        }
+      }
       if (changes.status !== undefined) {
         WORK_ORDER_STATUS_ENUM.parse(changes.status);
         if (current.status === "draft" && changes.status === "dispatched") {
@@ -362,6 +418,8 @@ export class WorkOrderStore {
         : state.orders.findIndex((o) => o.jobId === job.jobId);
       if (idx < 0) return null;
       const cur = state.orders[idx];
+      if (cur.changeRequest && (job.changeRequest?.key!==cur.changeRequest.key || cur.jobId && cur.jobId!==job.jobId))
+        throw Error("修改申请不能关联到另一项执行");
       let nextStatus = cur.status;
       if (job.status === "running") {
         nextStatus = job.whipCount > 0 ? "rework" : "dispatched";

@@ -6,6 +6,7 @@ export type JobStatus = "running" | "completed" | "failed" | "aborted";
 export type ScopeMode = "session" | "all";
 export type TabId = "overseer" | "orders" | "tasks" | "history" | "board" | "reverse" | "friction" | "health";
 export type OverseerMode = "auto" | "accept-edits" | "plan";
+export type ActiveController = "agy" | "gemini";
 export type WorkOrderMode = "write-confirm" | "always-confirm" | "auto";
 export type WorkOrderStatus = "draft" | "dispatched" | "reviewing" | "rework" | "approved" | "cancelled";
 export type TerminalMode = "watch-then-tui" | "log-only" | "tui-only";
@@ -50,6 +51,8 @@ export interface Settings {
   reasoningEffort: string;
   overseerModel?: string;
   overseerEffort?: string;
+  activeController?: ActiveController;
+  projectRelay?: {ticket: string; projectId: string; registrationId?:string; controller: ActiveController; goal: string; jobIds: string[]} | null;
   sandbox: SandboxLevel;
   engineMode: EngineMode;
   workOrderMode: WorkOrderMode;
@@ -214,6 +217,7 @@ export interface DesktopPoint {
 
 export interface DesktopWindowState {
   version: 1;
+  resourceMode?: "eco" | "balanced" | "fast";
   alwaysOnTop: boolean;
   collapsed: boolean;
   expandedBounds?: DesktopBounds;
@@ -222,7 +226,14 @@ export interface DesktopWindowState {
   updatedAt?: string;
 }
 
+export type LongTaskPolicy = {expectedMinutes:number;hardLimitMinutes:number|null};
+export type LongTaskTiming = {policy:LongTaskPolicy;startedAt?:string;remindAt?:string;deadlineAt?:string|null;lastProgressAt?:string};
+export type LongTaskView = {
+  jobId:string;projectId?:string;source:string;round:number;status:string;longTask:LongTaskTiming;
+  lastEventAt?:string;lastAliveAt?:string;finishedAt?:string;needsHumanAction:boolean;overdue?:boolean;service:boolean;
+};
 export interface DesktopSummary {
+  longTasks?:LongTaskView[];
   runningJobs: number;
   draftWorkOrders: number;
   openFrictions: number;
@@ -240,6 +251,9 @@ export interface DesktopSummary {
 }
 
 export interface JobSummary {
+  longTask?:LongTaskTiming;
+  verificationId?:string;
+  verificationStatus?:string;
   jobId: string;
   workOrderId?: string;
   sessionId?: string;
@@ -426,6 +440,15 @@ export interface ReverseCallRecord {
 }
 
 export interface WorkOrder {
+  changeRequest?:{
+    projectId:string;callerId:string;proposalId:string;fingerprint:string;expiresAt:string;
+    checkIds:string[];manual:string[];parentJobId?:string;evidenceId?:string;hypothesis?:string;
+    taskId?:string;registration?:string;
+    requirements?:Array<{requirement_id:string;revision_id:string;expected:string;
+      entries:Array<{check_id:string;path:string;operation:string;scenario:string;caseName?:string;expectedFailure?:string}>}>;
+    criterionChecks?:string[][];longTask?:LongTaskPolicy|null;
+    planId?:string;stepId?:string;depth:number;
+  };
   id: string;
   sessionId?: string;
   jobId?: string;
@@ -484,6 +507,8 @@ export interface QuotaWindow {
 }
 
 export interface QuotaSummary {
+  agyUpdatedAt?:string;
+  codexUpdatedAt?:string;
   agy?: QuotaWindow[];
   codex?: QuotaWindow[];
   updatedAt?: string;
@@ -498,6 +523,8 @@ export interface AgyConversationSummary {
 }
 
 export interface Snapshot {
+  longTasks?:LongTaskView[];
+  projectLongTasks?:{projectId:string;policy?:LongTaskPolicy;nextAgy?:LongTaskPolicy}[];
   codexCapabilities?: CodexCapabilities;
   engine: {
     configuredMode: EngineMode;
@@ -543,4 +570,5 @@ export interface Snapshot {
   overseerThreads?: OverseerThread[];
   agyConversations?: AgyConversationSummary[];
   codexThreadOwners?: Record<string, string>;
+  registeredProjects?: string[];
 }

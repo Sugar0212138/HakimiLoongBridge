@@ -1,5 +1,9 @@
 # HakimiLoongBridge
 
+**[Bridge 桌面使用手册](docs/user-manual.md)**　按 `F1` 打开内置帮助中心，离线搜索主控选择、只读派单、查看回执、任务续接和项目接力。遇到发送异常时先看[常见问题](docs/user-manual.md#常见问题)。
+
+使用指南包括[项目授权、长任务与验收](docs/agent-harness.md)和[Gemini 网页收发](docs/gemini-web-control.md)。开发前请看 [Codex 开发约定](AGENTS.md)、[变更记录与架构决策](docs/development/README.md)及[执行与验收路线图](docs/agent-harness-roadmap.md)。
+
 **HakimiLoongBridge**（哈基米 × 龙 双智能体本地协同桥）：面向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 的本地双向编排插件与桌面控制台。内置 **Studio / Classic** 双模式界面与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
 
 > **独立部署说明**：运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认位于仓库同级的 `<repo-name>-data` 目录），**不会往你当前打开的业务工作区写入桥接运行文件**。
@@ -62,6 +66,8 @@ codex mcp list
 如需脱离 Antigravity 宿主单独调试 UI 样式与交互，可直接在浏览器打开 `./dist/monitor.html`（自动进入独立 Preview 模式，操作由 `MOCK_SNAPSHOT` 模拟）。
 
 ### 2.4 启动桌面可自由拖拽悬浮窗（Electron HUD，适配纯 CLI 场景）
+
+Studio 左栏和完整版「健康」页的 **资源与性能** 可以查看进程工作集、切换节能/均衡/性能模式，或释放空闲资源。默认使用均衡模式。详见[资源管理和验收方法](docs/runtime-resources.md)。
 
 ```powershell
 cd <path-to-repo>
@@ -183,7 +189,39 @@ npm.cmd run desktop
 - `signals/<jobId>.w<n>.json` 与 `signals/board.<hash>.json`：`wait-job.mjs` 监听的唤醒信号
 - `worktrees/<jobId>/`：detached Git worktree 隔离目录
 - `reverse-calls.jsonl`：反向只读咨询审计（全量追加写入，读取查询默认返回最近 `120` 条）
+- `service-jobs.json` / `projects.json` / `web-auth.json` / `workspace-locks.json` / `remote-audit.jsonl` / `logs/`：独立后台作业服务、项目白名单、哈希化的远端鉴权凭据、跨入口工作区写锁与原始本地日志
 - `tmp/`：一次性终端 spec（`term-*.json`）及 `exec` 末条消息临时文件
+
+---
+
+## 5.4 双主控独立后台服务（AGY + Gemini 网页 Streamable HTTP MCP）
+
+AGY（stdio MCP）与远端网页端（Streamable HTTP MCP）可共用同一本地独立后台 Codex 作业服务，Web 路径**不启动也不依赖 AGY**：
+
+```powershell
+# 1) 注册白名单项目（默认只读，网页不能指定任意工作目录或终端命令）
+node scripts/bridge-service.mjs register-project --id bridge-smoke --root D:\path\to\smoke-project --data-dir D:\agy-codex-bridge-data
+
+# 2) 签发可撤销的远端 Bearer Token（磁盘仅存 SHA-256 哈希）
+node scripts/bridge-service.mjs issue-token --caller gemini-web --projects bridge-smoke --data-dir D:\agy-codex-bridge-data
+
+# 3) 启动独立后台作业服务（默认仅监听 127.0.0.1 回环，不暴露公网）
+node scripts/bridge-service.mjs start --web-mcp --web-port 8787 --data-dir D:\agy-codex-bridge-data
+
+# 4) 仅在本地用户显式确认时移交跨入口任务控制权（不启动新 Codex 进程）
+node scripts/bridge-service.mjs handoff --job <job_id> --to agy --confirm <operator> --data-dir D:\agy-codex-bridge-data
+
+# 5) 撤销远端授权并回退（历史回执保留，AGY 旧链不受影响）
+node scripts/bridge-service.mjs revoke-token --all --data-dir D:\agy-codex-bridge-data
+```
+
+- **网页派单去重**　Bridge 为每轮网页消息保留一个 `request_id`，为该轮的 Codex 执行另发一个 `dispatch_key`。同项目、同键、同参数的授权重试返回原 `job_id`。改动任务内容或给当前轮换键会被拒绝。旧客户端仍可按调用者、项目和 `request_id` 重试。
+- **默认安全边界**　远端 MCP 提供 `submit_task`、`get_task_status`、`get_task_result` 三个只读工具，支持 Bearer Token 及 OAuth 2.1 PKCE + RFC 7591 DCR。服务检查登记项目、调用者及 CLI 参数。AGY 可通过 `codex_status(job_id)` 查询回执，接管仍需本地确认。
+- **按项目启用**　从「任务与授权」设置本轮或项目长任务、允许检索的目录、预算与共享记忆。扩展工具不随 Web MCP 启动自动开启。`propose_change` 只能申请，本机逐单批准后才会在原工作区执行。查阅[操作与验收指南](docs/agent-harness.md)了解范围检查的限制及回退方式。
+- **文献证据包**　在 Gemini 网页主控的 Bridge 输入框写 `/paper 论文.pdf#page=3,4` 并换行输入问题。页码可省略。Bridge 按 SHA-256 缓存原文件、逐页文本和按需生成的页图。PDF 阅读器需要可导入 `pypdfium2` 和 `PIL` 的 Python，可通过 `BRIDGE_PDF_PYTHON` 指定解释器。手动全文对照、补读和计量步骤见 [TiamiTwin 单篇对照](docs/tiamitwin-evidence-pilot.md)。
+- **外部 HTTPS 入口**：默认关闭，仅监听 `127.0.0.1`；如需接入 Gemini 网页「Connected Apps → Custom apps」，须由用户在明确知情后另行配置受控 HTTPS 反向代理/隧道，并传入 `--public-base-url https://<your-domain>`。
+
+Windows 桌面版可在 Gemini 网页主控下直接发送消息并回读绑定对话的回答。首次使用请先安装当前用户的 Chrome Native Messaging host 和扩展。[安装、绑定与真实窗口验收](docs/gemini-web-control.md)
 
 ### 5.3 环境变量一览
 
@@ -202,6 +240,8 @@ npm.cmd run desktop
 
 ## 6. 文档索引
 
+- [Bridge 九批开发路线图](docs/bridge-roadmap.md)提供总目标、九条单批 `/goal`、验收条件和续做进度表。
 - 协议与完整数据结构契约：[CONTRACT.md](./CONTRACT.md)、[src/shared/schemas.mjs](./src/shared/schemas.mjs)
 - Antigravity 协作流 SOP：[skills/codex-collab/SKILL.md](./skills/codex-collab/SKILL.md)
 - Overseer 安全与复核规范：[rules/AGENTS.md](./rules/AGENTS.md)
+- 交付与历史回溯：[开发记录、独立 ADR 和复现实验](docs/development/README.md)

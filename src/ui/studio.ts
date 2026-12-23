@@ -1,4 +1,10 @@
+import { geminiWorkspaceStart, geminiWorkspaceEnd } from "./gemini-layout.js";
+import { renderChangeOrder } from "./harness.js";
+import { openHelp } from "./help.js";
+import { readAgySelection, saveAgySelection } from "./agy-selection.js";
+import { geminiMentionButtonHtml } from "./gemini-turn.mjs";
 import type {
+  ActiveController,
   DesktopWindowState,
   JobDetail,
   JobTurn,
@@ -18,7 +24,8 @@ import {
   getOverseerModels,
   getSavedOverseerModel,
   groupOverseerModels,
-  pickTierInFamily,
+  handleOverseerFamilyChange,
+  syncOverseerFamilySelects,
   renderEffortOptionsHtml,
   renderModelOptionsHtml,
   resolveOverseerSelection,
@@ -48,6 +55,7 @@ import {
   wrapPromptWithGoal,
 } from "./goal-store.js";
 import { openDeleteOverseerModal, openDeleteWorkOrderModal } from "./delete-order-modal.js";
+import { removalButton } from "./conversation-removal.js";
 import {
   assignSharedThreadOwner,
   bindSharedThreadBanner,
@@ -110,7 +118,7 @@ export interface StudioHostBridge {
   getScope: () => "session" | "all";
   callServer: <T>(name: string, args?: Record<string, unknown>) => Promise<T>;
   applySnapshot: (snap: Snapshot, silent?: boolean) => void;
-  refreshSnapshot: (silent?: boolean) => Promise<void>;
+  refreshSnapshot: (silent?: boolean, opts?: { refreshQuota?: boolean }) => Promise<void>;
   openTerminal: (params: { job_id?: string; thread_id?: string; new_session?: boolean; cwd?: string; sandbox?: SandboxLevel; mode?: "watch-then-tui" | "log-only" | "tui-only" }) => Promise<void>;
   exportWorkOrder: (id: string) => Promise<void>;
   pickDirectory: (cur?: string) => Promise<{ canceled: boolean; path: string | null }>;
@@ -146,6 +154,13 @@ export interface StudioHostBridge {
   openBtwDrawer: (btwCtx: BtwContext, initialQuestion?: string, autoSend?: boolean) => void;
   toggleBtwDrawer: (btwCtx: BtwContext) => void;
   compactWorkOrder: (workOrderId: string) => Promise<void>;
+  openGeminiWeb: () => Promise<void>;
+  copyGeminiTaskPrompt: (rawTask: string, projectId?: string) => Promise<boolean>;
+  geminiCanSend: () => boolean;
+  geminiConversationCount: () => number;
+  chooseGemini: (url: string) => Promise<void>;
+  sendGeminiWeb: (rawTask: string, projectId?: string) => Promise<void>;
+  switchActiveController: (next: ActiveController) => Promise<Snapshot | null>;
 }
 
 type StudioNav = "overseer" | "orders" | "history";
@@ -234,7 +249,9 @@ function woStatusShort(status: string): string {
 
 export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
   let nav: StudioNav = "overseer";
-  let creatingNew = false;
+  const agyChoice = readAgySelection("studio");
+  if (agyChoice.threadId) ctx.setSelectedOverseerId(agyChoice.threadId);
+  let creatingNew = !!agyChoice.creating;
   let orderSubtab: OrderSubtab = "chat";
   let newTarget: NewTarget = "overseer";
   let newCwd = "";
@@ -244,8 +261,9 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
   let newCodexModel: string | null = null;
   let newCodexEffort: string | null = null;
   let newCodexTargetOv = "__none__";
+  let switchingController = false;
   let newResumeThread: LocalSessionSummary | null = null;
-  let newResumeAgyConv: { id: string; title: string } | null = null;
+  let newResumeAgyConv: { id: string; title: string } | null = agyChoice.resume || null;
   let newGoalOn = false;
   let newGoalText = "";
   let openPopover: "folder" | "resume" | "ov-resume" | "proxy" | "token" | "codex" | "overseer" | null = null;
@@ -364,34 +382,20 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       if (!latest) return;
       const curModel = opts.getModel();
       const curMode = opts.getMode();
-      const families = groupOverseerModels(latest, curModel);
-      const sel = resolveOverseerSelection(families, curModel);
-      const activeGroup = families.find((g) => g.family === sel.family) || null;
       popEl.classList.remove("hidden");
       popEl.innerHTML = `
         <div class="st-pop-head">
           <span>Antigravity 主控配置</span>
-          <span style="font-size:11px; font-weight:400; color:var(--st-faint)">与 Codex 对齐选型</span>
+          <button type="button" class="st-text-action" data-refresh-agy-models>刷新模型</button>
         </div>
         <div class="st-pop-grid">
           <div class="st-pop-field">
             <label class="st-pop-label" for="st-pop-ov-family">主控模型</label>
-            <select id="st-pop-ov-family" class="st-pop-select">
-              <option value=""${!sel.family ? " selected" : ""}>主控默认模型</option>
-              ${families.map((g) => `<option value="${ctx.esc(g.family)}"${g.family === sel.family ? " selected" : ""}>${ctx.esc(g.family)}</option>`).join("")}
-            </select>
+            <select id="st-pop-ov-family" data-agy-tiers="st-pop-ov-tier" class="st-pop-select"></select>
           </div>
           <div class="st-pop-field">
             <label class="st-pop-label" for="st-pop-ov-tier">推理强度 / 档位</label>
-            <select id="st-pop-ov-tier" class="st-pop-select"${!activeGroup ? " disabled" : ""}>
-              ${
-                activeGroup
-                  ? activeGroup.tiers
-                      .map((t) => `<option value="${ctx.esc(t.id)}"${t.id === sel.id ? " selected" : ""}>${ctx.esc(t.tier)}</option>`)
-                      .join("")
-                  : `<option value="">跟随默认</option>`
-              }
-            </select>
+            <select id="st-pop-ov-tier" class="st-pop-select"></select>
           </div>
           <div class="st-pop-field">
             <label class="st-pop-label" for="st-pop-ov-mode">主控执行权限</label>
@@ -407,30 +411,17 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       const tierSel = popEl.querySelector("#st-pop-ov-tier") as HTMLSelectElement;
       const modeSel = popEl.querySelector("#st-pop-ov-mode") as HTMLSelectElement;
 
-      famSel.addEventListener("change", () => {
-        const famName = famSel.value;
-        if (!famName) {
-          tierSel.disabled = true;
-          tierSel.innerHTML = `<option value="">跟随默认</option>`;
-          opts.onChangeModel("", "默认模型");
-          return;
-        }
-        const group = families.find((g) => g.family === famName);
-        if (!group) return;
-        const prevTierText = tierSel.options[tierSel.selectedIndex]?.textContent || "";
-        const picked = pickTierInFamily(group, prevTierText);
-        tierSel.disabled = false;
-        tierSel.innerHTML = group.tiers
-          .map((t) => `<option value="${ctx.esc(t.id)}"${t.id === picked.id ? " selected" : ""}>${ctx.esc(t.tier)}</option>`)
-          .join("");
-        opts.onChangeModel(picked.id, `${group.family} · ${picked.tier}`);
-      });
-
-      tierSel.addEventListener("change", () => {
+      syncOverseerFamilySelects(latest, famSel, tierSel, curModel, "主控默认模型");
+      const changeModel = () => {
         const id = tierSel.value;
         const label = `${famSel.value} · ${tierSel.options[tierSel.selectedIndex]?.textContent || ""}`.trim();
-        opts.onChangeModel(id, label);
+        opts.onChangeModel(id, id ? label : "默认模型");
+      };
+      famSel.addEventListener("change", () => {
+        handleOverseerFamilyChange(ctx.getSnapshot(), famSel, tierSel);
+        changeModel();
       });
+      tierSel.addEventListener("change", changeModel);
 
       modeSel.addEventListener("change", () => {
         opts.onChangeMode(modeSel.value as OverseerMode);
@@ -583,6 +574,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           <input id="st-rail-search" class="st-search-input" placeholder="搜索本地会话…" />
         </div>
         <div id="st-rail-list" class="st-rail-list"></div>
+        <div class="row" style="padding-right:10px;justify-content:space-between">
+          <button type="button" class="st-foot-btn bridge-resource-entry" data-bridge-resources>资源与性能</button>
+          <button id="st-help" type="button" class="st-foot-btn" title="帮助中心 (F1)" aria-keyshortcuts="F1">帮助 F1</button>
+        </div>
         <div class="st-rail-foot">
           <div id="st-token-pop" class="st-popover st-popover-foot hidden"></div>
           <button id="st-foot-tok" class="st-foot-btn mono" type="button" title="Token 消耗明细">0 tok</button>
@@ -596,6 +591,11 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         <header id="st-stage-head" class="st-stage-head">
           <div id="st-stage-left" class="st-stage-left"></div>
           <div class="st-win-actions">
+            <div id="st-head-ctrl" class="st-ctrl-switch" role="group" aria-label="切换当前主控" title="服务端确认的当前主控（切换后立即生效，仅选中主控可派新 Codex 任务）">
+              <button type="button" class="st-ctrl-btn" data-st-switch-ctrl="agy">主控: AGY</button>
+              <button type="button" class="st-ctrl-btn" data-st-switch-ctrl="gemini">Gemini 网页</button>
+            </div>
+            <bridge-gemini-notice hidden></bridge-gemini-notice>
             <div class="st-head-quota-wrap">
               <button id="st-head-quota" class="st-head-quota-btn" type="button" title="鼠标划过或点击查看额度与用量">额度</button>
               <div id="st-head-quota-pop" class="st-popover st-popover-top hidden"></div>
@@ -626,8 +626,13 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
 
     root.querySelector("#st-btn-new")?.addEventListener("click", () => {
       nav = "overseer";
-      creatingNew = true;
-      newResumeAgyConv = null;
+      if (ctx.getSnapshot()?.settings.activeController === "gemini") {
+        newTarget = "overseer";
+        void ctx.chooseGemini("new");
+      } else {
+        creatingNew = true;
+        newResumeAgyConv = null;
+      }
       openPopover = null;
       mountedStageKey = "";
       lastStageContentKey = "";
@@ -695,7 +700,31 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     bindQuotaTrigger(tokBtn, tokPop, "foot");
     bindQuotaTrigger(headQuotaBtn, headQuotaPop, "head");
 
+    root.querySelectorAll<HTMLButtonElement>("[data-st-switch-ctrl]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (switchingController) return;
+        const next = btn.dataset.stSwitchCtrl as ActiveController | undefined;
+        const cur = ctx.getSnapshot()?.settings?.activeController || "agy";
+        if (!next || next === cur) return;
+        switchingController = true;
+        root.querySelectorAll<HTMLButtonElement>("[data-st-switch-ctrl]").forEach((b) => { b.disabled = true; });
+        try {
+          const updated = await ctx.switchActiveController(next);
+          if (updated) {
+            if (next === "gemini" && nav === "overseer") newTarget = "overseer";
+            mountedStageKey = "";
+            lastStageContentKey = "";
+            render(updated, false);
+          }
+        } finally {
+          switchingController = false;
+          root.querySelectorAll<HTMLButtonElement>("[data-st-switch-ctrl]").forEach((b) => { b.disabled = false; });
+        }
+      });
+    });
+
     root.querySelector("#st-foot-classic")?.addEventListener("click", () => ctx.switchFrontend());
+    root.querySelector("#st-help")?.addEventListener("click", openHelp);
     root.querySelector("#st-foot-theme")?.addEventListener("click", () => ctx.toggleTheme());
     root.querySelector("#st-win-refresh")?.addEventListener("click", (e) => {
       if ((e as MouseEvent).shiftKey) {
@@ -818,6 +847,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         <span>额度与用量</span>
         <span class="mono" style="font-size:11px; color:var(--st-faint)">${tokenPopPinned ? "已固定 · 点外关闭" : "划过预览 · 点击固定"}</span>
       </div>
+      ${snap.settings.activeController === "gemini" ? "<bridge-gemini-quota></bridge-gemini-quota>" : ""}
       <div class="st-usage-kv">
         <div class="st-usage-cell">
           <span class="st-usage-k">Codex 今日 / 累计</span>
@@ -842,7 +872,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       <div class="st-quota-section">
         <div class="st-quota-subhead">
           <span>账号剩余额度</span>
-          <span class="mono">${q?.updatedAt ? ctx.fmtRelTime(q.updatedAt) : "读取中"}</span>
+          <span class="row" style="gap:6px; align-items:center">
+            <span class="mono">${q?.updatedAt ? [q.agyUpdatedAt && "AGY "+ctx.fmtRelTime(q.agyUpdatedAt),q.codexUpdatedAt && "Codex "+ctx.fmtRelTime(q.codexUpdatedAt)].filter(Boolean).join(" · ") || ctx.fmtRelTime(q.updatedAt) : "暂无采样"}</span>
+            <button type="button" data-st-refresh-quota="1" class="st-text-action" title="立即向本地 Codex / Antigravity 拉取实时剩余额度">↻ 刷新</button>
+          </span>
         </div>
         ${
           q && ((q.agy && q.agy.length) || (q.codex && q.codex.length))
@@ -884,6 +917,19 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           : ""
       }
     `;
+    pop.querySelector<HTMLElement>("[data-st-refresh-quota]")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const btn = e.currentTarget as HTMLButtonElement;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = "刷新中…";
+      try {
+        await ctx.refreshSnapshot(false, { refreshQuota: true });
+      } finally {
+        const latest = ctx.getSnapshot();
+        if (latest && openPopover === "token") renderTokenPopover(latest, lastQuotaAnchor);
+      }
+    });
     pop.querySelectorAll<HTMLElement>("[data-st-jump-wo]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.dataset.stJumpWo;
@@ -924,7 +970,12 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     });
 
     const ovCnt = root.querySelector("#st-cnt-ov");
-    if (ovCnt) ovCnt.textContent = (snap.overseerThreads || []).length ? String((snap.overseerThreads || []).length) : "";
+    if (ovCnt) {
+      const gemini = snap.settings.activeController === "gemini";
+      ovCnt.toggleAttribute("data-gemini-count", gemini);
+      const count = gemini ? ctx.geminiConversationCount() : (snap.overseerThreads || []).length;
+      ovCnt.textContent = count ? String(count) : "";
+    }
 
     const woCnt = root.querySelector("#st-cnt-wo");
     if (woCnt) {
@@ -976,13 +1027,25 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       headQuota.title = "鼠标划过预览，点击固定额度与用量面板";
     }
 
-    const pinBtn = root.querySelector("#st-win-pin");
-    const winState = ctx.getDesktopState();
-    pinBtn?.classList.toggle("active", Boolean(winState?.alwaysOnTop));
+    const confirmedCtrl: ActiveController = snap.settings.activeController || "agy";
+    root.querySelectorAll<HTMLButtonElement>("[data-st-switch-ctrl]").forEach((b) => {
+      const val = b.dataset.stSwitchCtrl as ActiveController | undefined;
+      b.classList.toggle("active", val === confirmedCtrl);
+      b.setAttribute("aria-pressed", val === confirmedCtrl ? "true" : "false");
+    });
+
+    syncDesktopState();
 
     const listEl = root.querySelector("#st-rail-list") as HTMLElement;
     if (!listEl) return;
 
+    if (nav === "overseer" && confirmedCtrl === "gemini") {
+      if (listEl.dataset.railScope !== "gemini") {
+        listEl.dataset.railScope = "gemini";
+        listEl.innerHTML = "<bridge-gemini-list></bridge-gemini-list>";
+      }
+      return;
+    }
     if (nav === "overseer") {
       const threads = snap.overseerThreads || [];
       const unmountedAgy = filterUnmountedAgyConversations(snap);
@@ -1033,6 +1096,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                       .filter(Boolean)
                       .join(" · ");
                     return `
+                      <div class="rail-entry">
                       <button type="button" class="st-row${active ? " active" : ""}" data-st-ov="${ctx.esc(t.id)}">
                         <div class="st-row-top">
                           <span class="st-dot ${dotTone(t.status)}"></span>
@@ -1040,6 +1104,8 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                         </div>
                         <div class="st-row-sub">${ctx.esc(meta)}</div>
                       </button>
+                      ${ctx.isDesktop() ? removalButton("overseer",ctx.esc(t.id),ctx.esc(t.title || t.id)) : ""}
+                      </div>
                     `;
                   })
                   .join("")}
@@ -1066,13 +1132,16 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           .slice(0, limit)
           .map(
             (c) => `
+            <div class="rail-entry">
             <button type="button" class="st-row" data-resume-agy-conv="${ctx.esc(c.id)}" data-resume-agy-title="${ctx.esc(c.title)}" title="点击在 Bridge 中接续：${ctx.esc(c.title)} (${ctx.esc(c.id)})">
               <div class="st-row-top">
                 <span class="st-local-conv-badge">↗</span>
                 <span class="st-row-title">${ctx.esc(c.title)}</span>
               </div>
               <div class="st-row-sub">${ctx.esc([c.modifiedAt || "", c.size || "", "点此接续"].filter(Boolean).join(" · "))}</div>
-            </button>`
+            </button>
+            ${ctx.isDesktop() ? removalButton("agy",ctx.esc(c.id),ctx.esc(c.title || c.id)) : ""}
+            </div>`
           )
           .join("");
         const moreBtn =
@@ -1293,6 +1362,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                   const lease = ctx.getThreadLease(s.id);
                   const meta = [lease ? "占用中" : "", ctx.fmtRelTime(s.updatedAt)].filter(Boolean).join(" · ");
                   return `
+                    <div class="rail-entry">
                     <button type="button" class="st-row${active ? " active" : ""}" data-st-hist="${ctx.esc(s.id)}">
                       <div class="st-row-top">
                         <span class="st-dot ${lease ? "err" : s.available ? "ok" : "warn"}"></span>
@@ -1300,6 +1370,8 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                       </div>
                       <div class="st-row-sub">${ctx.esc(meta)}</div>
                     </button>
+                    ${ctx.isDesktop() ? removalButton("codex",ctx.esc(s.id),ctx.esc(s.title || s.id)) : ""}
+                    </div>
                   `;
                 })
                 .join("")}
@@ -1342,9 +1414,14 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       return;
     }
 
+    if (snap.settings.activeController === "gemini") {
+      renderNewComposerStage(snap, headEl, leftEl, mainEl, preserve);
+      return;
+    }
     // Overseer view
     const threads = snap.overseerThreads || [];
     const activeThread = creatingNew ? null : threads.find((t) => t.id === ctx.getSelectedOverseerId()) || threads[0] || null;
+    saveAgySelection("studio", {threadId: activeThread?.id, creating: creatingNew, resume: newResumeAgyConv});
     if (!activeThread) {
       renderNewComposerStage(snap, headEl, leftEl, mainEl, preserve);
       return;
@@ -1354,7 +1431,13 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
   }
 
   function renderNewComposerStage(snap: Snapshot, headEl: HTMLElement, leftEl: HTMLElement, mainEl: HTMLElement, preserve: boolean): void {
-    const stageKey = "NEW";
+    const activeCtrl: ActiveController = snap.settings.activeController || "agy";
+    const isGeminiOverseer = newTarget === "overseer" && activeCtrl === "gemini";
+    if (nav === "overseer" && newTarget === "overseer" && activeCtrl === "agy") {
+      saveAgySelection("studio", {threadId: ctx.getSelectedOverseerId(), creating: creatingNew, resume: newResumeAgyConv});
+    }
+    const regProjects = snap.registeredProjects?.length ? snap.registeredProjects : ["bridge-smoke"];
+    const stageKey = `NEW:${activeCtrl}:${newTarget}`;
     if (!newCwd) {
       newCwd = ctx.collectRecentDirectories(snap)[0] || "";
     }
@@ -1364,7 +1447,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     const ovModels = getOverseerModels(snap, activeOvModel);
     const cxModels = getCodexModels(snap, activeCxModel);
     const cxEfforts = getCodexEfforts(snap, activeCxModel, activeCxEffort);
-    const catalogKey = `${ovModels.map((m) => m.id).join(",")}|${cxModels.map((m) => m.id).join(",")}`;
+    const catalogKey = `${ovModels.map((m) => m.id).join(",")}|${cxModels.map((m) => m.id).join(",")}|${regProjects.join(",")}`;
 
     headEl.classList.add("bare");
     leftEl.innerHTML = "";
@@ -1386,12 +1469,17 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
 
     const recentDirs = ctx.collectRecentDirectories(snap);
     const proxySet = Boolean(snap.settings.proxyUrl);
-    const savedText = draftTexts.get("__new__") || "";
+    const savedText = isGeminiOverseer ? "" : draftTexts.get("__new__") || "";
 
     mainEl.innerHTML = `
-      <div class="st-stage-body centered">
-        <div class="st-new-wrap">
-          <h1 class="st-new-heading">${newTarget === "overseer" && newResumeAgyConv ? "接续主控对话" : "今天想推进什么？"}</h1>
+      ${isGeminiOverseer ? geminiWorkspaceStart + '<div class="st-stage-body"><div class="st-measure"><bridge-gemini-replies></bridge-gemini-replies></div></div><div class="st-composer-dock"><div class="st-gemini-composer-wrap">' : '<div class="st-stage-body centered"><div class="st-new-wrap">'}
+          <h1 class="st-new-heading"${isGeminiOverseer ? " hidden" : ""}>${
+            isGeminiOverseer
+              ? "Gemini 网页主控已启用"
+              : newTarget === "overseer" && newResumeAgyConv
+                ? "接续主控对话"
+                : "今天想推进什么？"
+          }</h1>
           <div class="st-composer">
             <div id="st-pop-folder" class="st-popover hidden"></div>
             <div id="st-pop-resume" class="st-popover hidden"></div>
@@ -1400,7 +1488,9 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
             <div id="st-pop-ov-new" class="st-popover hidden"></div>
             <div id="st-pop-codex-new" class="st-popover hidden"></div>
             ${
-              newTarget === "overseer" && newResumeAgyConv
+              isGeminiOverseer
+                ? ""
+                : newTarget === "overseer" && newResumeAgyConv
                 ? `<div class="st-resume-banner">
                     <span class="st-resume-banner-tag">续接本地主控</span>
                     <span class="truncate">${ctx.esc(newResumeAgyConv.title)}</span>
@@ -1409,9 +1499,12 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                   </div>`
                 : ""
             }
-            <div id="st-new-goal-dock">${renderGoalDockHtml(newGoalOn, newGoalText, "st-new-goal-input", `data-st-new-goal-off="1"`)}</div>
-            <textarea id="st-new-input" class="st-composer-input" rows="3" placeholder="${
-              newTarget === "overseer"
+            <div id="st-new-goal-dock">${isGeminiOverseer ? "" : renderGoalDockHtml(newGoalOn, newGoalText, "st-new-goal-input", `data-st-new-goal-off="1"`)}</div>
+            ${newTarget === "overseer" && !isGeminiOverseer ? "<bridge-project-relay></bridge-project-relay>" : ""}
+            <textarea id="st-new-input" ${isGeminiOverseer ? "data-gemini-draft" : ""} class="st-composer-input" rows="3" placeholder="${
+              isGeminiOverseer
+                ? "告诉 Gemini 你想达成什么…"
+                : newTarget === "overseer"
                 ? newResumeAgyConv
                   ? `继续「${newResumeAgyConv.title}」，输入首条消息即可在 Bridge 中接续…`
                   : "给 Antigravity 主控下达目标，主控会自动拆解并编排 Codex…"
@@ -1423,19 +1516,22 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                   <button type="button" class="st-seg-btn${newTarget === "overseer" ? " active" : ""}" data-st-target="overseer">主控</button>
                   <button type="button" class="st-seg-btn${newTarget === "codex" ? " active" : ""}" data-st-target="codex">Codex</button>
                 </div>
-                <button type="button" id="st-btn-folder" class="st-chip-btn${newCwd ? " has-val" : ""}" data-st-pop-trigger="folder" title="${ctx.esc(newCwd || "选择目录")}">
-                  ${ICO.folder}<span class="truncate">${ctx.esc(newCwd ? baseFolder(newCwd) : "选择目录")}</span>
-                </button>
                 ${
-                  newTarget === "overseer"
+                  isGeminiOverseer
+                    ? ``
+                    : `<button type="button" id="st-btn-folder" class="st-chip-btn${newCwd ? " has-val" : ""}" data-st-pop-trigger="folder" title="${ctx.esc(newCwd || "选择目录")}">
+                        ${ICO.folder}<span class="truncate">${ctx.esc(newCwd ? baseFolder(newCwd) : "选择目录")}</span>
+                       </button>`
+                }
+                ${
+                  isGeminiOverseer
+                    ? ""
+                    : newTarget === "overseer"
                     ? `<button type="button" id="st-new-ov-cfg" class="st-chip-btn has-val" data-st-pop-trigger="overseer" title="配置 Antigravity 主控模型、推理强度与权限">
                          <span id="st-new-ov-cfg-label" class="truncate">${ctx.esc(formatOverseerCfgChip(snap, activeOvModel, newOvMode))}</span>
                        </button>
                        <button type="button" id="st-new-ov-codex" class="st-chip-btn has-val" data-st-pop-trigger="codex" title="配置主控派发 Codex 被控端时使用的模型与推理强度">
                          <span id="st-new-ov-codex-label" class="truncate">${ctx.esc(formatCodexCfgChip(snap))}</span>
-                       </button>
-                       <button type="button" id="st-btn-ov-resume" class="st-chip-btn${newResumeAgyConv ? " has-val" : ""}" data-st-pop-trigger="ov-resume" title="可选：续接本机已有 Antigravity 对话（agy -r）">
-                         ${ICO.branch}<span class="truncate">${ctx.esc(newResumeAgyConv ? `续接 · ${newResumeAgyConv.title}` : "新主控会话")}</span>
                        </button>`
                     : `<select id="st-new-cx-policy" class="st-inline-select" title="Codex 执行权限">
                         <option value="read-only"${newCodexPolicy === "read-only" ? " selected" : ""}>只读</option>
@@ -1463,18 +1559,33 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                          ${ICO.branch}<span class="truncate">${ctx.esc(newResumeThread ? newResumeThread.title : "新线程")}</span>
                        </button>`
                 }
-                <button type="button" id="st-btn-goal-new" class="st-goal-toggle${newGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">
-                  ${ICO.target}<span>Goal</span>
-                </button>
-                <button type="button" id="st-btn-proxy" class="st-chip-btn${proxySet ? " has-val" : ""}" data-st-pop-trigger="proxy" title="${ctx.esc(snap.settings.proxyUrl || "配置 HTTP/HTTPS 代理")}">
-                  ${ICO.globe}<span>${proxySet ? "代理已设" : "代理"}</span>
-                </button>
+                ${newTarget === "overseer" && !isGeminiOverseer ? `<button type="button" id="st-btn-ov-resume" class="st-chip-btn" data-st-pop-trigger="ov-resume" aria-label="选择对话" title="选择对话">
+                  ${ICO.branch}<span class="truncate">${ctx.esc(newResumeAgyConv ? newResumeAgyConv.title : "选择对话")}</span>
+                </button>` : ""}
+                ${
+                  isGeminiOverseer
+                    ? ""
+                    : `<button type="button" id="st-btn-goal-new" class="st-goal-toggle${newGoalOn ? " active" : ""}" title="开关 Goal 模式：启用时主控会汇总你说的话并以 /goal 发给 Codex">
+                         ${ICO.target}<span>Goal</span>
+                       </button>
+                       <button type="button" id="st-btn-proxy" class="st-chip-btn${proxySet ? " has-val" : ""}" data-st-pop-trigger="proxy" title="${ctx.esc(snap.settings.proxyUrl || "配置 HTTP/HTTPS 代理")}">
+                         ${ICO.globe}<span>${proxySet ? "代理已设" : "代理"}</span>
+                       </button>`
+                }
               </div>
-              <button type="button" id="st-btn-new-send" class="st-send-btn"${busySending ? " disabled" : ""} title="发送 (Enter)">${ICO.send}</button>
+              ${
+                isGeminiOverseer
+                  ? `<div class="st-gemini-actions">
+                       ${geminiMentionButtonHtml}
+                       <button type="button" id="st-new-gemini-send" data-gemini-send${ctx.geminiCanSend() ? "" : " disabled"} class="st-gemini-btn primary">发送到 Gemini</button>
+                     </div>`
+                  : `<button type="button" id="st-btn-new-send" class="st-send-btn"${busySending ? " disabled" : ""} title="发送 (Enter)">${ICO.send}</button>`
+              }
             </div>
           </div>
         </div>
       </div>
+      ${isGeminiOverseer ? geminiWorkspaceEnd : ""}
     `;
 
     const syncNewGoalDock = () => {
@@ -1598,7 +1709,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       return cmds;
     });
     inputEl.addEventListener("input", () => {
-      draftTexts.set("__new__", inputEl.value);
+      if (!isGeminiOverseer) draftTexts.set("__new__", inputEl.value);
       autoResize();
     });
     inputEl.addEventListener("keydown", (e) => {
@@ -1615,6 +1726,11 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         mountedStageKey = "";
         renderNewComposerStage(snap, headEl, leftEl, mainEl, false);
       });
+    });
+
+    mainEl.querySelector("#st-new-gemini-send")?.addEventListener("click", () => {
+      const input = mainEl.querySelector<HTMLTextAreaElement>("#st-new-input");
+      void ctx.sendGeminiWeb(input?.value || "");
     });
 
     mainEl.querySelector("#st-new-cx-policy")?.addEventListener("change", (e) => {
@@ -1957,6 +2073,11 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     if (!rawPrompt) {
       ctx.showToast("请先输入指令", true);
       inputEl?.focus();
+      return;
+    }
+    const confirmedCtrl: ActiveController = (ctx.getSnapshot() || snap).settings.activeController || "agy";
+    if (newTarget === "overseer" && confirmedCtrl === "gemini") {
+      await ctx.sendGeminiWeb(rawPrompt);
       return;
     }
     const slashGoal = extractSlashGoal(rawPrompt);
@@ -2615,7 +2736,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     mainEl: HTMLElement,
     preserve: boolean
   ): void {
-    const stageKey = `OV:${thread.id}`;
+    const activeCtrl: ActiveController = snap.settings.activeController || "agy";
+    const isGeminiCtrl = activeCtrl === "gemini";
+    const regProjects = snap.registeredProjects?.length ? snap.registeredProjects : ["bridge-smoke"];
+    const stageKey = `OV:${thread.id}:${activeCtrl}`;
     const qKey = queueKeyForOverseer(thread.id);
     const gKey = goalKeyForOverseer(thread.id);
     const activeGoal = getGoal(gKey);
@@ -2717,7 +2841,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       thread.effort ? `effort:${thread.effort}` : "",
       thread.tokenUsage ? `${ctx.fmtTokens(thread.tokenUsage.totalTokens)} tok` : "",
     ].filter(Boolean);
-    const bodyInner = `
+    const bodyInner = isGeminiCtrl ? "<bridge-gemini-replies></bridge-gemini-replies>" : `
       <div class="st-meta-bar">
         <span class="mono">${ctx.esc(ovMetaParts.join(" · "))}</span>
         <div class="row" style="gap:6px">
@@ -2745,7 +2869,12 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           canRetryLast: Boolean(lastTurn?.prompt),
           esc: ctx.esc,
         });
-    const ovActionHtml = isRunning
+    const ovActionHtml = isGeminiCtrl
+      ? `<div class="st-gemini-actions">
+           ${geminiMentionButtonHtml}
+           <button type="button" id="st-ov-gemini-send" data-gemini-send${ctx.geminiCanSend() ? "" : " disabled"} class="st-gemini-btn primary">发送到 Gemini</button>
+         </div>`
+      : isRunning
       ? `<div class="st-send-group">
            <button type="button" id="st-ov-stop" class="st-stop-mini" title="停止当前轮">${ICO.stop}</button>
            <button type="button" id="st-ov-send" class="st-send-btn" title="回车加入待发队列（Ctrl+Enter 立即打断并引导）">${ICO.send}</button>
@@ -2757,7 +2886,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       const prevTop = existingBody.scrollTop;
       const nearBottom = existingBody.scrollHeight - existingBody.scrollTop - existingBody.clientHeight < 64;
       const measure = existingBody.querySelector(".st-measure") as HTMLElement;
-      measure.innerHTML = bodyInner;
+      if (!isGeminiCtrl || !measure.querySelector("bridge-gemini-replies")) measure.innerHTML = bodyInner;
       existingBody.scrollTop = nearBottom && isRunning ? existingBody.scrollHeight : prevTop;
       const qSlot = mainEl.querySelector("#st-ov-queue-slot") as HTMLElement | null;
       if (qSlot) qSlot.innerHTML = ovQueueHtml;
@@ -2784,9 +2913,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     } else {
       mountedStageKey = stageKey;
       mainEl.innerHTML = `
+        ${isGeminiCtrl ? geminiWorkspaceStart : ""}
         <div class="turn-stage-split">
           <div class="st-stage-body"><div class="st-measure">${bodyInner}</div></div>
-          <aside class="turn-rail" id="st-ov-turn-rail"></aside>
+          ${isGeminiCtrl ? "" : '<aside class="turn-rail" id="st-ov-turn-rail"></aside>'}
         </div>
         <div class="st-composer-dock">
           <div class="st-composer">
@@ -2796,11 +2926,19 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
             <div id="st-ov-handoff" class="hoff-slot"></div>
             <div id="st-ov-advisor" class="tadv-slot"></div>
             <div id="st-ov-queue-slot">${ovQueueHtml}</div>
-            <div id="st-ov-goal-dock">${renderGoalDockHtml(ovGoalOn, activeGoal?.goal || "", "st-ov-goal-input", `data-st-ov-goal-off="1"`)}</div>
-            <textarea id="st-ov-input" class="st-composer-input" rows="2" placeholder="继续向主控发令（思考中按 Enter 自动排队，Ctrl+Enter 立即打断并引导）…">${ctx.esc(draftTexts.get(thread.id) || "")}</textarea>
+            <div id="st-ov-goal-dock">${isGeminiCtrl ? "" : renderGoalDockHtml(ovGoalOn, activeGoal?.goal || "", "st-ov-goal-input", `data-st-ov-goal-off="1"`)}</div>
+            ${isGeminiCtrl ? "" : "<bridge-project-relay></bridge-project-relay>"}
+            <textarea id="st-ov-input" ${isGeminiCtrl ? "data-gemini-draft" : ""} class="st-composer-input" rows="2" placeholder="${
+              isGeminiCtrl
+                ? "告诉 Gemini 你想达成什么…"
+                : "继续向主控发令（思考中按 Enter 自动排队，Ctrl+Enter 立即打断并引导）…"
+            }">${ctx.esc(isGeminiCtrl ? "" : draftTexts.get(thread.id) || "")}</textarea>
             <div class="st-composer-bar">
               <div class="st-composer-left">
-                <button type="button" id="st-ov-cfg-btn" class="st-chip-btn has-val" data-st-pop-trigger="overseer" title="配置 Antigravity 主控模型、推理强度与权限">
+                ${
+                  isGeminiCtrl
+                    ? ""
+                    : `<button type="button" id="st-ov-cfg-btn" class="st-chip-btn has-val" data-st-pop-trigger="overseer" title="配置 Antigravity 主控模型、推理强度与权限">
                   <span id="st-ov-cfg-label" class="truncate">${ctx.esc(formatOverseerCfgChip(snap, activeOvModel, activeOvMode))}</span>
                 </button>
                 <button type="button" id="st-ov-codex-cfg" class="st-chip-btn has-val" data-st-pop-trigger="codex" title="配置主控派发 Codex 被控端时使用的模型与推理强度">
@@ -2816,12 +2954,14 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
                   isRunning
                     ? `<span class="st-composer-live"><span class="st-think-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="st-shimmer-text">Enter 排队 · Ctrl+Enter 引导</span></span>`
                     : `<span style="font-size:12px; color:var(--st-faint)">Enter 发送</span>`
-                }</span>
+                }</span>`
+                }
               </div>
               <div id="st-ov-send-slot">${ovActionHtml}</div>
             </div>
           </div>
         </div>
+        ${isGeminiCtrl ? geminiWorkspaceEnd : ""}
       `;
       const popOvThread = mainEl.querySelector("#st-pop-ov-thread") as HTMLElement | null;
       const popCodexOv = mainEl.querySelector("#st-pop-codex-ov") as HTMLElement | null;
@@ -3065,7 +3205,7 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         return cmds;
       });
       inp.addEventListener("input", () => {
-        draftTexts.set(thread.id, inp.value);
+        if (!isGeminiCtrl) draftTexts.set(thread.id, inp.value);
         resize();
         window.clearTimeout(advisorTimer);
         advisorTimer = window.setTimeout(() => {
@@ -3248,6 +3388,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     });
     mainEl.querySelectorAll("[data-st-ov-abort]").forEach((b) => b.addEventListener("click", () => void doAbort()));
     mainEl.querySelector("#st-ov-stop")?.addEventListener("click", () => void doAbort());
+    mainEl.querySelector("#st-ov-gemini-send")?.addEventListener("click", () => {
+      const input = mainEl.querySelector<HTMLTextAreaElement>("#st-ov-input");
+      void ctx.sendGeminiWeb(input?.value || "");
+    });
     mainEl.querySelector("#st-ov-send")?.addEventListener("click", () => {
       const cur = ctx.getSnapshot()?.overseerThreads?.find((t) => t.id === thread.id) || thread;
       void sendOverseerReply(cur);
@@ -3270,6 +3414,11 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     const inp = root.querySelector("#st-ov-input") as HTMLTextAreaElement | null;
     const rawPrompt = (overridePrompt ?? inp?.value ?? draftTexts.get(thread.id) ?? "").trim();
     if (!rawPrompt) return;
+    const confirmedCtrl: ActiveController = ctx.getSnapshot()?.settings?.activeController || "agy";
+    if (confirmedCtrl === "gemini") {
+      await ctx.sendGeminiWeb(rawPrompt);
+      return;
+    }
     const switchIntent = overridePrompt === undefined ? extractSwitchIntent(rawPrompt) : null;
     if (switchIntent) {
       draftTexts.set(thread.id, "");
@@ -3418,9 +3567,16 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         orderSubtab = btn.dataset.stOtab as OrderSubtab;
         lastStageContentKey = "";
         renderOrderStage(snap, wo, headEl, leftEl, mainEl, false);
+        if (orderSubtab==="diff") void ctx.refreshSnapshot(false);
       });
     });
 
+    if (wo.changeRequest) {
+      mountedStageKey="CHANGE:"+wo.id;
+      leftEl.querySelector(".st-inline-tabs")?.remove();
+      renderChangeOrder(mainEl,wo,snap,ctx.callServer,ctx.applySnapshot);
+      return;
+    }
     if (wo.status === "draft") {
       const stageKey = `WO-DRAFT:${wo.id}`;
       const draftSig = `${wo.id}:${wo.updatedAt}:${sharedThreadSignature(snap, wo)}`;
@@ -4650,5 +4806,16 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     newInp?.focus();
   }
 
-  return { render, syncDesktopState, openNewWithDraft, openOverseerThread, openResumeOverseer };
+  function refreshRemovedConversations(ids:string[],original:string) {
+    if (newResumeAgyConv?.id===original) newResumeAgyConv=null;
+    if (newResumeThread && ids.includes(newResumeThread.id)) newResumeThread=null;
+    if (historySelectedId && ids.includes(historySelectedId)) {
+      historySelectedId=null;
+      historyDetail=null;
+    }
+    mountedStageKey="";
+    lastRailListSig="";
+    if (ids.length && historyLoaded) void loadHistory();
+  }
+  return { render, syncDesktopState, openNewWithDraft, openOverseerThread, openResumeOverseer, refreshRemovedConversations };
 }

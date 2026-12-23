@@ -9,9 +9,11 @@ import { DEFAULT_SETTINGS, SettingsSchema, JobSignalSchema, ReverseCallRecordSch
 export const now = () => new Date().toISOString();
 export const isMain = url => process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(url);
 export function dataDirectory(argv = process.argv.slice(2), env = process.env) {
-  const index = argv.indexOf("--data-dir");
-  if (index >= 0 && !argv[index + 1]) throw new Error("--data-dir requires a path");
-  return path.resolve((index >= 0 && argv[index + 1]) || env.PLUGIN_DATA ||
+  const flags = argv.filter(v => v === "--data-dir" || v.startsWith("--data-dir="));
+  if (flags.length > 1) throw new Error("Specify --data-dir once");
+  const explicit = flags[0] === "--data-dir" ? argv[argv.indexOf("--data-dir") + 1] : flags[0]?.slice("--data-dir=".length);
+  if (flags.length && (!explicit?.trim() || explicit.startsWith("--"))) throw new Error("--data-dir requires a path");
+  return path.resolve(explicit || env.PLUGIN_DATA ||
     path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agy-codex-bridge"));
 }
 
@@ -103,11 +105,13 @@ export class Storage {
   async settings() {
     return SettingsSchema.parse({ ...DEFAULT_SETTINGS, ...await readJSON(this.file("settings.json"), {}) });
   }
-  updateSettings(changes) {
+  updateSettings(changes, when) {
     const file = this.file("settings.json");
     return withLock(file, async () => {
       const settings = await this.settings();
-      const next = SettingsSchema.parse({ ...settings, ...changes, revision: settings.revision + 1 });
+      if (when && !when(settings)) return settings;
+      const switched = changes.activeController && changes.activeController !== settings.activeController;
+      const next = SettingsSchema.parse({ ...settings, ...(switched && {projectRelay: null}), ...changes, revision: settings.revision + 1 });
       await atomicJSON(file, next);
       return next;
     });
@@ -151,15 +155,28 @@ export class Storage {
     await atomicJSON(signalFile(this.dir, signal.jobId, signal.whipCount), signal);
     return signal;
   }
-  async recoverInterrupted() {
-    for (const job of await this.jobs()) {
+  async recoverInterrupted({managedOnly=false,jobs}={}) {
+    let changed=false;
+    for (const job of jobs ?? await this.jobs()) {
+      if (managedOnly && !job.changeRequest) continue;
       if (job.status !== "running" || !ownerExited(job.ownerPid)) continue;
+      // This match might also be settled by another worker while we wait.
+      // The caller needs a fresh view in either case.
+      changed=true;
       const uncertain = job.sandbox !== "read-only";
       try {
+        if ((job.changeRequest || job.longTask) && (job.childPid ? !ownerExited(job.childPid) : job.cancelConfirmed===false)) {
+          await this.updateTurn(job,current=>Object.assign(current,{needsHumanAction:true,cancelConfirmed:false,
+            humanActionReason:"原执行服务已退出，子进程停止尚未确认。请核对原任务和工作区，禁止重复派发。"}));
+          continue;
+        }
         await this.finish(job, { status: "failed", ...(uncertain && { indeterminateMutation: true }),
+          ...((job.longTask || job.changeRequest) && {needsHumanAction:true,
+            humanActionReason:"原执行服务已退出，已保留原任务供核对，未自动重派。"}),
           error: "Bridge process exited during this turn." + (uncertain ? " Inspect the working tree before retrying." : "") });
       } catch (e) { if (e.message !== "Turn is no longer active") throw e; }
     }
+    return changed;
   }
   async ensureSignal(job) {
     const file = signalFile(this.dir, job.jobId, job.whipCount);

@@ -14,15 +14,20 @@ const FALLBACK_CODEX_MODELS: ModelPreset[] = [
   { id: "gpt-5.6-luna", displayName: "GPT-5.6-Luna", efforts: ["low", "medium", "high", "xhigh", "max"] },
 ];
 
+// Only used until agy models returns a catalog. CLI IDs do not follow the display version.
+function geminiPresets(name: string, prefix: string, tiers = ["Low","Medium","High","XHigh"]): ModelPreset[] {
+  return tiers.map(tier => ({
+    id: prefix + "-" + tier.toLowerCase(),
+    displayName: "Gemini " + name + " (" + tier + ")",
+    efforts: [...OVERSEER_EFFORTS],
+  }));
+}
+
 const FALLBACK_OVERSEER_MODELS: ModelPreset[] = [
-  { id: "gemini-4-neon-xhigh", displayName: "Gemini 4 Neon (XHigh)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-neon-medium", displayName: "Gemini 4 Neon (Medium)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-neon-low", displayName: "Gemini 4 Neon (Low)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-carbon-high", displayName: "Gemini 4 Carbon (High)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-carbon-medium", displayName: "Gemini 4 Carbon (Medium)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-hydrogen-xhigh", displayName: "Gemini 4 Hydrogen (XHigh)", efforts: [...OVERSEER_EFFORTS] },
-  { id: "gemini-4-hydrogen-high", displayName: "Gemini 4 Hydrogen (High)", efforts: [...OVERSEER_EFFORTS] },
+  ...geminiPresets("Neon", "gemini-4-neon"),
+  ...geminiPresets("Carbon", "gemini-4-carbon", ["Low","Medium","High"]),
+  ...geminiPresets("Helium", "gemini-helium"),
+  ...geminiPresets("Hydrogen", "gemini-4-hydrogen"),
   { id: "claude-opus-5-5-high", displayName: "Claude Opus 5.5 (High)", efforts: [...OVERSEER_EFFORTS] },
   { id: "claude-opus-5-5-medium", displayName: "Claude Opus 5.5 (Medium)", efforts: [...OVERSEER_EFFORTS] },
   { id: "claude-opus-5-5-low", displayName: "Claude Opus 5.5 (Low)", efforts: [...OVERSEER_EFFORTS] },
@@ -191,5 +196,31 @@ export function pickTierInFamily(group: OverseerModelFamily, preferredTier?: str
   if (high) return { tier: high.tier, id: high.id };
   const first = group.tiers[0];
   return first ? { tier: first.tier, id: first.id } : { tier: "", id: "" };
+}
+
+function setTiers(select: HTMLSelectElement, group: OverseerModelFamily | undefined, id: string): void {
+  select.disabled = !group;
+  select.replaceChildren(...(group ? group.tiers.map(t => new Option(t.tier, t.id)) : [new Option("跟随默认", "")]));
+  select.value = id;
+}
+
+export function syncOverseerFamilySelects(
+  snap: Snapshot | null, family: HTMLSelectElement, tier: HTMLSelectElement, modelId: string, defaultLabel: string
+): void {
+  const families = groupOverseerModels(snap, modelId);
+  const sel = resolveOverseerSelection(families, modelId);
+  family.replaceChildren(new Option(defaultLabel, ""), ...families.map(g => new Option(g.family, g.family)));
+  family.value = sel.family;
+  setTiers(tier, families.find(g => g.family === sel.family), sel.id);
+}
+
+export function handleOverseerFamilyChange(
+  snap: Snapshot | null, family: HTMLSelectElement, tier: HTMLSelectElement
+): string {
+  const group = groupOverseerModels(snap).find(g => g.family === family.value);
+  const previous = tier.options[tier.selectedIndex]?.textContent || "";
+  const id = group ? pickTierInFamily(group, previous).id : "";
+  setTiers(tier, group, id);
+  return id;
 }
 

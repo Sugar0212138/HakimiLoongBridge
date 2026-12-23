@@ -7,12 +7,18 @@ import { register } from "./board-mcp.mjs";
 import { resolveSession } from "./board-store.mjs";
 import { applyProxyEnv, healthReport } from "./capabilities.mjs";
 import { formatFrictionMarkdown } from "./friction-store.mjs";
-import { listLocalSessions, readCachedCodexModels, readCodexQuota, readLocalSession, readRolloutTokenUsage } from "./local-sessions.mjs";
+import { listLocalSessions, createModelReader, readCodexQuota, readLocalSession, readRolloutTokenUsage } from "./local-sessions.mjs";
 import { findJob, now } from "./storage.mjs";
-import { composeDispatchedPrompt, formatWorkOrdersMarkdown } from "./work-orders.mjs";
+import { composeDispatchedPrompt, formatWorkOrdersMarkdown, removableHistory } from "./work-orders.mjs";
 import { worktreeDiff } from "./worktree.mjs";
 import { ThreadLeaseStore, formatLeaseConflict } from "./thread-leases.mjs";
 import { OverseerManager } from "./overseer-manager.mjs";
+import { ProjectRelay } from "./project-relay.mjs";
+import { ProjectRegistry } from "./project-registry.mjs";
+import { JobService } from "./job-service.mjs";
+import { createLongTaskMonitor } from "./long-task-monitor.mjs";
+import { LongTaskPolicySchema } from "../shared/schemas.mjs";
+import { approveChange, reviewChange } from "./harness-changes.mjs";
 
 const str = z.string().min(1), optional = str.optional();
 const integer = (low, high) => z.number().int().min(low).max(high).optional();
@@ -27,6 +33,10 @@ export function createAppService(options) {
   const { store, boards, workOrders, friction, engine, openTerminal, home } = options;
   const threadLeases = options.threadLeases || engine.threadLeases || new ThreadLeaseStore(store.dir);
   const overseer = options.overseer || new OverseerManager(store.dir, { ...options, store });
+  const projects = options.projects || new ProjectRegistry(store.dir);
+  const relay = new ProjectRelay(store, projects);
+  const monitor = createLongTaskMonitor(store.dir, { onReminder: options.onLongTaskReminder });
+  const localService = () => options.jobService || new JobService(store.dir,{store,projects,env:options.env,autoStart:false});
   const health = options.health ?? (async (refresh = false) => {
     const settings = await store.settings();
     return healthReport(store, engine.info(settings.engineMode), { ...options, refresh });
@@ -52,19 +62,52 @@ export function createAppService(options) {
     };
   });
   const rolloutProbeAttempted = new Set();
+  const readModels = createModelReader(home);
   let backfillPromise = null;
-  const CODEX_QUOTA_TTL_MS = 30 * 1000;
-  let codexQuotaCache = { windows: [], fetchedAt: 0 };
+  const CODEX_QUOTA_TTL_MS = 180_000;
+  let codexQuotaCache = { windows: [], fetchedAt: 0, source: "none" };
+  let codexQuotaInFlight = null;
 
-  async function getCachedCodexQuota() {
-    if (codexQuotaCache.fetchedAt && Date.now() - codexQuotaCache.fetchedAt < CODEX_QUOTA_TTL_MS) {
-      return codexQuotaCache;
+  function syncAppServerRateLimits() {
+    const live = engine?.app?.rateLimits;
+    if (live?.windows?.length && live.updatedAt > codexQuotaCache.fetchedAt) {
+      codexQuotaCache = { windows: live.windows, fetchedAt: live.updatedAt, source: "app-server" };
     }
-    try {
-      const windows = await readCodexQuota(home);
-      codexQuotaCache = { windows, fetchedAt: Date.now() };
-    } catch {
-      codexQuotaCache = { windows: codexQuotaCache.windows, fetchedAt: Date.now() };
+  }
+  engine?.app?.on?.("rateLimits", (live) => {
+    if (live?.windows?.length && live.updatedAt >= codexQuotaCache.fetchedAt) {
+      codexQuotaCache = { windows: live.windows, fetchedAt: live.updatedAt, source: "app-server" };
+    }
+  });
+
+  let lastDiskCheck = 0;
+  let codexDiskInFlight = null;
+  async function getCachedCodexQuota({ allowLiveRpc, force } = {}) {
+    syncAppServerRateLimits();
+    if (force && allowLiveRpc && typeof engine?.readCodexQuota === "function") {
+      codexQuotaInFlight ??= (async () => {
+        try {
+          const live = await engine.readCodexQuota({ force: true });
+          if (live?.windows?.length && (!live.updatedAt || live.updatedAt >= codexQuotaCache.fetchedAt)) {
+            codexQuotaCache = { windows: live.windows, fetchedAt: live.updatedAt || Date.now(), source: "app-server" };
+          }
+        } catch { /* Keep the last successful sample and its timestamp. */ }
+      })().finally(() => { codexQuotaInFlight = null; });
+      await codexQuotaInFlight;
+    }
+    if (codexQuotaCache.source !== "app-server" && (force || Date.now() - lastDiskCheck >= CODEX_QUOTA_TTL_MS || codexDiskInFlight)) {
+      // A snapshot may read local telemetry. Log activity never schedules a live probe.
+      codexDiskInFlight ??= (async () => {
+        lastDiskCheck = Date.now();
+        try {
+          const windows = await readCodexQuota(home);
+          if (windows.length && codexQuotaCache.source !== "app-server" &&
+              (force || JSON.stringify(windows) !== JSON.stringify(codexQuotaCache.windows))) {
+            codexQuotaCache = { windows, fetchedAt: Date.now(), source: "rollout" };
+          }
+        } catch { /* The rollout may be in the middle of an update. */ }
+      })().finally(() => { codexDiskInFlight = null; });
+      await codexDiskInFlight;
     }
     return codexQuotaCache;
   }
@@ -81,6 +124,10 @@ export function createAppService(options) {
       return !rolloutProbeAttempted.has(key);
     });
     const jobsById = new Map(allJobs.map((j) => [j.jobId, j]));
+    // Recover a missing managed order link even when Codex never reported
+    // token usage, e.g. after the desktop worker exited during the turn.
+    const needsLink=(wo,job)=>!!(wo.changeRequest && job?.changeRequest?.key===wo.changeRequest.key &&
+      wo.status==="dispatched" && (!wo.jobId || job.status!=="running"));
     const jobsByOrderId = new Map();
     for (const j of allJobs) {
       if (j.workOrderId && !jobsByOrderId.has(j.workOrderId)) jobsByOrderId.set(j.workOrderId, j);
@@ -89,6 +136,7 @@ export function createAppService(options) {
       typeof workOrders?.syncFromJob === "function" &&
       allOrders.some((wo) => {
         const linked = (wo.jobId ? jobsById.get(wo.jobId) : undefined) || jobsByOrderId.get(wo.id);
+        if (needsLink(wo,linked)) return true;
         if (!linked?.tokenUsage) return false;
         if (!wo.tokenUsage) return true;
         return linked.status !== "running" && (linked.tokenUsage.totalTokens || 0) > (wo.tokenUsage.totalTokens || 0);
@@ -138,9 +186,10 @@ export function createAppService(options) {
         let syncedAny = false;
         for (const wo of nextOrders) {
           const linked = (wo.jobId ? freshById.get(wo.jobId) : undefined) || freshByOrderId.get(wo.id);
-          if (!linked?.tokenUsage) continue;
+          const missingLink=needsLink(wo,linked);
+          if (!linked?.tokenUsage && !missingLink) continue;
           const shouldSync =
-            !wo.tokenUsage ||
+            missingLink || !wo.tokenUsage ||
             (linked.status !== "running" &&
               ((linked.tokenUsage.totalTokens || 0) > (wo.tokenUsage.totalTokens || 0) ||
                 (linked.tokenUsage.updatedAt &&
@@ -167,9 +216,16 @@ export function createAppService(options) {
     return { allJobs: nextJobs, allOrders: nextOrders };
   }
 
+  const jobsForDisplay=options.jobsForDisplay ?? (()=>store.jobs());
   async function snapshot(args = {}) {
+    // Only an explicit request waits for discovery. Read the rest of the snapshot afterwards.
+    if (args.refresh_models) {
+      const settings = await store.settings();
+      if (settings.activeController !== "agy") throw Error("请先切换到 AGY 主控，再刷新模型。");
+      await overseer.refreshModels({proxyUrl:settings.proxyUrl});
+    }
     const [rawJobs, settings, allBoards, rawOrders, allFrictions, report, rawLeases, overseerThreads, codexThreadOwners] = await Promise.all([
-      store.jobs(), store.settings(), boards.sessions(), workOrders.list({ scope: "all" }), friction.list({ scope: "all" }), health(),
+      jobsForDisplay(), store.settings(), boards.sessions(), workOrders.list({ scope: "all" }), friction.list({ scope: "all" }), health(),
       threadLeases.listActive(), overseer.list(), typeof workOrders.getThreadOwners === "function" ? workOrders.getThreadOwners() : {},
     ]);
     const { allJobs: all, allOrders } = await ensureTokenUsagePaired(rawJobs, rawOrders);
@@ -203,30 +259,52 @@ export function createAppService(options) {
       catch (e) { selectedJob.diffStat = "Diff unavailable: " + e.message; }
     }
     const ids = new Set([id, ...all.map(j => j.sessionId), ...allBoards.map(b => b.sessionId), ...allOrders.map(o => o.sessionId)].filter(Boolean));
+    const boardById = new Map(allBoards.map(b=>[b.sessionId,b]));
+    const jobCounts = new Map();
+    for (const j of all) jobCounts.set(j.sessionId,(jobCounts.get(j.sessionId) || 0)+1);
     const sessions = [...ids].map(sessionId => {
-      const b = allBoards.find(item => item.sessionId === sessionId);
-      return { sessionId, label: sessionId, jobCount: all.filter(j => j.sessionId === sessionId).length,
+      const b = boardById.get(sessionId);
+      return { sessionId, label: sessionId, jobCount: jobCounts.get(sessionId) || 0,
         pinCount: b?.pins.length || 0, messageCount: b?.messages.length || 0 };
     });
     const board = id ? await boards.read(id) : null;
     const names = new Set(["overseer", ...all.filter(j => j.sessionId === id).map(j => j.agentName)]);
     for (const m of board?.messages || []) { names.add(m.from); names.add(m.to); }
-    const codexModels = engine.app.models?.length ? engine.app.models : await readCachedCodexModels(home);
+    const codexModels = engine.app.models?.length ? engine.app.models : await readModels();
+    const agyActive = settings.activeController!=="gemini" && Boolean(report.agy.found);
     const overseerModels = typeof overseer.getCachedModels === "function"
-      ? overseer.getCachedModels({ proxyUrl: settings.proxyUrl, allowProbe: Boolean(report.agy.found) })
+      ? overseer.getCachedModels({ proxyUrl: settings.proxyUrl, allowProbe: agyActive })
       : [];
-    const agyQuota = typeof overseer.getCachedQuota === "function"
-      ? overseer.getCachedQuota({ proxyUrl: settings.proxyUrl, allowProbe: Boolean(report.agy.found) })
+    let agyQuota = typeof overseer.getCachedQuota === "function"
+      ? overseer.getCachedQuota({ proxyUrl: settings.proxyUrl, allowProbe: false })
       : { windows: [], fetchedAt: 0 };
     const agyConversations = typeof overseer.getCachedConversations === "function"
-      ? overseer.getCachedConversations({ allowProbe: Boolean(report.agy.found) })
+      ? overseer.getCachedConversations({ allowProbe: agyActive })
       : [];
-    const codexQuota = await getCachedCodexQuota();
+    const allowCodexLiveRpc = Boolean(
+      report.codex?.found &&
+      (!options.desktop || engine.app?.child || args.refresh_quota) &&
+      report.codexProtocol?.rateLimits !== false &&
+      settings.engineMode !== "exec"
+    );
+    if (args.refresh_quota && report.agy?.found && typeof overseer.refreshQuota === "function") {
+      await Promise.race([
+        overseer.refreshQuota({ proxyUrl: settings.proxyUrl }).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 6000).unref?.()),
+      ]);
+      agyQuota = overseer.getCachedQuota({ proxyUrl: settings.proxyUrl, allowProbe: false });
+    }
+    const codexQuota = await getCachedCodexQuota({
+      allowLiveRpc: allowCodexLiveRpc,
+      force: Boolean(args.refresh_quota),
+    });
     const hasQuota = agyQuota.windows.length > 0 || codexQuota.windows.length > 0;
     const quotaSummary = hasQuota
       ? {
           agy: agyQuota.windows,
           codex: codexQuota.windows,
+          agyUpdatedAt: agyQuota.fetchedAt ? new Date(agyQuota.fetchedAt).toISOString() : undefined,
+          codexUpdatedAt: codexQuota.fetchedAt ? new Date(codexQuota.fetchedAt).toISOString() : undefined,
           updatedAt: new Date(
             Math.max(
               agyQuota.windows.length ? agyQuota.fetchedAt : 0,
@@ -235,12 +313,18 @@ export function createAppService(options) {
           ).toISOString(),
         }
       : undefined;
-    return SnapshotSchema.parse({ settings, scope: view, activeSessionId: id, requestedTab: args.tab, models: codexModels, overseerModels,
+    const usageSummary = buildUsageSummary(all, jobs, { selectedJob, workOrders: scopedOrders, allWorkOrders: allOrders });
+    const [registry, longTasks] = await Promise.all([projects.list().catch(() => []), monitor(all)]);
+    const ticket=settings.projectRelay;
+    const currentSettings=ticket && !registry.some(p=>p.id===ticket.projectId && p.registrationId===ticket.registrationId)
+      ? {...settings,projectRelay:null} : settings;
+    const result = SnapshotSchema.parse({ settings:currentSettings, scope: view, activeSessionId: id, requestedTab: args.tab, models: codexModels, overseerModels,
       codexCapabilities: report.codexProtocol,
       ...(quotaSummary ? { quotaSummary } : {}),
       ...(agyConversations.length ? { agyConversations } : {}),
       ...(codexThreadOwners && Object.keys(codexThreadOwners).length ? { codexThreadOwners } : {}),
-      engine: engine.info(settings.engineMode, all.filter(j => j.status === "running").length),
+      engine: engine.info(settings.engineMode, all.filter(j => j.status === "running").length +
+        longTasks.filter(j => j.service && j.status === "running").length),
       counts: {
         session: all.filter(j => j.sessionId === id).length,
         all: all.length,
@@ -251,28 +335,39 @@ export function createAppService(options) {
         totalFrictions: allFrictions.length,
         overseerRunning: overseerThreads.filter(t => t.status === "running").length,
       },
-      usageSummary: buildUsageSummary(all, jobs, { selectedJob, workOrders: scopedOrders, allWorkOrders: allOrders }),
+      usageSummary,
       activeThreadLeases,
       overseerThreads,
+      registeredProjects: registry.map(p => p.id),
+      projectLongTasks: registry.filter(p => p.longTask || p.nextAgyLongTask).map(p => ({ projectId:p.id, policy:p.longTask,nextAgy:p.nextAgyLongTask })),
+      longTasks,
       jobs, workOrders: scopedOrders, frictions: scopedFrictions, selectedJob: selectedJob || null, sessions, board, boardAgentNames: [...names],
       healthSummary: { status: report.status, codexVersion: report.codex.version, agyVersion: report.agy.version,
         warningCount: report.codex.warnings.length + report.agy.warnings.length + Number(!!report.localSessions.warning) } });
+    options.onDesktopSummary?.(buildDesktopSummary(all,allOrders,allFrictions,settings,usageSummary,longTasks));
+    return result;
   }
 
   async function getDesktopSummary() {
     const [rawJobs, rawOrders, records, settings] = await Promise.all([
-      store.jobs(), workOrders.list({ scope: "all" }), friction.list({ scope: "all" }), store.settings(),
+      jobsForDisplay(), workOrders.list({ scope: "all" }), friction.list({ scope: "all" }), store.settings(),
     ]);
     const { allJobs: all, allOrders: orders } = await ensureTokenUsagePaired(rawJobs, rawOrders);
+    return buildDesktopSummary(all,orders,records,settings,buildUsageSummary(all, all, { workOrders: orders, allWorkOrders: orders }),await monitor(all));
+  }
+  function buildDesktopSummary(all,orders,records,settings,usage,longTasks) {
     const running = all.filter(job => job.status === "running");
+    for (const j of longTasks) {
+      if (j.service && j.status === "running") running.push({ title:[j.projectId,j.jobId].filter(Boolean).join(" · "), startedAt:j.longTask.startedAt });
+    }
     const active = running[0];
-    const usage = buildUsageSummary(all, all, { workOrders: orders, allWorkOrders: orders });
     const info = engine.info(settings.engineMode, running.length);
     return DesktopSummarySchema.parse({
+      ...(longTasks.length && { longTasks }),
       runningJobs: running.length,
       draftWorkOrders: orders.filter(order => order.status === "draft").length,
       openFrictions: records.filter(record => record.status === "open").length,
-      totalJobs: all.length,
+      totalJobs: all.length + longTasks.filter(j => j.service).length,
       todayTokens: usage.todayTotal.totalTokens,
       allTokens: usage.allTotal.totalTokens,
       activeJobTitle: active?.title,
@@ -288,25 +383,109 @@ export function createAppService(options) {
 
   const appTools = [];
   const app = (name, fields, description, handler) => appTools.push({ name, fields, description, handler });
-  app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional() }, "Read monitor state", snapshot);
+  app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional(),
+    refresh_quota: z.boolean().optional(), refresh_models: z.boolean().optional() }, "Read monitor state", snapshot);
   const s = SettingsSchema.partial().shape;
-  app("app_update_settings", { ...scope, selected_job_id: optional, model: s.model, reasoningEffort: s.reasoningEffort,
-    overseerModel: s.overseerModel, overseerEffort: s.overseerEffort,
+  const relayNotes = z.object({revision: z.number().int().nonnegative(), goal: z.string().max(1200),
+    decisions: z.string().max(2000), next: z.string().max(1200)});
+  const webTarget = z.object({
+    chat_key:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    auto_review:z.boolean().optional(),
+    long_task: LongTaskPolicySchema.nullable().optional(),
+    request_id: z.string().regex(/^turn-[\da-f-]{36}$/i),
+    dispatch_key: z.string().regex(/^exec-[\da-f-]{36}$/i),
+    mode: z.enum(["new", "resume"]), resume_session_id: TERMINAL_THREAD_ID.optional(),
+    model: z.string().max(80).optional(), reasoning_effort: EFFORT_SCHEMA.optional(),
+  }).strict();
+  app("app_project_relay", {project_id: str, notes: relayNotes.optional(), codex_sessions: z.boolean().optional(),
+    context:z.record(z.unknown()).optional(),
+    management:z.record(z.unknown()).optional(),
+    long_task_default:LongTaskPolicySchema.nullable().optional(),
+    codex_target: webTarget.optional()}, "Read project jobs and maintain the project handoff card", async a => {
+    if (a.context) {
+      if (!options.desktop) throw Error("任务上下文仅限本机桌面管理");
+      const {contextAction,claimContext,settleContext}=await import("./task-context.mjs");
+      const service=localService();
+      if (a.context.op!=="deliver") return contextAction(service,a.project_id,a.context);
+      const {intent,prompt,cwd,title}=await claimContext(service,a.project_id,a.context.ticket,"local");
+      if (intent.target==="agy") {
+        const config=await store.settings();
+        if (config.activeController!=="agy") throw Error("请先切回 AGY 并核对本轮");
+        if (intent.session && (await overseer.get(intent.session)).cwd!==cwd) throw Error("原对话已变化，请核对");
+        const thread=await overseer.send({thread_id:intent.session || undefined,cwd,title,prompt,relayReadOnly:true,
+          proxy_url:config.proxyUrl,model:intent.session ? undefined : config.overseerModel || undefined,
+          effort:intent.session ? undefined : config.overseerEffort || undefined});
+        await settleContext(service,a.project_id,intent,{session:thread.id});
+        return {target:"agy",thread:thread.id};
+      }
+      const job=await dispatchTask({title,prompt,cwd,sandbox:"read-only",worktree:false},true);
+      await settleContext(service,a.project_id,intent,{job:job.jobId,session:job.threadId});
+      return {target:"codex",job:job.jobId};
+    }
+    if (a.management) {
+      if (!options.desktop) throw Error("请在本机桌面管理项目");
+      const {adminAction}=await import("./harness-admin.mjs");
+      return adminAction(localService(),a.project_id,a.management);
+    }
+    if (a.long_task_default !== undefined) {
+      if (!options.desktop) throw Error("请在本机桌面修改项目长任务设置");
+      await projects.setLongTask(a.project_id, a.long_task_default);
+    }
+    if (a.notes) await relay.save(a.project_id, a.notes);
+    const settings = await store.settings();
+    const pending = settings.projectRelay;
+    const card = await relay.read(a.project_id, settings.activeController, pending?.projectId === a.project_id ? pending.jobIds : []);
+    card.longTask = (await projects.get(a.project_id))?.longTask ?? null;
+    if (pending?.projectId === a.project_id && pending.registrationId===card.registrationId) {
+      const handoff = await relay.prepare(settings, a.project_id, settings.activeController);
+      if (handoff) {
+        card.handoffText = handoff.text;
+        card.handoffHasJobs = handoff.hasJobs;
+      }
+    }
+    if (a.codex_sessions || a.codex_target) {
+      if (settings.activeController !== "gemini") throw Error("请切换到 Gemini 网页主控");
+      const jobs = options.jobService || new JobService(store.dir, {store, projects, env:options.env});
+      if (a.codex_sessions) card.codexSessions = await jobs.listWebSessions(a.project_id);
+      if (a.codex_target) {
+        if (!options.desktop && (a.codex_target.chat_key || a.codex_target.auto_review || a.codex_target.long_task!==undefined))
+          throw Error("请在本机桌面设置本轮对话、时限和自动复核");
+        if (card.handoffHasJobs) throw Error("请先接手并查询原任务，再发起新的 Codex 派单");
+        await jobs.reserveWebTarget(a.project_id, a.codex_target);
+      }
+    }
+    return card;
+  });
+  app("app_update_settings", { ...scope, relay_project: optional, selected_job_id: optional, model: s.model, reasoningEffort: s.reasoningEffort,
+    overseerModel: s.overseerModel, overseerEffort: s.overseerEffort, activeController: s.activeController,
     engineMode: s.engineMode, sandbox: s.sandbox, workOrderMode: s.workOrderMode,
     autoOpenTerminal: s.autoOpenTerminal, terminalMode: s.terminalMode, proxyUrl: s.proxyUrl, maxWaitSeconds: s.maxWaitSeconds },
     "Save sidebar settings", async a => {
-      const { session_id, scope: view, selected_job_id, ...changes } = a;
+      const { session_id, scope: view, selected_job_id, relay_project, ...changes } = a;
+      if (relay_project && changes.activeController) {
+        const before = await store.settings();
+        if (before.activeController !== changes.activeController) {
+          changes.projectRelay = await relay.capture(relay_project, changes.activeController, before.projectRelay);
+        }
+      }
       await store.updateSettings(changes);
       return snapshot({ session_id, scope: view, selected_job_id });
     });
   app("app_control_engine", { ...scope, selected_job_id: optional, action: z.enum(["connect","reconnect","stop","switch_exec","switch_app_server"]) },
     "Control the active engine", async a => { await engine.control(a.action); return snapshot(a); });
-  app("app_abort_job", target, "Interrupt a job", async a => { await engine.abort(a.job_id, a.session_id); return snapshot({ ...a, selected_job_id: a.job_id }); });
+  app("app_abort_job", {...target,expected_round:integer(0,1e9)}, "Interrupt a job", async a => {
+    if (!options.desktop && (await store.jobs()).some(j=>j.jobId===a.job_id && j.changeRequest))
+      throw Error("网页修改申请只能在本机核对并中止");
+    await engine.abort(a.job_id,a.session_id,undefined,a.expected_round);
+    return snapshot({ ...a, selected_job_id:a.job_id });
+  });
   app("app_delete_job", target, "Delete a finished job", async a => {
     let removed = null;
-    await store.mutateJobs(jobs => {
+    await store.mutateJobs(async jobs => {
       const j = findJob(jobs, a.job_id, a.session_id);
+      if (j.changeRequest && !options.desktop) throw Error("请在本机核对修改申请");
       if (j.status === "running" || j.worktreePath) throw new Error("Finish the job and clean its worktree before deleting");
+      if (!(await removableHistory([j],workOrders)).has(j.jobId)) throw Error("请先验收或关闭对应修改申请，再删除执行记录");
       removed = j;
       jobs.splice(jobs.indexOf(j), 1);
     });
@@ -319,10 +498,11 @@ export function createAppService(options) {
     const view = a.scope || (a.session_id ? "session" : "all");
     if (view === "session") resolveSession(a.session_id);
     const removed = [];
-    await store.mutateJobs(jobs => {
+    await store.mutateJobs(async jobs => {
+      const removable=await removableHistory(jobs,workOrders,{includeChanges:!!options.desktop});
       for (let i = jobs.length - 1; i >= 0; i--) {
         const j = jobs[i];
-        if ((view === "all" || j.sessionId === a.session_id) && j.status !== "running" && !j.worktreePath) {
+        if ((view === "all" || j.sessionId === a.session_id) && removable.has(j.jobId)) {
           removed.push(j);
           jobs.splice(i, 1);
         }
@@ -344,7 +524,7 @@ export function createAppService(options) {
   boardApp("app_board_unpin", { key: BOARD_PIN_FIELDS.key }, (id, a) => boards.unpin(id, a.key));
   boardApp("app_board_clear", {}, id => boards.clear(id));
   app("app_list_local_sessions", localList, "Search local sessions", a => listLocalSessions(a, home));
-  app("app_read_local_session", localDetail, "Inspect a local session", a => readLocalSession(a, home));
+  app("app_read_local_session", localDetail, "Inspect a local session", a => readLocalSession(a, home, options.detailCache));
   app("app_list_reverse_logs", { limit: integer(1, LIMITS.maxReverseLogs) }, "Read reverse consultation history", a => store.reverseLogs(a.limit));
   app("app_run_health_check", { refresh: z.boolean().optional() }, "Inspect CLI capability details", async a => ({ health: await health(a.refresh) }));
   app("app_open_terminal", { ...scope, job_id: optional, thread_id: TERMINAL_THREAD_ID.optional(), new_session: z.boolean().optional(), cwd: optional, sandbox: SANDBOX_ENUM.optional(), mode: TERMINAL_MODE_ENUM.optional() },
@@ -408,6 +588,7 @@ export function createAppService(options) {
       return runOpen({ dataDir: store.dir, mode, job });
     });
   app("app_dispatch_task", {
+    long_task:LongTaskPolicySchema.nullable().optional(),
     ...scope,
     selected_job_id: optional,
     title: optional,
@@ -423,7 +604,8 @@ export function createAppService(options) {
     create_draft_only: z.boolean().optional(),
     raiseCeilingIfNeeded: z.boolean().optional(),
     claim_thread_owner: z.boolean().optional(),
-  }, "Dispatch a new or resumed Codex task directly from the HUD/sidebar", async a => {
+  }, "Dispatch a new or resumed Codex task directly from the HUD/sidebar", a=>dispatchTask(a));
+  async function dispatchTask(a,returnJob=false) {
     const view = a.scope || (a.session_id ? "session" : "all");
     const sid = a.session_id ? resolveSession(a.session_id) : undefined;
     const settings = await store.settings();
@@ -478,6 +660,7 @@ export function createAppService(options) {
     }
     try {
       const job = await engine.dispatch({
+        long_task:a.long_task,
         work_order_id: wo.id,
         session_id: sid,
         title: wo.title,
@@ -494,6 +677,7 @@ export function createAppService(options) {
         resume_local_thread_id: wo.resumeLocalThreadId,
         wait_seconds: 0,
       });
+      if (returnJob) return job;
       return snapshot({ session_id: sid, scope: view, selected_job_id: job.jobId || a.selected_job_id });
     } catch (err) {
       const jobs = await store.jobs();
@@ -502,8 +686,9 @@ export function createAppService(options) {
       }
       throw err;
     }
-  });
+  }
   app("app_reply_work_order", {
+    long_task:LongTaskPolicySchema.nullable().optional(),
     ...scope,
     selected_job_id: optional,
     work_order_id: str,
@@ -517,6 +702,7 @@ export function createAppService(options) {
     const view = a.scope || (a.session_id ? "session" : "all");
     const sid = view === "session" ? resolveSession(a.session_id) : (a.session_id ? resolveSession(a.session_id) : undefined);
     const wo = await workOrders.get(a.work_order_id, sid);
+    if (wo.changeRequest) throw Error("请按原任务的失败证据提交返工申请");
     if (wo.status === "draft") throw new Error("草稿工单请先确认派发后再继续追问");
     if (wo.status === "cancelled") throw new Error("已取消工单不可继续追问");
 
@@ -570,6 +756,7 @@ export function createAppService(options) {
       const conflict = await threadLeases.findConflict(linked.threadId, { excludeJobId: linked.jobId });
       if (conflict) throw new Error(formatLeaseConflict(conflict));
       const updatedJob = await engine.whip({
+        long_task:a.long_task,
         job_id: linked.jobId,
         session_id: linked.sessionId,
         prompt: a.prompt,
@@ -585,6 +772,7 @@ export function createAppService(options) {
       const conflict = await threadLeases.findConflict(wo.resumeLocalThreadId);
       if (conflict) throw new Error(formatLeaseConflict(conflict));
       const resumedJob = await engine.dispatch({
+        long_task:a.long_task,
         work_order_id: wo.id,
         session_id: wo.sessionId,
         title: wo.title,
@@ -607,7 +795,7 @@ export function createAppService(options) {
     throw new Error("该工单关联的任务记录已被清理，无法在原线程继续追问；请新建工单或从历史页 Resume。");
   });
   app("app_overseer_send", {
-    ...scope,
+    ...scope, relay_project: optional, relay_ticket: optional,
     selected_job_id: optional,
     thread_id: optional,
     title: optional,
@@ -619,24 +807,41 @@ export function createAppService(options) {
     conversation_id: optional,
     proxy_url: s.proxyUrl,
   }, "Send a command to Antigravity Overseer directly from Bridge so Overseer can plan, orchestrate Codex, and review results", async a => {
-    const liveSettings = await store.settings();
-    const proxyUrl = a.proxy_url !== undefined ? a.proxy_url : liveSettings.proxyUrl;
-    if (a.proxy_url !== undefined && a.proxy_url !== liveSettings.proxyUrl) {
-      await store.updateSettings({ proxyUrl: a.proxy_url });
-    }
-    const defaultOvModel = !a.thread_id && a.model === undefined ? (liveSettings.overseerModel || undefined) : a.model;
-    const defaultOvEffort = !a.thread_id && a.effort === undefined ? (liveSettings.overseerEffort || undefined) : a.effort;
-    await overseer.send({
-      thread_id: a.thread_id,
-      title: a.title,
-      prompt: a.prompt,
-      cwd: a.cwd,
-      mode: a.mode,
-      model: defaultOvModel,
-      effort: defaultOvEffort,
-      conversation_id: a.conversation_id,
-      proxy_url: proxyUrl,
-    });
+    const send = async () => {
+      const liveSettings = await store.settings();
+      if (liveSettings.activeController === "gemini") {
+        throw new Error("当前主控为 Gemini 网页（activeController=gemini），悬浮窗不会将输入发送给 AGY；请在 Bridge 的 Gemini 对话中发送，或先切回 AGY。");
+      }
+      const proxyUrl = a.proxy_url !== undefined ? a.proxy_url : liveSettings.proxyUrl;
+      if (a.proxy_url !== undefined && a.proxy_url !== liveSettings.proxyUrl) {
+        await store.updateSettings({ proxyUrl: a.proxy_url });
+      }
+      const transfer = await relay.prepare(liveSettings, a.relay_project, "agy");
+      if (a.relay_ticket && transfer?.ticket !== a.relay_ticket) throw Error("这张接力卡已经处理，请刷新项目");
+      if (transfer) {
+        if (a.thread_id || a.conversation_id) {
+          const origin = a.thread_id ? (await overseer.list()).find(t => t.id === a.thread_id)?.cwd : a.cwd;
+          if ((await projects.findByCwd(origin))?.id !== a.relay_project) throw Error("原 AGY 对话属于其他项目，请在接力卡点「在项目目录接手」");
+        } else a.cwd = (await projects.resolve(a.relay_project)).cwd;
+      }
+      const defaultOvModel = !a.thread_id && a.model === undefined ? (liveSettings.overseerModel || undefined) : a.model;
+      const defaultOvEffort = !a.thread_id && a.effort === undefined ? (liveSettings.overseerEffort || undefined) : a.effort;
+      await overseer.send({
+        thread_id: a.thread_id,
+        title: a.title,
+        ...(transfer?.hasJobs && {relayReadOnly: true}),
+        prompt: transfer ? transfer.text + "\n\n" + a.prompt : a.prompt,
+        cwd: a.cwd,
+        mode: a.mode,
+        model: defaultOvModel,
+        effort: defaultOvEffort,
+        conversation_id: a.conversation_id,
+        proxy_url: proxyUrl,
+      });
+      if (transfer) await relay.consume(transfer.ticket);
+    };
+    if (a.relay_project) await relay.deliver(a.relay_project, send);
+    else await send();
     return snapshot({ session_id: a.session_id, scope: a.scope, selected_job_id: a.selected_job_id });
   });
   app("app_overseer_abort", {
@@ -728,10 +933,17 @@ export function createAppService(options) {
     reasoningEffort: EFFORT_SCHEMA.optional(),
     requireCritique: z.boolean().optional(),
   };
-  app("app_update_work_order", { ...scope, selected_job_id: optional, ...woEditFields, status: WORK_ORDER_STATUS_ENUM.optional(), decisionNote: z.string().optional() },
+  app("app_update_work_order", { ...scope, selected_job_id: optional, ...woEditFields, status: WORK_ORDER_STATUS_ENUM.optional(), decisionNote: z.string().optional(),
+    evidence_id:optional, manual_reviews:z.array(str.max(1000)).max(68).optional() },
     "Edit a draft work order or record a review decision from the sidebar", async a => {
-      const { session_id, scope: view, selected_job_id, work_order_id, ...changes } = a;
+      const { session_id, scope: view, selected_job_id, work_order_id, evidence_id, manual_reviews, ...changes } = a;
       const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
+      const order = await workOrders.get(work_order_id,sid);
+      if (order.changeRequest) {
+        if (!options.desktop) throw Error("请在本机桌面审核修改申请");
+        await reviewChange({service:localService(),workOrders,order,decision:a.status,id:evidence_id,note:a.decisionNote,manual:manual_reviews});
+        return snapshot({ session_id, scope:view, selected_job_id });
+      }
       const updated = await workOrders.update(work_order_id, changes, { sessionId: sid });
       if (changes.status === "cancelled") {
         await friction.recordSafe({
@@ -751,6 +963,8 @@ export function createAppService(options) {
       return snapshot({ session_id, scope: view, selected_job_id });
     });
   app("app_approve_work_order", {
+    confirm_change:optional,
+    long_task:LongTaskPolicySchema.nullable().optional(),
     ...scope,
     selected_job_id: optional,
     ...woEditFields,
@@ -763,6 +977,12 @@ export function createAppService(options) {
       const { session_id, scope: view, selected_job_id, work_order_id, raiseCeilingIfNeeded, claim_thread_owner, detach_shared_thread, ...edits } = a;
       const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
       const previewDraft = await workOrders.get(work_order_id, sid);
+      if (previewDraft.changeRequest) {
+        if (!options.desktop) throw Error("修改申请必须由用户在本机桌面批准");
+        const job = await approveChange({service:localService(),workOrders,engine,order:previewDraft,
+          confirmation:a.confirm_change,longTask:a.long_task,model:a.model,effort:a.reasoningEffort});
+        return snapshot({session_id,scope:view,selected_job_id:job.jobId});
+      }
       let effectiveThreadId = edits.resumeLocalThreadId !== undefined ? edits.resumeLocalThreadId : previewDraft.resumeLocalThreadId;
       if (detach_shared_thread) {
         edits.resumeLocalThreadId = "";
@@ -816,6 +1036,8 @@ export function createAppService(options) {
       }
       try {
         const job = await engine.dispatch({
+          long_task:a.long_task,
+          fromAgy:true,
           work_order_id: approved.id,
           session_id: approved.sessionId || session_id,
           title: approved.title,
@@ -857,6 +1079,9 @@ export function createAppService(options) {
     const purgeLocal = Boolean(a.purge_local_sessions);
 
     const wo = await workOrders.get(a.work_order_id, sid);
+    if (wo.changeRequest && !options.desktop) throw Error("请在本机核对修改申请");
+    if (wo.changeRequest && ["dispatched","reviewing","rework"].includes(wo.status))
+      throw Error("请先验收或关闭对应修改申请，再删除工单");
     const [allJobs, allOverseers] = await Promise.all([store.jobs(), overseer.list()]);
     const linkedJobs = allJobs.filter(j => (wo.jobId && j.jobId === wo.jobId) || j.workOrderId === wo.id);
     if (linkedJobs.some(j => j.status === "running")) {

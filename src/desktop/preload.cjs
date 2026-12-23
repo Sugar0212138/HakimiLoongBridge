@@ -19,6 +19,22 @@ contextBridge.exposeInMainWorld(
     getDesktopSummary() {
       return ipcRenderer.invoke("bridge:desktop-summary");
     },
+    pollSnapshot(args,token) { return ipcRenderer.invoke("bridge:desktop-poll",{args,token}); },
+    resources(release=false) { return ipcRenderer.invoke("bridge:resources",release===true); },
+    setResourceMode(mode) { return ipcRenderer.invoke("bridge:resource-mode",mode); },
+    startWebMcp() { return ipcRenderer.invoke("bridge:web-mcp-start"); },
+    checkWebDispatch(projectId) { return ipcRenderer.invoke("bridge:web-mcp-check", projectId); },
+    startNgrok() { return ipcRenderer.invoke("bridge:ngrok-start"); },
+    stopNgrok() { return ipcRenderer.invoke("bridge:ngrok-stop"); },
+    openNgrokInspector() { return ipcRenderer.invoke("bridge:ngrok-open-inspector"); },
+    geminiWeb(action, data) {
+      return ipcRenderer.invoke("bridge:gemini-web", { action, data });
+    },
+    previewRemoval(target) { return ipcRenderer.invoke("bridge:preview-removal",target); },
+    removeConversation(target,selection) { return ipcRenderer.invoke("bridge:remove-conversation",{target,selection}); },
+    onGeminiWeb(callback) {
+      return subscribe("bridge:gemini-state", callback);
+    },
     getWindowState() {
       return ipcRenderer.invoke("bridge:window-get-state");
     },
@@ -34,6 +50,9 @@ contextBridge.exposeInMainWorld(
     pickDirectory(defaultPath) {
       return ipcRenderer.invoke("bridge:pick-directory", { defaultPath: defaultPath || undefined });
     },
+    openExternalUrl(url) {
+      return ipcRenderer.invoke("bridge:open-external", { url });
+    },
     minimizeToTray() {
       return ipcRenderer.invoke("bridge:window-hide-tray");
     },
@@ -46,6 +65,7 @@ contextBridge.exposeInMainWorld(
     onSummaryChange(callback) {
       return subscribe("bridge:summary", callback);
     },
+    onTurnSettled(callback) { return subscribe("bridge:turn-settled",callback); },
     onNavigateTab(callback) {
       return subscribe("bridge:navigate-tab", callback);
     },

@@ -50,12 +50,14 @@
           <button id="pill-friction" class="badge badge-rose" style="display:none; cursor:pointer" title="点击查看派发与执行卡顿记录">0 卡顿</button>
         </div>
         <div class="topbar-drag-spacer" title="按住此处自由拖拽窗口"></div>
+        <bridge-gemini-notice hidden></bridge-gemini-notice>
         <div class="topbar-actions">
           <button id="btn-open-dispatch" class="btn btn-primary btn-xs btn-pill" title="直接在界面新建或续接 Codex 对话干活">
             <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
             <span>派活</span>
           </button>
           <button id="btn-switch-studio" class="btn btn-xs btn-ghost mono" title="切换到极简原生界面（快捷键 F2）">极简 F2</button>
+          <button id="btn-help" type="button" class="btn btn-xs btn-ghost" title="帮助中心 (F1)" aria-keyshortcuts="F1">帮助</button>
           <button id="btn-toggle-settings" class="btn btn-icon btn-ghost" title="引擎与安全设置">
             <svg class="ico" viewBox="0 0 24 24"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
           </button>
@@ -231,7 +233,10 @@
         </select>
       </div>
       <div>
-        <label class="field-label" for="sel-ov-model">Antigravity 主控模型</label>
+        <div class="row-between">
+          <label class="field-label" for="sel-ov-model">Antigravity 主控模型</label>
+          <button type="button" data-refresh-agy-models class="btn btn-xs btn-ghost">刷新模型</button>
+        </div>
         <select id="sel-ov-model" class="select"></select>
       </div>
       <div>
@@ -548,6 +553,7 @@
         <div class="card">
           <div class="card-header">
             <span id="health-engine-title" class="card-title">引擎控制与版本探测</span>
+            <button type="button" class="btn btn-xs desktop-only-btn" data-bridge-resources>资源与性能</button>
             <button id="btn-health-reprobe" class="btn btn-primary btn-xs">重新探测</button>
           </div>
           <div class="card-body">

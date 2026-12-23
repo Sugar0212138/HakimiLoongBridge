@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { HOP_ENV_VAR, BRIDGE_CALLER_ENV_VAR, normalizeTokenUsage } from "../../src/shared/schemas.mjs";
 import { OverseerManager, parseAgyConversationsOutput, parseAgyModelsOutput, parseAgyUsageOutput } from "../../src/backend/overseer-manager.mjs";
-import { readCachedCodexModels, readCodexQuota } from "../../src/backend/local-sessions.mjs";
+import { parseCodexRateLimits, readCachedCodexModels, readCodexQuota } from "../../src/backend/local-sessions.mjs";
 import { createAppService } from "../../src/backend/app-service.mjs";
 import { BoardStore } from "../../src/backend/board-store.mjs";
 import { EngineManager } from "../../src/backend/engine-manager.mjs";
@@ -233,7 +233,6 @@ test("model discovery parses agy models output, reads cached Codex models, and p
   assert.ok(parsed[0].efforts.includes("xhigh"));
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bridge-models-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(
     path.join(dir, "models_cache.json"),
     JSON.stringify({
@@ -257,19 +256,26 @@ test("model discovery parses agy models output, reads cached Codex models, and p
   const overseer = new OverseerManager(dir, {
     store,
     env: {},
-    listModels: async () => parsed,
     probe: async () => ({ found: true, path: "agy.exe", binaryKind: "exe", flags: { "--print": true, "--output-format": true, "-r": true } }),
     spawnAgy: async (_cap, argv) => {
       capturedArgv = [...argv];
       const child = makeFakeChild();
-      queueMicrotask(() => {
+      child.stdin.once("finish", () => {
+        if (argv[0]==="models") {
+          child.stdout.end("Fetching available models...\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-helium-high\tGemini Helium (High)\n");
+          child.emit("close",0,null);
+          return;
+        }
         child.stdout.end(`${JSON.stringify({ event: "result", result: { conversation_id: "c-1", status: "SUCCESS", response: "ok" } })}\n`);
         child.emit("close", 0, null);
       });
       return child;
     },
   });
-  t.after(() => Promise.allSettled([engine.dispose(), overseer.dispose()]));
+  t.after(async () => {
+    await Promise.allSettled([engine.dispose(), overseer.dispose()]);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
 
   const service = createAppService({
     store,
@@ -284,23 +290,27 @@ test("model discovery parses agy models output, reads cached Codex models, and p
   });
 
   await overseer.refreshModels({});
+  assert.deepEqual(capturedArgv,["models"]);
+  const helium = overseer.getCachedModels().find(m=>m.displayName==="Gemini Helium (High)");
+  assert.equal(helium.id,"gemini-helium-high");
   const updated = await service.invokeAppTool("app_update_settings", {
     model: "gpt-6.2-astra",
     reasoningEffort: "max",
-    overseerModel: "claude-opus-5-5-high",
+    overseerModel: helium.id,
     overseerEffort: "xhigh",
   });
   assert.equal(updated.settings.model, "gpt-6.2-astra");
   assert.equal(updated.settings.reasoningEffort, "max");
-  assert.equal(updated.settings.overseerModel, "claude-opus-5-5-high");
+  assert.equal(updated.settings.overseerModel, helium.id);
   assert.equal(updated.settings.overseerEffort, "xhigh");
   assert.equal(updated.models[0].id, "gpt-6.2-astra");
   assert.equal(updated.overseerModels[0].id, "gemini-4-neon-xhigh");
 
   const snapAfter = await service.invokeAppTool("app_overseer_send", { cwd: dir, prompt: "test default model" });
-  assert.equal(snapAfter.overseerThreads[0].model, "claude-opus-5-5-high");
+  await overseer.live.get(snapAfter.overseerThreads[0].id)?.done;
+  assert.equal(snapAfter.overseerThreads[0].model, helium.id);
   assert.equal(snapAfter.overseerThreads[0].effort, "xhigh");
-  assert.ok(capturedArgv.includes("--model") && capturedArgv.includes("claude-opus-5-5-high"));
+  assert.equal(capturedArgv[capturedArgv.indexOf("--model")+1], "gemini-helium-high");
   assert.ok(capturedArgv.includes("--effort") && capturedArgv.includes("xhigh"));
 });
 
@@ -382,6 +392,94 @@ test("quota telemetry parses agy usage, tail-reads Codex rollout rate_limits, an
   assert.equal(snap.quotaSummary.codex.length, 2);
   assert.equal(snap.quotaSummary.codex[0].remainingPercent, 13);
   assert.ok(snap.quotaSummary.updatedAt);
+});
+
+test("live Codex app-server rateLimits overrides stale rollout files and resumed older-day rollouts are scanned", async (t) => {
+  // 1. parseCodexRateLimits handles app-server RPC payload with windowDurationMins + rateLimits envelope
+  const futureEpoch = Math.floor(Date.now() / 1000) + 86400;
+  const parsedLive = parseCodexRateLimits({
+    rateLimits: {
+      limitId: "codex",
+      primary: { usedPercent: 93, windowDurationMins: 10080, resetsAt: futureEpoch },
+      secondary: null,
+    },
+  });
+  assert.equal(parsedLive.length, 1);
+  assert.equal(parsedLive[0].label, "Codex · 周限额");
+  assert.equal(parsedLive[0].remainingPercent, 7);
+  assert.ok(parsedLive[0].resetAt);
+
+  // 2. readCodexQuota finds a recently modified resumed thread in an older day dir even when latest day has > 6 files
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bridge-live-quota-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const newerDay = path.join(dir, "sessions", "2026", "12", "07");
+  const olderDay = path.join(dir, "sessions", "2026", "12", "05");
+  await fs.mkdir(newerDay, { recursive: true });
+  await fs.mkdir(olderDay, { recursive: true });
+  const oldTime = new Date("2026-12-07T10:00:00Z");
+  for (let i = 0; i < 7; i++) {
+    const p = path.join(newerDay, `rollout-old-${i}.jsonl`);
+    await fs.writeFile(
+      p,
+      `${JSON.stringify({ payload: { rate_limits: { primary: { used_percent: 89, window_minutes: 10080, resets_at: futureEpoch } } } })}\n`,
+      "utf8"
+    );
+    await fs.utimes(p, oldTime, oldTime);
+  }
+  const resumedPath = path.join(olderDay, "rollout-resumed.jsonl");
+  await fs.writeFile(
+    resumedPath,
+    `${JSON.stringify({ payload: { rate_limits: { primary: { used_percent: 91, window_minutes: 10080, resets_at: futureEpoch } } } })}\n`,
+    "utf8"
+  );
+  const newestTime = new Date("2026-12-08T12:00:00Z");
+  await fs.utimes(resumedPath, newestTime, newestTime);
+  const fromRollout = await readCodexQuota(dir);
+  assert.equal(fromRollout[0].remainingPercent, 9);
+
+  // 3. app_get_snapshot({ refresh_quota: true }) queries live app-server RPC & adopts live push notifications
+  const store = new Storage(dir);
+  const boards = new BoardStore(dir);
+  const workOrders = new WorkOrderStore(dir);
+  const friction = new FrictionStore(dir);
+  const engine = new EngineManager(store, { workOrders, friction });
+  let rpcCalls = 0;
+  engine.readCodexQuota = async () => {
+    rpcCalls += 1;
+    return { windows: parsedLive, updatedAt: Date.now() };
+  };
+  const overseer = new OverseerManager(dir, { store, env: {}, fetchQuota: async () => "" });
+  t.after(() => Promise.allSettled([engine.dispose(), overseer.dispose()]));
+
+  const service = createAppService({
+    store,
+    boards,
+    workOrders,
+    friction,
+    engine,
+    overseer,
+    home: dir,
+    openTerminal: async () => ({ launched: true }),
+    health: async () => ({
+      status: "ok",
+      codex: { found: true, warnings: [] },
+      codexProtocol: { rateLimits: true, goal: true, forkBtw: true, steer: true, compact: true, review: true },
+      agy: { found: false, warnings: [] },
+      localSessions: {},
+      reverseBridge: { logEntries: 0 },
+    }),
+  });
+
+  const snap1 = await service.invokeAppTool("app_get_snapshot", { refresh_quota: true });
+  assert.equal(rpcCalls, 1);
+  assert.equal(snap1.quotaSummary.codex[0].remainingPercent, 7);
+
+  // 4. Live app-server account/rateLimits/updated push updates snapshot immediately without waiting for TTL
+  const pushedWindows = [{ label: "Codex · 周限额", remainingPercent: 5, resetAt: parsedLive[0].resetAt }];
+  engine.app.rateLimits = { windows: pushedWindows, updatedAt: Date.now() + 5000 };
+  engine.app.emit("rateLimits", engine.app.rateLimits);
+  const snap2 = await service.invokeAppTool("app_get_snapshot", {});
+  assert.equal(snap2.quotaSummary.codex[0].remainingPercent, 5);
 });
 
 test("OverseerManager.askBtw runs read-only plan side query without -r and never mutates overseer threads", async (t) => {

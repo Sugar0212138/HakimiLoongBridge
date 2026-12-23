@@ -1,10 +1,12 @@
 import { z } from "zod";
+import { MAX_TASK_MINUTES } from "./long-task.mjs";
 
 export const APP_URI = "ui://agy-codex-bridge/monitor.html";
 export const APP_MIME_TYPE = "text/html;profile=mcp-app";
 export const APP_ONLY_META = Object.freeze({ ui: { visibility: ["app"] } });
 export const APP_TOOL_NAMES = Object.freeze([
   "app_get_snapshot",
+  "app_project_relay",
   "app_update_settings",
   "app_control_engine",
   "app_abort_job",
@@ -67,6 +69,39 @@ export const JOB_STATUS_VALUES = /** @type {const} */ ([
   "aborted",
 ]);
 export const JOB_STATUS_ENUM = z.enum(JOB_STATUS_VALUES);
+
+export const SERVICE_JOB_STATUS_VALUES = /** @type {const} */ ([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "awaiting_approval",
+]);
+export const SERVICE_JOB_STATUS_ENUM = z.enum(SERVICE_JOB_STATUS_VALUES);
+
+export const CONTROLLER_KIND_VALUES = /** @type {const} */ ([
+  "agy",
+  "gemini-web",
+  "local-cli",
+]);
+export const CONTROLLER_KIND_ENUM = z.enum(CONTROLLER_KIND_VALUES);
+
+export const ACTIVE_CONTROLLER_VALUES = /** @type {const} */ ([
+  "agy",
+  "gemini",
+]);
+export const ACTIVE_CONTROLLER_ENUM = z.enum(ACTIVE_CONTROLLER_VALUES);
+
+export const ServiceJobLogStatusSchema = z.object({
+  available: z.boolean(),
+  eventCount: z.number().int().min(0).default(0),
+  truncated: z.boolean().optional(),
+  logFile: z.string().optional(),
+  lastEventAt: z.string().optional(),
+  lastEventType: z.string().optional(),
+});
 
 export const SCOPE_ENUM = z.enum(["session", "all"]);
 export const TAB_ENUM = z.enum(["overseer", "orders", "tasks", "history", "board", "reverse", "friction", "health"]);
@@ -166,6 +201,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reasoningEffort: "high",
   overseerModel: "",
   overseerEffort: "",
+  activeController: "agy",
   sandbox: "read-only",
   engineMode: "auto",
   workOrderMode: "write-confirm",
@@ -255,6 +291,9 @@ export const SettingsSchema = z.object({
   reasoningEffort: EFFORT_SCHEMA,
   overseerModel: z.string().default(""),
   overseerEffort: OPTIONAL_EFFORT_SCHEMA.default(""),
+  activeController: ACTIVE_CONTROLLER_ENUM.default("agy"),
+  projectRelay: z.object({ticket: z.string(), projectId: z.string(), controller: ACTIVE_CONTROLLER_ENUM,
+    registrationId:z.string().uuid().optional(),goal: z.string(), jobIds: z.array(z.string())}).nullish(),
   sandbox: SANDBOX_ENUM,
   engineMode: ENGINE_MODE_ENUM,
   workOrderMode: WORK_ORDER_MODE_ENUM.default("write-confirm"),
@@ -412,16 +451,19 @@ function nonNegInt(value) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
 }
 
-/**
- * Normalize camelCase or snake_case Codex / AGY token usage payloads into TokenUsageSchema.
- * Returns null if no numeric token fields are present.
- */
+export function reportedInputTokens(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const totals = raw.total_token_usage || raw.total || raw.turn_token_usage || raw.usage || raw;
+  return nonNegInt(totals.inputTokens ?? totals.input_tokens ?? totals.promptTokens ?? totals.prompt_tokens);
+}
+
+/** Normalize camelCase or snake_case usage. Return null if no numeric counters were supplied. */
 export function normalizeTokenUsage(raw, defaults = {}) {
   if (!raw || typeof raw !== "object") return null;
   const totalObj = raw.total_token_usage || raw.total || raw.turn_token_usage || raw.usage || raw;
   const lastObj = raw.last_token_usage || raw.last || undefined;
 
-  const inputTokens = nonNegInt(totalObj.inputTokens ?? totalObj.input_tokens ?? totalObj.promptTokens ?? totalObj.prompt_tokens);
+  const inputTokens = reportedInputTokens(raw);
   const cachedInputTokens = nonNegInt(totalObj.cachedInputTokens ?? totalObj.cached_input_tokens ?? totalObj.cacheReadTokens ?? totalObj.cache_read_tokens ?? totalObj.cachedTokens ?? totalObj.cached_tokens);
   const cacheWriteInputTokens = nonNegInt(totalObj.cacheWriteInputTokens ?? totalObj.cache_write_input_tokens);
   const outputTokens = nonNegInt(totalObj.outputTokens ?? totalObj.output_tokens ?? totalObj.completionTokens ?? totalObj.completion_tokens);
@@ -633,8 +675,28 @@ export function buildUsageSummary(
   });
 }
 
+const taskMinutes = z.number().int().min(1).max(MAX_TASK_MINUTES);
+export const LongTaskPolicySchema = z.object({
+  expectedMinutes: taskMinutes,
+  hardLimitMinutes: taskMinutes.nullable(),
+}).strict().refine(p => p.hardLimitMinutes === null || p.hardLimitMinutes > p.expectedMinutes,
+  "执行硬时限必须晚于提醒时间");
+
+// Queued jobs have only a policy. The executor fixes these timestamps once,
+// after queueing and approval, independently of later project edits.
+export const LongTaskSchema = z.object({
+  policy: LongTaskPolicySchema,
+  startedAt: z.string().datetime().optional(),
+  remindAt: z.string().datetime().optional(),
+  deadlineAt: z.string().datetime().nullable().optional(),
+  lastProgressAt: z.string().datetime().optional(),
+});
+
 export const JobSummarySchema = z.object({
+  verificationId: z.string().optional(),
+  verificationStatus: z.enum(["passed","failed","insufficient","pending_manual","not_run","running","stale"]).optional(),
   jobId: z.string(),
+  longTask: LongTaskSchema.optional(),
   workOrderId: z.string().optional(),
   sessionId: z.string().optional(),
   ownerInstanceId: z.string().optional(),
@@ -659,6 +721,18 @@ export const JobSummarySchema = z.object({
   eventCount: z.number().int().min(0),
   lastEventText: z.string().optional(),
   tokenUsage: TokenUsageSchema.optional(),
+  projectId: z.string().optional(),
+  source: CONTROLLER_KIND_ENUM.optional(),
+  controller: CONTROLLER_KIND_ENUM.optional(),
+  serviceStatus: SERVICE_JOB_STATUS_ENUM.optional(),
+  requestId: z.string().optional(),
+  exitCode: z.number().int().nullable().optional(),
+  executionCount: z.number().int().min(0).optional(),
+  canTakeOver: z.boolean().optional(),
+  takeoverNote: z.string().optional(),
+  needsHumanAction: z.boolean().optional(),
+  humanActionReason: z.string().optional(),
+  logStatus: ServiceJobLogStatusSchema.optional(),
 });
 
 export const JobTurnSchema = z.object({
@@ -769,7 +843,25 @@ export const ReverseCallRecordSchema = z.object({
   tokenUsage: TokenUsageSchema.optional(),
 });
 
+export const ChangeRequestSchema = z.object({
+  projectId:z.string(),callerId:z.string(),tokenId:z.string().optional(),proposalId:z.string(),
+  key:z.string(),revision:z.string(),fingerprint:z.string(),expiresAt:z.string(),
+  checkIds:z.array(z.string()),manual:z.array(z.string()),definitions:z.record(z.string(),z.string()),
+  criterionChecks:z.array(z.array(z.string())).optional(),
+  taskId:z.string().optional(),handoffId:z.string().optional(),registration:z.string().optional(),
+  requirements:z.array(z.object({
+    key:z.string(),requirement_id:z.string(),revision_id:z.string(),expected:z.string(),
+    entries:z.array(z.object({check_id:z.string(),path:z.string(),operation:z.string(),scenario:z.string(),
+      caseName:z.string().optional(),expectedFailure:z.string().optional()}))
+  })).optional(),
+  longTask:LongTaskPolicySchema.nullable().optional(),
+  planId:z.string().optional(),stepId:z.string().optional(),
+  parentJobId:z.string().optional(),evidenceId:z.string().optional(),hypothesis:z.string().optional(),
+  requestId:z.string().optional(),dispatchKey:z.string().optional(),
+  depth:z.number().int().min(0),failures:z.array(z.string()),hypotheses:z.array(z.string()),
+});
 export const WorkOrderSchema = z.object({
+  changeRequest:ChangeRequestSchema.optional(),
   id: z.string().regex(/^WO-\d{3,}$/),
   sessionId: z.string().optional(),
   jobId: z.string().optional(),
@@ -878,6 +970,8 @@ export const QuotaWindowSchema = z.object({
 });
 
 export const QuotaSummarySchema = z.object({
+  agyUpdatedAt: z.string().optional(),
+  codexUpdatedAt: z.string().optional(),
   agy: z.array(QuotaWindowSchema).default([]),
   codex: z.array(QuotaWindowSchema).default([]),
   updatedAt: z.string(),
@@ -891,7 +985,16 @@ export const AgyConversationSummarySchema = z.object({
   status: z.string().optional(),
 });
 
+export const LongTaskViewSchema = z.object({
+  jobId: z.string(), projectId: z.string().optional(), source: z.string(), service: z.boolean(),
+  round: z.number().int().min(0), status: z.string(), longTask: LongTaskSchema,
+  lastEventAt: z.string().optional(), lastAliveAt: z.string().optional(), finishedAt: z.string().optional(),
+  overdue: z.boolean().optional(), needsHumanAction: z.boolean(),
+});
+
 export const SnapshotSchema = z.object({
+  longTasks: z.array(LongTaskViewSchema).optional(),
+  projectLongTasks: z.array(z.object({ projectId: z.string(), policy: LongTaskPolicySchema.optional(),nextAgy:LongTaskPolicySchema.optional() })).optional(),
   codexCapabilities: CodexCapabilitiesSchema.optional(),
   engine: z.object({
     configuredMode: ENGINE_MODE_ENUM,
@@ -937,6 +1040,7 @@ export const SnapshotSchema = z.object({
   overseerThreads: z.array(OverseerThreadSchema).default([]),
   agyConversations: z.array(AgyConversationSummarySchema).optional(),
   codexThreadOwners: z.record(z.string(), z.string()).optional(),
+  registeredProjects: z.array(z.string()).optional(),
 });
 
 export const DesktopBoundsSchema = z.object({
@@ -953,6 +1057,7 @@ export const DesktopPointSchema = z.object({
 
 export const DesktopWindowStateSchema = z.object({
   version: z.literal(1).default(1),
+  resourceMode: z.enum(["eco","balanced","fast"]).default("balanced"),
   alwaysOnTop: z.boolean().default(true),
   collapsed: z.boolean().default(false),
   expandedBounds: DesktopBoundsSchema.optional(),
@@ -962,6 +1067,7 @@ export const DesktopWindowStateSchema = z.object({
 });
 
 export const DesktopSummarySchema = z.object({
+  longTasks: z.array(LongTaskViewSchema).optional(),
   runningJobs: z.number().int().min(0),
   draftWorkOrders: z.number().int().min(0),
   openFrictions: z.number().int().min(0),
@@ -1015,4 +1121,144 @@ export const BoardSignalSchema = z.object({
   from: z.string(),
   to: z.string(),
   ts: z.string(),
+});
+
+export const ProjectEntrySchema = z.object({
+  registrationId: z.string().uuid().optional(),
+  nextAgyLongTask: LongTaskPolicySchema.optional(),
+  longTask: LongTaskPolicySchema.optional(),
+  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
+  rootDir: z.string().min(1),
+  realRootDir: z.string().min(1),
+  description: z.string().max(400).optional(),
+  allowedSandboxes: z.array(SANDBOX_ENUM).min(1).default(["read-only"]),
+  allowedCallers: z.array(z.string().min(1)).default(["*"]),
+  markerFile: z.string().max(160).optional(),
+  expectedMarkerText: z.string().max(240).optional(),
+  allowCrossEntryRead: z.boolean().default(true),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const ServiceJobHandoffSchema = z.object({
+  from: CONTROLLER_KIND_ENUM,
+  to: CONTROLLER_KIND_ENUM,
+  confirmedBy: z.string().min(1).max(120),
+  reason: z.string().max(400).optional(),
+  ts: z.string(),
+});
+
+export const ServiceJobDetectedChangesSchema = z.object({
+  checked: z.boolean(),
+  hasChanges: z.boolean().optional(),
+  summary: z.string().max(500).optional(),
+  files: z.array(z.string().max(260)).max(50).optional(),
+});
+
+export const LiteratureQuerySchema = z.object({
+  pdf: z.string().trim().min(1).max(300),
+  pages: z.array(z.number().int().positive()).min(1).max(4).optional(),
+  section: z.string().trim().min(1).max(120).optional(),
+  keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional(),
+  full_paper_baseline: z.literal(true).optional(),
+}).strict();
+
+export const EvidencePacketSchema = z.object({
+  conclusion: z.string().trim().min(1).max(1000),
+  citations: z.array(z.object({
+    page: z.number().int().positive(),
+    locator: z.string().max(160),
+    excerpt: z.string().trim().min(1).max(240),
+  }).strict()).max(6),
+  cannot_support: z.string().trim().min(1).max(1000),
+}).strict();
+
+export const ServiceJobSchema = z.object({
+  registrationId: z.string().uuid().optional(),
+  harnessBudget: z.boolean().optional(),
+  budgetRegistration:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  budgetRevision:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  longTask: LongTaskSchema.optional(),
+  jobId: z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/),
+  status: SERVICE_JOB_STATUS_ENUM,
+  source: CONTROLLER_KIND_ENUM,
+  controller: CONTROLLER_KIND_ENUM,
+  callerId: z.string().min(1).max(160),
+  projectId: z.string().optional(),
+  requestId: z.string().max(160).optional(),
+  dispatchKey: z.string().min(1).max(160).optional(),
+  literature: LiteratureQuerySchema.optional(),
+  paperVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  evidencePages: z.array(z.number().int().positive()).optional(),
+  evidencePacket: EvidencePacketSchema.optional(),
+  codexInputTokens: z.number().int().nonnegative().optional(),
+  dedupKey: z.string().max(400).optional(),
+  requestFingerprint: z.string().max(128).optional(),
+  sessionId: z.string().optional(),
+  workOrderId: z.string().optional(),
+  codexSessionId: z.string().optional(),
+  resumeSessionId: z.string().optional(),
+  sandbox: SANDBOX_ENUM,
+  cwd: z.string().min(1),
+  executionCwd: z.string().optional(),
+  model: z.string().default(""),
+  reasoningEffort: z.string().default("high"),
+  goal: z.string(),
+  constraints: z.array(z.string()).default([]),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  prompt: z.string(),
+  title: z.string().optional(),
+  createdAt: z.string(),
+  startedAt: z.string().optional(),
+  updatedAt: z.string(),
+  finishedAt: z.string().optional(),
+  exitCode: z.number().int().nullable().optional(),
+  executionCount: z.number().int().min(0).default(0),
+  workerPid: z.number().int().positive().optional(),
+  workerInstanceId: z.string().optional(),
+  childPid: z.number().int().positive().optional(),
+  cancelRequested: z.boolean().optional(),
+  cancelConfirmed: z.boolean().optional(),
+  indeterminateMutation: z.boolean().optional(),
+  needsHumanAction: z.boolean().default(false),
+  humanActionReason: z.string().optional(),
+  logStatus: ServiceJobLogStatusSchema.default({ available: false, eventCount: 0 }),
+  executedTests: z.array(z.string().max(300)).max(50).default([]),
+  sanitizedSummary: z.string().optional(),
+  rawResponse: z.string().optional(),
+  desktopResponse: z.string().optional(),
+  critiqueExcerpt: z.string().optional(),
+  error: z.string().optional(),
+  detectedChanges: ServiceJobDetectedChangesSchema.optional(),
+  tokenUsage: TokenUsageSchema.optional(),
+  handoffHistory: z.array(ServiceJobHandoffSchema).default([]),
+  events: z.array(JobEventSchema).default([]),
+});
+
+export const WorkspaceLockSchema = z.object({
+  lockId: z.string().min(1),
+  workspaceKey: z.string().min(1),
+  workspaceDir: z.string().min(1),
+  jobId: z.string().min(1),
+  ownerPid: z.number().int().positive(),
+  ownerInstanceId: z.string().optional(),
+  childPid: z.number().int().positive().optional(),
+  controller: CONTROLLER_KIND_ENUM.default("agy"),
+  acquiredAt: z.string(),
+  updatedAt: z.string(),
+  cancelUnconfirmed: z.boolean().optional(),
+});
+
+export const RemoteAuditRecordSchema = z.object({
+  payloadBytes: z.number().int().nonnegative().optional(),
+  id: z.string(),
+  ts: z.string(),
+  callerId: z.string().optional(),
+  method: z.string(),
+  tool: z.string().optional(),
+  projectId: z.string().optional(),
+  jobId: z.string().optional(),
+  status: z.enum(["ok", "denied", "error"]),
+  statusCode: z.number().int().optional(),
+  detail: z.string().max(400).optional(),
 });

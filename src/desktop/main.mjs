@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, screen, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, protocol, screen, shell, Tray } from "electron";
 import {
+  assertAllowedExternalUrl,
   assertValidDesktopToolCall,
   computeMonitorCsp,
   DESKTOP_ENTRY_URL,
@@ -11,6 +12,7 @@ import {
   DESKTOP_ORIGIN,
   DESKTOP_SCHEME,
   formatTrayTooltip,
+  getDesktopToolTimeoutMs,
   isAuthorizedDesktopSender,
   pickTrayVariant,
   requiresDangerConfirmation,
@@ -29,6 +31,10 @@ import {
   WindowStateStore,
 } from "./window-state.mjs";
 import { buildTrayIconPng } from "./tray-icon.mjs";
+import { createNgrokTunnel } from "./ngrok-tunnel.mjs";
+import { createWebMcpLauncher } from "./web-mcp-launcher.mjs";
+import { resourceModes, summaryInterval } from "../shared/runtime-policy.mjs";
+import { desktopMemory } from "./runtime-resources.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -36,6 +42,9 @@ const monitorHtmlPath = path.join(repoRoot, "dist", "monitor.html");
 const preloadPath = path.join(__dirname, "preload.cjs");
 const workerScriptPath = path.join(__dirname, "backend-worker.mjs");
 const dataDir = resolveDesktopDataDir({ argv: process.argv.slice(2), env: process.env, repoRoot });
+
+const ngrokTunnel = createNgrokTunnel();
+const webMcpLauncher = createWebMcpLauncher({ repoRoot, dataDir });
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -61,7 +70,8 @@ let transitioning = false;
 let lastSummary = null;
 let lastTrayVariant = "idle";
 let summaryTimer = null;
-let summaryInFlight = false;
+let summaryInFlight;
+let lastSummaryAt = 0;
 let cachedHtml = null;
 let cachedCsp = null;
 
@@ -85,7 +95,7 @@ class BackendWorkerClient {
         cwd: repoRoot,
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,
-        env: { ...process.env },
+        env: { ...process.env, ACBRIDGE_DESKTOP_MODE:stateStore.get()?.resourceMode || "balanced" },
       });
       this.child = child;
       let ready = false;
@@ -94,6 +104,26 @@ class BackendWorkerClient {
         stderrTail = (stderrTail + chunk).slice(-2000);
       });
       child.on("message", (msg) => {
+        if (msg?.event === "turn_settled" && child===this.child && !isQuitting) {
+          if (stateStore.get()?.collapsed || !win?.isVisible()) void refreshDesktopSummary(true);
+          else sendToRenderer("bridge:turn-settled");
+          return;
+        }
+        if (msg?.event === "long_task_reminder" && child === this.child) {
+          if (Notification.isSupported()) new Notification({
+            title:"Bridge · 长任务已超预计时长",
+            body:[msg.job.projectId,msg.job.jobId,"任务仍在运行，请在 Bridge 查看进展"].filter(Boolean).join(" · "),
+          }).show();
+          return;
+        }
+        if (msg?.event === "desktop_summary") {
+          if (child === this.child) publishSummary(msg.summary);
+          return;
+        }
+        if (msg?.event === "gemini_web") {
+          sendToRenderer("bridge:gemini-state", msg.state);
+          return;
+        }
         if (!ready && msg?.ready) {
           ready = true;
           resolve(msg);
@@ -134,7 +164,7 @@ class BackendWorkerClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Worker request timeout: ${payload.kind}`));
+        reject(new Error(`Worker request timeout (${Math.round(timeoutMs / 1000)}s): ${payload.name || payload.kind}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -177,6 +207,7 @@ function broadcastWindowState() {
   const st = stateStore.get();
   if (st) sendToRenderer("bridge:window-state", st);
   updateTrayMenu();
+  scheduleSummaryPoll();
 }
 
 function applyWindowGeometry(state) {
@@ -267,7 +298,7 @@ function showAndFocusWindow({ expand = false, tab } = {}) {
   stateStore.update({ visible: true });
   broadcastWindowState();
   if (tab) sendToRenderer("bridge:navigate-tab", tab);
-  void refreshDesktopSummary(true);
+  if (stateStore.get()?.collapsed) void refreshDesktopSummary(true);
 }
 
 function hideToTray() {
@@ -330,29 +361,37 @@ function updateTrayVisuals(summary) {
   updateTrayMenu();
 }
 
-async function refreshDesktopSummary(force = false) {
-  if (summaryInFlight && !force) return lastSummary;
-  summaryInFlight = true;
-  try {
-    const summary = await worker.request({ kind: "desktop_summary" }, 10000);
-    lastSummary = summary;
+function publishSummary(summary) {
+  lastSummaryAt = Date.now();
+  const changed = !lastSummary || Object.keys(summary).some(k=>k!=="updatedAt" && lastSummary[k]!==summary[k]) ||
+    Object.keys(lastSummary).some(k=>!(k in summary));
+  lastSummary = summary;
+  if (changed) {
     updateTrayVisuals(summary);
     sendToRenderer("bridge:summary", summary);
-    return summary;
-  } catch {
-    return lastSummary;
-  } finally {
-    summaryInFlight = false;
   }
+  scheduleSummaryPoll();
+}
+
+function refreshDesktopSummary(force = false) {
+  if (summaryInFlight) return summaryInFlight;
+  if (!force && lastSummary && Date.now()-lastSummaryAt<1000) return Promise.resolve(lastSummary);
+  const prior = lastSummary;
+  summaryInFlight = worker.request({ kind: "desktop_summary" },10000).then(summary=>{
+    if (lastSummary===prior) publishSummary(summary);
+    return lastSummary;
+  }).catch(()=>lastSummary).finally(()=>{summaryInFlight=null;});
+  return summaryInFlight;
 }
 
 function scheduleSummaryPoll() {
-  if (summaryTimer) clearInterval(summaryTimer);
+  clearTimeout(summaryTimer);
+  if (isQuitting) return;
   const visible = Boolean(win && !win.isDestroyed() && win.isVisible());
-  const intervalMs = visible ? 1800 : 5000;
-  summaryTimer = setInterval(() => {
-    void refreshDesktopSummary(false);
-  }, intervalMs);
+  const intervalMs = summaryInterval(stateStore.get(),visible,lastSummary?.runningJobs>0);
+  summaryTimer = setTimeout(() => {
+    void refreshDesktopSummary(false).finally(scheduleSummaryPoll);
+  },intervalMs);
   summaryTimer.unref?.();
 }
 
@@ -377,7 +416,7 @@ async function requestGracefulQuit() {
   }
   isQuitting = true;
   if (summaryTimer) {
-    clearInterval(summaryTimer);
+    clearTimeout(summaryTimer);
     summaryTimer = null;
   }
   await stateStore.flush().catch(() => {});
@@ -449,15 +488,51 @@ function registerIpc() {
           throw new Error("已取消高风险沙箱操作");
         }
       }
-      const result = await worker.request({ kind: "invoke_tool", name, args });
-      if (name !== "app_get_snapshot") {
-        void refreshDesktopSummary(true);
-      }
+      const result = await worker.request({ kind: "invoke_tool", name, args }, getDesktopToolTimeoutMs(name));
       return result;
     })
   );
 
-  ipcMain.handle("bridge:desktop-summary", guard(() => refreshDesktopSummary(true)));
+  ipcMain.handle("bridge:desktop-summary", guard(() => refreshDesktopSummary()));
+  ipcMain.handle("bridge:desktop-poll",guard(({args,token})=>{
+    const call=assertValidDesktopToolCall({name:"app_get_snapshot",args});
+    return worker.request({kind:"desktop_poll",args:call.args,token:typeof token==="string" ? token.slice(0,36) : undefined});
+  }));
+  ipcMain.handle("bridge:resource-mode",guard(async mode=>{
+    if (typeof mode!=="string" || !Object.hasOwn(resourceModes,mode)) throw Error("未知资源模式");
+    await worker.request({kind:"resource_mode",mode});
+    const st=stateStore.update({resourceMode:mode});
+    broadcastWindowState();
+    return st;
+  }));
+  ipcMain.handle("bridge:resources",guard(async release=>{
+    const {service,...backend}=await worker.request({kind:"resources",release:release===true},10000);
+    return {...backend,...desktopMemory(app.getAppMetrics(),backend,service)};
+  }));
+  ipcMain.handle("bridge:web-mcp-start", guard(() => webMcpLauncher.start()));
+  ipcMain.handle("bridge:web-mcp-check", guard(projectId => webMcpLauncher.check(projectId, ngrokTunnel)));
+  ipcMain.handle("bridge:ngrok-start", guard(() => ngrokTunnel.start()));
+  ipcMain.handle("bridge:ngrok-stop", guard(() => ngrokTunnel.stop()));
+  ipcMain.handle("bridge:ngrok-open-inspector", guard(async () => {
+    await shell.openExternal(await ngrokTunnel.inspectorUrl());
+  }));
+  ipcMain.handle("bridge:gemini-web", guard(({ action, data }) => worker.request({ kind: "gemini_web", action, data })));
+  const previewRemoval = target => worker.request({kind:"preview_removal",target});
+  ipcMain.handle("bridge:preview-removal",guard(previewRemoval));
+  ipcMain.handle("bridge:remove-conversation",guard(async ({target,selection})=>{
+    const plan=await previewRemoval(target);
+    if (plan.original!==target.original || plan.title!==target.title) throw Error("对话已变化，请重新核对");
+    if (selection.original || selection.codex.length) {
+      const names={gemini:"Gemini 网页",codex:"Codex",agy:"AGY",overseer:"AGY"};
+      const lines=[selection.original && plan.kind==="gemini" && plan.title!==plan.original && plan.title,
+        selection.original && names[plan.kind]+" · "+plan.original,
+        ...selection.codex.map(id=>"Codex · "+id)].filter(Boolean);
+      const res=await dialog.showMessageBox(win,{type:"warning",buttons:["取消","删除所列原对话"],defaultId:0,cancelId:0,
+        title:"确认删除原对话",message:"删除后无法从 Bridge 恢复",detail:lines.join("\n")});
+      if (res.response!==1) return {cancelled:true};
+    }
+    return worker.request({kind:"remove_conversation",target,selection},45000+selection.codex.length*15000);
+  }));
   ipcMain.handle("bridge:window-get-state", guard(() => stateStore.get()));
   ipcMain.handle("bridge:window-set-pin", guard((val) => setAlwaysOnTop(val)));
   ipcMain.handle("bridge:window-set-collapsed", guard((val) => setCollapsed(val, { focus: !val })));
@@ -475,12 +550,20 @@ function registerIpc() {
       return { canceled: false, path: res.filePaths[0] };
     })
   );
+  ipcMain.handle(
+    "bridge:open-external",
+    guard(async (payload) => {
+      const url = assertAllowedExternalUrl(payload?.url);
+      await shell.openExternal(url);
+      return { ok: true, url };
+    })
+  );
   ipcMain.handle("bridge:window-hide-tray", guard(() => { hideToTray(); return { ok: true }; }));
   ipcMain.handle("bridge:app-quit", guard(() => { void requestGracefulQuit(); return { ok: true }; }));
 }
 
 async function createHudWindow() {
-  const initialState = await stateStore.load(allDisplays());
+  const initialState = stateStore.get();
   const startBounds = initialState.collapsed
     ? { ...clampPointToDisplays(initialState.pillPosition, PILL_SIZE, allDisplays()), ...PILL_SIZE }
     : clampBoundsToDisplays(initialState.expandedBounds, allDisplays());
@@ -571,8 +654,8 @@ async function createHudWindow() {
     shown = true;
     applyWindowGeometry(stateStore.get());
     win.show();
+    stateStore.update({visible:true});
     broadcastWindowState();
-    void refreshDesktopSummary(true);
     scheduleSummaryPoll();
     console.log(`[codex-bridge-hud] HUD visible (dataDir=${dataDir})`);
   };
@@ -608,6 +691,7 @@ app.on("second-instance", (_event, argv, _cwd, additionalData) => {
 });
 
 app.on("before-quit", () => {
+  ngrokTunnel.shutdown();
   isQuitting = true;
   void stateStore.flush().catch(() => {});
 });
@@ -626,6 +710,7 @@ app.whenReady()
     await loadMonitorBundle().catch(() => {});
     registerProtocol();
     registerIpc();
+    await stateStore.load(allDisplays());
     await worker.start();
     createTray();
     await createHudWindow();

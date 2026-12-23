@@ -4,6 +4,7 @@ import { LIMITS, normalizeTokenUsage } from "../shared/schemas.mjs";
 import { launch, killTree } from "./capabilities.mjs";
 import { cachedCodexProtocol, loadOrProbeCodexProtocol } from "./codex-protocol.mjs";
 import { eventType, windowsSandbox } from "./engine-exec.mjs";
+import { parseCodexRateLimits } from "./local-sessions.mjs";
 
 export function extractSlashGoal(prompt) {
   const text = String(prompt || "").trim();
@@ -24,21 +25,33 @@ export class AppServer extends EventEmitter {
     this.protocol = options.protocol;
     this.setMaxListeners(0);
     this.models = [];
+    this.rateLimits = null;
+    this.stopEpoch = 0;
     this.pending = new Map();
     this.activeTurns = new Map();
     this.serial = 0;
   }
   async connect(cap, env) {
-    if (!this.connecting) this.connecting = this.start(cap, env).catch(e => { this.stop(); throw e; });
+    this.lastUsedAt = Date.now();
+    if (!this.connecting) {
+      this.starting = true;
+      this.connecting = this.start(cap, env).catch(e => { this.stop(); throw e; })
+        .finally(() => { this.starting = false; });
+    }
     return this.connecting;
   }
   async start(cap, env) {
     if (!cap.flags["app-server"]) throw new Error("Codex app-server unavailable");
+    const epoch = this.stopEpoch;
     const args = ["app-server"];
     if (cap.flags["--config"] || cap.flags["app-server --config"]) args.push("-c", "thread_unload_delay_secs=0");
     if (cap.flags["app-server --stdio"]) args.push("--stdio");
     else if (cap.flags["app-server --listen"] && cap.flags["app-server stdio://"]) args.push("--listen", "stdio://");
     const child = await (this.options.launch || launch)(cap, args, { env: env || this.options.env });
+    if (this.stopEpoch !== epoch) {
+      killTree(child);
+      throw new Error("App-server stopped during startup");
+    }
     this.child = child;
     this.binary = cap;
     this.stderr = "";
@@ -54,8 +67,16 @@ export class AppServer extends EventEmitter {
       try { msg = JSON.parse(line); } catch { this.stop(new Error("Invalid app-server JSON")); return; }
       if (msg.method && msg.id !== undefined) {
         this.send({ id: msg.id, error: { code: -32601, message: "Interactive requests unavailable" } });
-      } else if (msg.method) this.emit("notification", msg);
-      else {
+      } else if (msg.method) {
+        if (msg.method === "account/rateLimits/updated") {
+          const windows = parseCodexRateLimits(msg.params);
+          if (windows.length) {
+            this.rateLimits = { windows, updatedAt: Date.now() };
+            this.emit("rateLimits", this.rateLimits);
+          }
+        }
+        this.emit("notification", msg);
+      } else {
         const pending = this.pending.get(msg.id);
         if (!pending) return;
         this.pending.delete(msg.id);
@@ -81,6 +102,7 @@ export class AppServer extends EventEmitter {
   }
   send(msg) {
     if (!this.child?.stdin.writable) throw new Error("App-server is disconnected");
+    if (msg.method !== "account/rateLimits/read") this.lastUsedAt = Date.now();
     this.child.stdin.write(JSON.stringify(msg) + "\n");
   }
   rpc(method, params, { timeout = this.options.rpcTimeout ?? 30000, stopOnTimeout = true } = {}) {
@@ -114,6 +136,20 @@ export class AppServer extends EventEmitter {
     try {
       return { ok: true, result: await this.rpc(method, params, { ...opts, stopOnTimeout: false }) };
     } catch (error) { return { ok: false, error }; }
+  }
+  async readRateLimits({ cap, env, dir, protocol, timeout = 8000 } = {}) {
+    if (!this.child) {
+      if (!cap) return null;
+      await this.connect(cap, env);
+    }
+    if (dir && !this.protocolStoreDir) this.protocolStoreDir = dir;
+    const reply = await this.optionalRpc("account/rateLimits/read", {}, { timeout, protocol });
+    if (!reply.ok || !reply.result) return null;
+    const windows = parseCodexRateLimits(reply.result);
+    if (!windows.length) return null;
+    this.rateLimits = { windows, updatedAt: Date.now() };
+    this.emit("rateLimits", this.rateLimits);
+    return this.rateLimits;
   }
   async steer(jobId, prompt, { protocol } = {}) {
     const active = this.activeTurns.get(jobId);
@@ -260,7 +296,12 @@ export class AppServer extends EventEmitter {
       if (!turnId) throw new Error("Missing turn id for /btw side turn");
       for (const msg of early) onNotif(msg);
       early = [];
-      timer = setTimeout(() => rejectTurn(new Error("/btw 侧栏查询超时")), 120000);
+      timer = setTimeout(() => {
+        if (turnId && child && child === this.child) {
+          this.rpc("turn/interrupt", { threadId: sideThreadId, turnId }, { timeout: 3000, stopOnTimeout: false }).catch(() => {});
+        }
+        rejectTurn(new Error("/btw 侧栏查询超时（120s），已中断临时支线"));
+      }, 120000);
       timer.unref?.();
       const text = await done;
       return { answer: text || "(无文本回复)", mode, model: usedModel || undefined, tokenUsage };
@@ -272,6 +313,7 @@ export class AppServer extends EventEmitter {
     }
   }
   stop(error = new Error("App-server stopped")) {
+    this.stopEpoch += 1;
     killTree(this.child);
     this.disconnect(error);
   }
@@ -316,6 +358,8 @@ export class AppServer extends EventEmitter {
       : await this.rpc("thread/start", common);
     const threadId = info?.thread?.id;
     let turnId, response = "", timer, early = [], registered = false, lastGoalStatus = "";
+    const completedActions = new Set();
+    let terminal = false;
     let resolveTurn, rejectTurn;
     const done = new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; });
     done.catch(() => {});
@@ -382,10 +426,13 @@ export class AppServer extends EventEmitter {
           } else {
             summaryText = item.command || item.text || JSON.stringify(item);
           }
-          if (summaryText) ctx.onEvent(eventType(item), summaryText);
+          const progress = ["commandExecution","fileChange"].includes(item.type) && !!item.id && !completedActions.has(item.id);
+          if (progress) completedActions.add(item.id);
+          if (summaryText) ctx.onEvent(eventType(item), summaryText, progress);
         }
       }),
       "turn/completed": forTurn(params => {
+        terminal = true;
         const turn = params.turn || params;
         reportUsage(params.turn?.usage || params.usage, params.model);
         if (turn.status === "completed") resolveTurn(response);
@@ -398,9 +445,11 @@ export class AppServer extends EventEmitter {
       handlers[method](params);
     };
     const interrupt = () => {
-      if (turnId && !timer) {
-        timer = setTimeout(() => this.stop(new Error("Timed out interrupting turn")), 15000);
-        this.rpc("turn/interrupt", { threadId, turnId }).catch(e => this.stop(e));
+      if (turnId && !timer && !terminal) {
+        timer = setTimeout(() => rejectTurn(new Error("Timed out confirming turn interrupt")), this.options.interruptTimeout ?? 15000);
+        // Only the matching terminal notification confirms an interrupt. Never
+        // tear down a shared server because one turn could not be interrupted.
+        this.rpc("turn/interrupt", { threadId, turnId }, { stopOnTimeout:false, timeout:8000 }).catch(() => {});
       }
     };
     this.on("notification", notification); this.on("lost", rejectTurn);
@@ -408,6 +457,7 @@ export class AppServer extends EventEmitter {
     try {
       await ctx.onThread(threadId);
       registered = true;
+      await ctx.onAppWorker?.(child?.pid);
       ctx.signal.throwIfAborted();
       const slashGoal = extractSlashGoal(prompt);
       if (slashGoal) {
@@ -442,6 +492,11 @@ export class AppServer extends EventEmitter {
       early = [];
       if (ctx.signal.aborted) interrupt();
       return await done;
+    } catch (error) {
+      if (ctx.signal.aborted && turnId && !terminal) {
+        throw Object.assign(new Error(error.message), { cancelConfirmed:false, childPid:child?.pid });
+      }
+      throw error;
     } finally {
       if (job?.jobId && this.activeTurns.get(job.jobId)?.turnId === turnId) {
         this.activeTurns.delete(job.jobId);
@@ -449,7 +504,7 @@ export class AppServer extends EventEmitter {
       clearTimeout(timer);
       this.off("notification", notification); this.off("lost", rejectTurn);
       ctx.signal.removeEventListener("abort", interrupt);
-      if (registered && child && child === this.child && !await this.releaseThread(threadId)) {
+      if (registered && !(ctx.signal.aborted && turnId && !terminal) && child && child === this.child && !await this.releaseThread(threadId)) {
         ctx.onEvent("system", "Codex app-server did not confirm thread unload. A standalone resume may need the bridge engine to be stopped first.");
       }
     }

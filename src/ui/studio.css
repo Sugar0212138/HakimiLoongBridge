@@ -876,6 +876,26 @@ button.folder-group-head {
   line-height: 1.6;
 }
 
+html:not([data-desktop="true"]) .bridge-resource-entry { display:none; }
+/* Keep anchors available for jump/search while skipping offscreen layout. */
+html[data-desktop="true"] [data-turn-anchor]:nth-last-child(n+6) {
+  content-visibility:auto;
+  contain-intrinsic-block-size:auto 220px;
+}
+.bridge-resource-entry { flex:none; margin:4px 10px; align-self:flex-start; }
+#bridge-resources { padding:0; max-height:90vh; overflow:auto; font:inherit; font-size:13px; }
+#bridge-resources .delwo-hint { line-height:1.55; }
+#bridge-resources .resource-line, #bridge-resources .resource-total {
+  display:flex; justify-content:space-between; align-items:center; gap:8px;
+  font-variant-numeric:tabular-nums; padding:4px 0;
+}
+#bridge-resources select { width:120px; }
+#bridge-resources .resource-total {
+  padding:10px; border-radius:8px; background:var(--st-hover,var(--muted));
+}
+#bridge-resources strong { font-size:18px; }
+#bridge-resources [data-status]:empty { display:none; }
+
 .st-rail-foot {
   flex: 0 0 auto;
   padding: 8px 10px;
@@ -1187,7 +1207,8 @@ button.folder-group-head {
 .st-prose.is-streaming .md-prose > h3:last-child::after,
 .st-prose.is-streaming .md-prose > h4:last-child::after,
 .st-prose.is-streaming .md-prose > blockquote:last-child::after,
-.st-prose.is-streaming .md-prose > pre:last-child code::after {
+.st-prose.is-streaming .md-prose > pre:last-child code::after,
+.st-prose.is-streaming .md-prose > .md-code-block:last-child pre code::after {
   content: "";
   display: inline-block;
   width: 2px;
@@ -1948,6 +1969,7 @@ button.folder-group-head {
   .st-prose.is-streaming .md-prose > ul:last-child > li:last-child::after,
   .st-prose.is-streaming .md-prose > ol:last-child > li:last-child::after,
   .st-prose.is-streaming .md-prose > pre:last-child code::after,
+  .st-prose.is-streaming .md-prose > .md-code-block:last-child pre code::after,
   .st-popover:not(.hidden),
   .st-send-btn.is-sending svg,
   .st-icon-btn.is-spinning svg {
@@ -3900,4 +3922,145 @@ html[data-theme="dark"] .st-adv-toggle.has-notice,
 html[data-theme="dark"] .st-adv-toggle.active {
   border-color: rgba(251, 191, 36, 0.45);
   color: #fde68a;
+}
+
+/* Active Controller Switcher & Gemini Web Mode */
+.st-ctrl-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 999px;
+  background: var(--st-surface, var(--muted));
+  border: 1px solid var(--st-line-strong, var(--border));
+  -webkit-app-region: no-drag;
+}
+
+.st-ctrl-btn {
+  border: none;
+  background: transparent;
+  color: var(--st-muted, var(--muted-foreground));
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.st-ctrl-btn:hover:not(:disabled) {
+  color: var(--st-ink, var(--foreground));
+}
+
+.st-ctrl-btn.active {
+  background: var(--st-ink, var(--foreground));
+  color: var(--st-bg, var(--background));
+  font-weight: 600;
+}
+
+.st-ctrl-btn[data-st-switch-ctrl="gemini"].active,
+.st-ctrl-btn[data-cl-switch-ctrl="gemini"].active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.st-ctrl-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.st-gemini-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--st-line, var(--border));
+  background: rgba(37, 99, 235, 0.07);
+  font-size: 12px;
+}
+
+:root.dark .st-gemini-banner,
+:root[data-theme="dark"] .st-gemini-banner,
+html[data-theme="dark"] .st-gemini-banner {
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.st-gemini-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+:root.dark .st-gemini-badge,
+:root[data-theme="dark"] .st-gemini-badge,
+html[data-theme="dark"] .st-gemini-badge {
+  background: rgba(96, 165, 250, 0.22);
+  color: #bfdbfe;
+}
+
+.st-gemini-hint {
+  color: var(--st-muted, var(--muted-foreground));
+  font-size: 11.5px;
+}
+
+.st-gemini-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.st-gemini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--st-line-strong, var(--border));
+  background: var(--st-bg, var(--card));
+  color: var(--st-ink, var(--foreground));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.st-gemini-btn:hover {
+  background: var(--st-hover, var(--muted));
+}
+
+.st-gemini-btn.primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.st-gemini-btn.primary:hover {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.st-gemini-tunnel-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.st-gemini-tunnel-controls [role="status"] {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }

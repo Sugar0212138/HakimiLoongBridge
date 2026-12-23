@@ -11,12 +11,22 @@
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
     "sync:codex-schema": "node scripts/sync-codex-schema.mjs",
+    "harness": "node scripts/harness.mjs",
+    "evaluate:harness": "node scripts/evaluate-harness.mjs",
+    "benchmark:skills": "node scripts/benchmark-skill-routing.mjs",
+    "records": "node scripts/dev-record.mjs",
+    "records:check": "node scripts/dev-record.mjs check",
+    "records:replay": "node scripts/replay-history.mjs",
+    "verify:long-task": "node scripts/verify-long-task.mjs",
     "predesktop": "npm run build:ui",
     "desktop": "electron .",
     "shortcut": "node scripts/install-shortcut.mjs",
     "test": "node --test tests/backend/*.test.mjs tests/contract/*.test.mjs",
     "test:backend": "node --test tests/backend/*.test.mjs",
-    "install:plugin": "node scripts/install-plugin.mjs"
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "service:start": "node scripts/bridge-service.mjs start",
+    "service:web": "node scripts/bridge-service.mjs start --web-mcp",
+    "service:cli": "node scripts/bridge-service.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

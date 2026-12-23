@@ -64,6 +64,35 @@ export function isAuthorizedDesktopSender(event, win, expectedOrigin = DESKTOP_O
   }
 }
 
+export function getDesktopToolTimeoutMs(name) {
+  if (name === "app_btw_ask") return 150_000;
+  if (name === "app_compact_thread") return 90_000;
+  if (name === "app_dispatch_task" || name === "app_reply_work_order" || name === "app_approve_work_order") return 90_000;
+  if (name === "app_run_health_check") return 60_000;
+  return 45_000;
+}
+
+export const ALLOWED_EXTERNAL_HOSTS = Object.freeze(["gemini.google.com"]);
+
+export function assertAllowedExternalUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("External URL is required");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error("Invalid external URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("Only https:// external URLs are allowed");
+  }
+  if (!ALLOWED_EXTERNAL_HOSTS.includes(parsed.hostname.toLowerCase())) {
+    throw new Error(`Disallowed external host: ${parsed.hostname}`);
+  }
+  return parsed.toString();
+}
+
 export function assertValidDesktopToolCall(payload) {
   if (!payload || typeof payload !== "object") {
     throw new Error("Invalid desktop tool payload");

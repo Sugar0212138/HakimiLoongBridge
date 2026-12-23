@@ -147,7 +147,9 @@ if (copyMode) {
   } catch (err) {
     if (err?.code !== "EPERM" && err?.code !== "EBUSY") throw err;
     console.log("Plugin directory handle is held by active Antigravity session; syncing lightweight 5 KB manifest stub pointing directly to repo on D:...");
-    const stubFiles = ["plugin.json", "assets/logo.svg", "rules/AGENTS.md", "skills/codex-collab/SKILL.md"];
+    const stubFiles = ["plugin.json", "assets/logo.svg", "rules/AGENTS.md", ...fs.readdirSync(path.join(repoRoot,"skills"),{withFileTypes:true})
+      .filter(entry=>entry.isDirectory() && fs.existsSync(path.join(repoRoot,"skills",entry.name,"SKILL.md")))
+      .map(entry=>"skills/"+entry.name+"/SKILL.md")];
     if (!dryRun) {
       fs.mkdirSync(pluginDir, { recursive: true });
       for (const rel of stubFiles) {

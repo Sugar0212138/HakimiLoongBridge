@@ -171,3 +171,20 @@ export function wrapPromptWithGoal(
   );
   return lines.join("\n");
 }
+
+// The durable local scheduler owns these values. The conversation's
+// localStorage goal mode never grants permission to execute a milestone.
+export type ScheduledGoal = {id:string;goal?:string;level?:number;status:string;reason?:string;
+  spent?:{actions:number;calls:number;elapsedMs:number};remaining?:{actions:number;seconds:number};
+  forecast?:{minimumActions:number;meanActionMs:number|null;shortfall:boolean};candidate?:string;decision?:string;suggestions?:string[];
+  reports?:Array<{milestone:string;id:string;status:string;verdict?:string}>;next?:string};
+
+export function scheduledGoalText(g:ScheduledGoal) {
+  return [g.id+" · "+(g.level===undefined?"":"L"+g.level+" · ")+g.status,g.goal,g.reason,
+    g.spent && "已用 "+g.spent.actions+" 次动作 · "+g.spent.calls+" 次角色调用 · "+Math.ceil(g.spent.elapsedMs/1000)+" 秒",
+    g.remaining && "剩余 "+g.remaining.actions+" 次动作 · "+Math.floor(g.remaining.seconds)+" 秒",
+    g.forecast && "至少还需 "+g.forecast.minimumActions+" 次动作"+(g.forecast.shortfall?" · 次数可能不足":""),
+    "当前候选 · "+(g.candidate||"无"),"待确认 · "+(g.decision||"无"),"下一步 · "+(g.next||"无"),
+    ...(g.suggestions||[]),
+    ...(g.reports||[]).map(r=>[r.milestone,r.status,r.verdict,r.id].filter(Boolean).join(" · "))].filter(Boolean).join("\n");
+}
