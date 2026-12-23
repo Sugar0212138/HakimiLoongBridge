@@ -125,6 +125,16 @@ export function parseGoalMarkers(responseText?: string): { achieved: boolean; bl
   return { achieved: false };
 }
 
+// A one-line draft can carry the acceptance and stop conditions after the
+// first 220 characters. Keep it once and intact for the native goal RPC.
+export function extractSlashGoal(rawPrompt: string): { goalText: string; prompt: string } | null {
+  const match = /^\/(?:goal|目标)\s+([\s\S]+)$/i.exec(rawPrompt.trim());
+  if (!match) return null;
+  const body = match[1].trim();
+  const first = body.split(/\r?\n/, 1)[0].trim();
+  return { goalText: first.slice(0, first === body ? 4000 : 220), prompt: body };
+}
+
 export function wrapPromptWithGoal(
   prompt: string,
   g: Pick<GoalConfig, "goal" | "criteria"> | null,

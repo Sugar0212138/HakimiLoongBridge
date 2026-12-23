@@ -45,6 +45,7 @@ import {
 } from "./message-queue.js";
 import {
   clearGoal,
+  extractSlashGoal,
   getGoal,
   goalKeyForOrder,
   goalKeyForOverseer,
@@ -86,6 +87,7 @@ import {
   stripThreadSuggestionMarker,
   type SiblingThreadCandidate,
 } from "./thread-advisor.js";
+import { bindGoalPlanner } from "./goal-planner.js";
 import { extractSlashBtw, type BtwContext } from "./btw-drawer.js";
 import {
   attachSlashMenu,
@@ -339,15 +341,6 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         <button type="button" class="st-q-btn danger" ${closeAttr} title="关闭 Goal 模式">×</button>
       </div>
     `;
-  }
-
-  function extractSlashGoal(rawPrompt: string): { goalText: string; prompt: string } | null {
-    const m = /^\/(?:goal|目标)(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
-    if (!m) return null;
-    const body = (m[1] || "").trim();
-    if (!body) return null;
-    const firstLine = body.split(/\r?\n/)[0].trim().slice(0, 220);
-    return { goalText: firstLine, prompt: body };
   }
 
   function formatOverseerCfgChip(snap: Snapshot, modelId: string, mode: OverseerMode): string {
@@ -1613,6 +1606,11 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
       inputEl.style.height = `${Math.min(160, Math.max(52, inputEl.scrollHeight))}px`;
     };
     autoResize();
+    bindGoalPlanner(mainEl.querySelector("#st-btn-goal-new"), inputEl, ctx, () => ({
+      target: newTarget, cwd: newCwd.trim(),
+      thread_id: newTarget === "codex" ? newResumeThread?.id : undefined,
+      model: (newTarget === "codex" ? newCodexModel : newOvModel)?.trim() || undefined,
+    }));
     attachSlashMenu(inputEl, () => {
       const latest = ctx.getSnapshot() || snap;
       const diag = diagnoseQuota(latest, newOvModel ?? getSavedOverseerModel(latest));
@@ -3063,6 +3061,10 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
         inp.style.height = `${Math.min(140, Math.max(44, inp.scrollHeight))}px`;
       };
       resize();
+      bindGoalPlanner(mainEl.querySelector("#st-ov-goal-btn"), inp, ctx, () => ({
+        target: "overseer", cwd: thread.cwd, overseer_thread_id: thread.id,
+        model: ovModelMap.get(thread.id) || thread.model || undefined,
+      }));
       attachSlashMenu(inp, () => {
         const latest = ctx.getSnapshot() || snap;
         const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
@@ -4021,6 +4023,13 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           inp.style.height = `${Math.min(140, Math.max(44, inp.scrollHeight))}px`;
         };
         resize();
+        bindGoalPlanner(mainEl.querySelector("#st-wo-goal-btn"), inp, ctx, () => {
+          const latest = ctx.getSnapshot() || snap;
+          const order = latest.workOrders.find(o => o.id === wo.id) || wo;
+          const linked = latest.jobs.find(j => j.jobId === order.jobId);
+          return { target: "codex", work_order_id: order.id, cwd: linked?.worktreePath || order.cwd,
+            thread_id: linked?.threadId || order.resumeLocalThreadId, model: linked?.model || order.model || undefined };
+        });
         attachSlashMenu(inp, () => {
           const latest = ctx.getSnapshot() || snap;
           const curWo = latest.workOrders.find((o) => o.id === wo.id) || wo;

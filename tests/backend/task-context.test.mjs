@@ -107,6 +107,38 @@ test("template skill filtering is limited to the current step, obeys project swi
   assert.deepEqual(response.skills.map(s=>s.id),["experiment-design"]);
 });
 
+test("goal design stays opt-in per question, respects the current stage and never starts work", async t => {
+  const {act,create,preview,take,service,dir} = await setup(t);
+  const jobs = await service.store.jobs();
+  const listing = await act("workflow_search",{query:"ARIS"});
+  assert.deepEqual(listing.entries.map(w=>w.id),["goal-design"]);
+  const flow = await act("workflow_detail",{id:"goal-design"});
+  const [challenge,check,proposal] = flow.stages;
+  const expected = [["goal-design"],["goal-design","experiment-design"],["goal-design"]];
+  for (const [i,stage] of [challenge,check,proposal].entries()) {
+    const task = await create({workflowStage:stage.key,goal:"判断积分前选择规则是否值得验证"});
+    const route = await act("recommend",{task:task.id,target:"agy",prompt:stage.prompt});
+    assert.deepEqual(route.skills.map(g=>g.id),expected[i]);
+    assert.ok(route.skills.every(g=>!g.excerpt && g.bytes>0));
+    assert.doesNotMatch((await preview(task.id)).prompt,/goal-design|最强质疑|拟定一个 Goal/);
+    if (i!==2) continue;
+    const packet=await preview(task.id,{prompt:stage.prompt,selection:pickRoute(route)});
+    assert.ok(packet.prompt.includes("goal-design") && packet.prompt.endsWith(stage.prompt));
+    assert.doesNotMatch(packet.prompt,/^\/goal\s/iu);
+    await configureHarness(dir,"pilot",{disabledSkills:["goal-design"]});
+    assert.deepEqual((await act("recommend",{task:task.id,target:"agy",prompt:stage.prompt})).skills,[]);
+    await assert.rejects(take(packet));
+  }
+  assert.deepEqual(await service.store.jobs(),jobs);
+});
+
+test("goal guidance matches choosing a goal and leaves delivery, execution and detection alone",async()=>{
+  for (const text of ["帮我规划下一轮科研 Goal","给这个项目拟目标","设置一个目标","请起草 /goal","draft my next goal"])
+    assert.equal((await selectedSkills(text))[0]?.id,"goal-design",text);
+  for (const text of ["请核对论文证据","设置目标目录","优化目标函数","选择目标检测算法","/goal 修复边界","核对原始对照实验"])
+    assert.ok(!(await selectedSkills(text)).some(g=>g.id==="goal-design"),text);
+});
+
 test("registry exposes actual costs and enforces dependencies, opt-in and per-project exclusions",async()=>{
   const registry=await skillRegistry();
   assert.equal(registry.length,new Set(registry.map(s=>s.id)).size);

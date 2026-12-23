@@ -3,6 +3,7 @@ import { guideExcerpt, readMatch, searchSkillIndex, skillTerms, syncSkillIndex }
 
 // Trusted built-in rules. External documents cannot supply regexes or dependencies.
 const catalog = [
+  {id:"goal-design",match:/(?:拟定?|起草|挑选?|选择|推荐|规划|设定|设置|制定|设计|打磨|细化|生成)\s*(?:下(?:一)?轮|下一|一|新|本轮|本次)?(?:个|条|项|份)?\s*(?:科研|研究|工程)?\s*(?:\/?goal\b|目标(?!检测|跟踪|函数|识别|路径|目录|位置|数量|参数|信号))|目标设计|下一(?:轮|个|步)研究方向|\b(?:goal (?:design|setting)|(?:draft|choose|refine|plan|set) (?:(?:a|the|my) )?(?:next )?goal)\b/iu},
   {id:"cuda-optimization",optIn:true,requires:["performance-analysis"],match:/\bcuda\b|内核性能|显存|访存/iu},
   {id:"numerical-validation",optIn:true,match:/误差|数值验证|精度|上界|浮点|量纲|\bnumerical\b/iu},
   {id:"ray-tracing-research",optIn:true,match:/射线追踪|射线跟踪|路径枚举|相干功率|时延扩展|\b(?:ray tracing|raysimgpu)\b/iu},
@@ -57,7 +58,8 @@ export async function selectedSkills(question,enabled=[],disabled=[],options={})
     }
     const hit=text.match(entry.match);
     if (hit) candidates.set(entry.id,{entry,reason:"命中「"+hit[0].slice(0,48)+"」",priority:3});
-    else if (entry.id==="context-routing") excluded.push(entry.id);
+    // Routine requests about evidence or testing must not prompt a change of goal.
+    else if (entry.id==="context-routing" || entry.id==="goal-design") excluded.push(entry.id);
   }
   const size=skillTerms(text).length;
   if (ctx && size) {

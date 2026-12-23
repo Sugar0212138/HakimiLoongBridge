@@ -57,6 +57,8 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-24　[用只读建议拟定可验收的 Goal 草稿](records/2026-12-24-goal-design.md)
+
 - 2026-12-24　[B09 将跨项目论文引用绑定到已核实的实验与接收任务](records/2026-12-24-workspace-sharing.md)
 
 - 2026-12-24　[B09 在项目对话框统一查询任务、文献、知识和获准成果](records/2026-12-24-workspace-catalog.md)

@@ -43,6 +43,7 @@ import {
   stripThreadSuggestionMarker,
   type SiblingThreadCandidate,
 } from "./thread-advisor.js";
+import { bindGoalPlanner } from "./goal-planner.js";
 import { createBtwDrawerController, extractSlashBtw, type BtwContext } from "./btw-drawer.js";
 import {
   attachSlashMenu,
@@ -62,6 +63,7 @@ import {
 } from "./handoff-card.js";
 import {
   clearGoal,
+  extractSlashGoal,
   getAllGoalKeys,
   getGoal,
   goalKeyForOrder,
@@ -3249,6 +3251,8 @@ function openClassicHandoffCard(opts: {
 
 let btwDrawerCtrl: ReturnType<typeof createBtwDrawerController> | null = null;
 
+const classicPlannerHost = { getActiveSessionId: () => activeSessionId, getScope: () => scope, callServer };
+
 function getBtwDrawer() {
   if (!btwDrawerCtrl) {
     btwDrawerCtrl = createBtwDrawerController({
@@ -3491,14 +3495,6 @@ function updateClassicAdvisor(opts: {
       }
     });
   });
-}
-
-function extractClassicSlashGoal(rawPrompt: string): { goalText: string; prompt: string } | null {
-  const m = /^\/(?:goal|目标)(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
-  if (!m) return null;
-  const body = (m[1] || "").trim();
-  if (!body) return null;
-  return { goalText: body.split(/\r?\n/)[0].trim().slice(0, 220), prompt: body };
 }
 
 function renderClassicGoalDockHtml(enabled: boolean, goalText: string, inputId: string, closeAttr: string): string {
@@ -4020,6 +4016,10 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
         newPromptEl.style.height = `${Math.min(140, Math.max(58, newPromptEl.scrollHeight))}px`;
       };
       resize();
+      bindGoalPlanner($("btn-cl-new-ov-goal"), newPromptEl, classicPlannerHost, () => ({
+        target: "overseer", cwd: $<HTMLInputElement>("inp-ov-cwd")?.value.trim(),
+        model: $<HTMLSelectElement>("sel-ov-new-model")?.value.trim() || undefined,
+      }));
       attachSlashMenu(newPromptEl, () => {
         const latest = currentSnapshot || snap;
         const diag = diagnoseQuota(latest, getSavedOverseerModel(latest));
@@ -4430,6 +4430,10 @@ function renderOverseerDetail(thread: OverseerThread | null, snap: Snapshot, pre
         replyEl.style.height = `${Math.min(130, Math.max(44, replyEl.scrollHeight))}px`;
       };
       autoResize();
+      bindGoalPlanner($("btn-cl-ov-goal"), replyEl, classicPlannerHost, () => ({
+        target: "overseer", cwd: thread.cwd, overseer_thread_id: thread.id,
+        model: $<HTMLSelectElement>("sel-ov-reply-model")?.value.trim() || thread.model || undefined,
+      }));
       attachSlashMenu(replyEl, () => {
         const latest = currentSnapshot || snap;
         const cur = latest.overseerThreads?.find((t) => t.id === thread.id) || thread;
@@ -4955,7 +4959,7 @@ async function sendOverseerMessage(threadId: string | null, overridePrompt?: str
   const steerText = overridePrompt === undefined ? extractSlashSteer(rawPrompt) : null;
   const effectiveRaw = steerText || rawPrompt;
   const shouldForceSteer = forceSteer || Boolean(steerText);
-  const slashGoal = extractClassicSlashGoal(effectiveRaw);
+  const slashGoal = extractSlashGoal(effectiveRaw);
   const cleanPrompt = slashGoal ? slashGoal.prompt : effectiveRaw;
   let prompt = cleanPrompt;
   const existingThread = threadId ? currentSnapshot?.overseerThreads?.find((t) => t.id === threadId) : undefined;
@@ -6005,6 +6009,13 @@ function renderWorkOrderDetail(wo: WorkOrder | null, snap: Snapshot, preserveDet
         replyInput.style.height = `${Math.min(130, Math.max(44, replyInput.scrollHeight))}px`;
       };
       autoResize();
+      bindGoalPlanner($("btn-cl-wo-goal"), replyInput, classicPlannerHost, () => {
+        const latest = currentSnapshot || snap;
+        const order = latest.workOrders.find(o => o.id === wo.id) || wo;
+        const linked = latest.jobs.find(j => j.jobId === order.jobId);
+        return { target: "codex", work_order_id: order.id, cwd: linked?.worktreePath || order.cwd,
+          thread_id: linked?.threadId || order.resumeLocalThreadId, model: linked?.model || order.model || undefined };
+      });
       attachSlashMenu(replyInput, () => {
         const latest = currentSnapshot || snap;
         const curWo = latest.workOrders.find((o) => o.id === wo.id) || wo;
@@ -6548,7 +6559,7 @@ async function sendWorkOrderReply(workOrderId: string, forceSteer = false, overr
   const effectiveRaw = steerText || rawPrompt;
   const shouldForceSteer = forceSteer || Boolean(steerText);
   const woGKey = goalKeyForOrder(workOrderId);
-  const slashGoal = extractClassicSlashGoal(effectiveRaw);
+  const slashGoal = extractSlashGoal(effectiveRaw);
   if (slashGoal) saveGoal(woGKey, { goal: slashGoal.goalText, criteria: [] });
   const cleanPrompt = slashGoal ? slashGoal.prompt : effectiveRaw;
   const linked = wo.jobId ? snap.jobs.find((j) => j.jobId === wo.jobId) : undefined;
@@ -8502,6 +8513,12 @@ function bindEvents(): void {
     ($("chk-dispatch-worktree") as HTMLInputElement).checked = sb !== "read-only";
   });
 
+  bindGoalPlanner(document.querySelector('label[for="inp-dispatch-prompt"]'),
+    $<HTMLTextAreaElement>("inp-dispatch-prompt"), classicPlannerHost, () => ({
+      target: "codex", cwd: $<HTMLInputElement>("inp-dispatch-cwd").value.trim(),
+      thread_id: dispatchMode === "resume" ? dispatchSelectedThread?.id : undefined,
+      model: $<HTMLSelectElement>("sel-dispatch-model")?.value.trim() || undefined,
+    }));
   const submitDirectDispatch = async (createDraftOnly: boolean) => {
     const cwd = ($("inp-dispatch-cwd") as HTMLInputElement).value.trim();
     const prompt = ($("inp-dispatch-prompt") as HTMLTextAreaElement).value.trim();

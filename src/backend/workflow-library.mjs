@@ -1,7 +1,18 @@
+import { goalQuestion } from "../shared/goal-design.mjs";
+
 // A stage describes a review question. It cannot grant tools, execute a
 // command or change task state. Reuse a stage only if the exit test agrees.
 const step=(title,pass,retry,prompt)=>({title,pass,retry,prompt});
 export const stages={
+  challenge:step("找出关键质疑","一条尚未解决的质疑有证据出处，回答会改变具体决定。",
+    "先排除已有答案和不影响选择的工作。缺关键输入时写明缺项。",
+    "请为下一轮研究选择目标，找出最强质疑。只读核对现有版本和证据来源，指出支持与否定分别改变哪项决定。已能回答时直接给出依据。"),
+  discriminate:step("选最小验证","核查能区分主要解释，判据、成本与可用资源相符。",
+    "无法验证时先找更小的反例或缩小结论范围，保留未决项。",
+    "请细化研究目标。为最强质疑设计能区分解释的最小验证，按需选择反例或对照实验，写明固定条件、判据、成本及停止条件。只做规划。"),
+  propose:step("交付 Goal 草稿","只推荐一条能独立验收的目标，或说明本轮不宜启动的理由。",
+    "若必须得到预设结果才能完成，改为按证据作决定，并分别约定不同结果的交付物。",
+    goalQuestion),
   rules:step("核对赛题","算子接口、形状、数据类型、容差、评分口径和禁用项有出处。",
     "把未知项列为待确认，先补赛题版本和评测环境。",
     "请按赛题原文拆解算子接口、输入范围、精度要求、评分方式和禁用项，标明出处和待确认项。"),
@@ -82,6 +93,9 @@ export const stages={
 // Restrict bundled suggestions only for the exact supplied questions. An
 // empty list is intentional when no bundled guide fits the check.
 export const stepSkills={
+  challenge:["goal-design"],
+  discriminate:["goal-design","experiment-design"],
+  propose:["goal-design"],
   rules:["task-planning"],
   correctness:["numerical-validation","result-verification"],
   baseline:["experiment-design","performance-analysis"],
@@ -112,6 +126,9 @@ export const stepSkills={
 // The phase groups give shared steps a place in each deliverable's lifecycle.
 // Keep template and step IDs stable when renaming or reordering phases.
 export const templates=[
+  {id:"goal-design",title:"科研目标设计",category:"研究验证",purpose:"research",
+    tags:["ARIS","Goal","拟目标","研究目标","选方向","科研规划"],outcome:"一条有证据和停止条件的目标草稿，或暂缓理由",
+    phases:{"找准问题":["challenge"],"选择验证":["discriminate"],"拟定目标":["propose"]}},
   {id:"operator",title:"算子比赛",category:"工程交付",purpose:"research",
     tags:["算子优化","竞赛","性能","GPU","CUDA","昇腾","Ascend","Triton","kernel"],
     outcome:"满足赛题精度和评分要求的可复现提交包",
