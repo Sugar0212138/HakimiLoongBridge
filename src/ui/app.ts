@@ -44,6 +44,7 @@ import {
   type SiblingThreadCandidate,
 } from "./thread-advisor.js";
 import { bindGoalPlanner } from "./goal-planner.js";
+import { showCollaboration } from "./collaboration.js";
 import { createBtwDrawerController, extractSlashBtw, type BtwContext } from "./btw-drawer.js";
 import {
   attachSlashMenu,
@@ -9231,6 +9232,13 @@ async function init(): Promise<void> {
   if (window.codexBridgeDesktop?.platform === "desktop") {
     desktopBridge = window.codexBridgeDesktop;
     document.addEventListener("click",e=>{
+      if ((e.target as HTMLElement)?.closest?.("[data-collaboration-open]")) {
+        showCollaboration(currentSnapshot?.registeredProjects || [],selectedProject(currentSnapshot),callServer,{
+          pick:async()=>desktopBridge ? (await desktopBridge.pickDirectory()).path : null,
+          registered:()=>void fetchSnapshot(true),
+        });
+        return;
+      }
       if (!(e.target as HTMLElement)?.closest?.("[data-bridge-resources]")) return;
       if (!desktopBridge?.resources || !desktopBridge.setResourceMode) return showToast("请重启新版桌面端",true);
       showResources(desktopBridge as ResourceApi,()=>void fetchSnapshot(true),()=>currentSnapshot,callServer);

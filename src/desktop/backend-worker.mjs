@@ -127,6 +127,10 @@ export function createWorkerRuntime(options = {}) {
       detailCache.clear();
       stream.clear();
       gemini?.close();
+      if (options.desktop) {
+        const {closeBoardListeners}=await import("../backend/collaboration.mjs");
+        await closeBoardListeners(store);
+      }
       if (msg.abortLocal) {
         await Promise.allSettled([engine.dispose?.(), overseer.dispose?.()]);
       } else {

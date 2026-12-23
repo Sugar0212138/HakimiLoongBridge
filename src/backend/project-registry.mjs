@@ -65,7 +65,7 @@ export class ProjectRegistry {
     markerFile,
     expectedMarkerText,
     allowCrossEntryRead,
-  }) {
+  }, {createOnly=false}={}) {
     assertValidProjectId(id);
     if (!rootDir || typeof rootDir !== "string") {
       throw new Error("rootDir is required to register a project");
@@ -80,6 +80,11 @@ export class ProjectRegistry {
     return withLock(this.file, async () => {
       const rows = await this.readRaw();
       const existing = rows.find((p) => p.id === id);
+      if (createOnly) {
+        if (existing) throw Error("项目标识已存在，请选择已登记的项目或更换标识。");
+        if (rows.some(p=>normalizeComparePath(p.realRootDir)===normalizeComparePath(realRootDir)))
+          throw Error("此目录已登记，请刷新后选择已有项目。");
+      }
       // Adding workspace-write must not silently remove checks made at the
       // initial registration. A different root gets a new, disabled policy.
       const same = existing && normalizeComparePath(existing.realRootDir) === normalizeComparePath(realRootDir)

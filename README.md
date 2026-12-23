@@ -1,16 +1,52 @@
 # HakimiLoongBridge
 
-**[Bridge 桌面使用手册](docs/user-manual.md)**　按 `F1` 打开内置帮助中心，离线搜索主控选择、只读派单、查看回执、任务续接和项目接力。遇到发送异常时先看[常见问题](docs/user-manual.md#常见问题)。
+HakimiLoongBridge（哈基米 × 龙）把 Antigravity（AGY）、Gemini 网页和 OpenAI Codex 接到一个桌面工作台。你可以自己拟定 Goal、派发工单、检查代码和验收结果，也可以邀请同事在同一张任务卡上分工，每个人继续用自己的项目目录和 Agent。
 
-使用指南包括[项目授权、长任务与验收](docs/agent-harness.md)和[Gemini 网页收发](docs/gemini-web-control.md)。开发前请看 [Codex 开发约定](AGENTS.md)、[变更记录与架构决策](docs/development/README.md)及[执行与验收路线图](docs/agent-harness-roadmap.md)。
+[桌面使用手册](docs/user-manual.md) · [协作看板与多设备连接](docs/bridge-collaboration.md) · [项目授权与验收](docs/agent-harness.md) · [Gemini 网页接入](docs/gemini-web-control.md) · [常见问题](docs/user-manual.md#常见问题)
 
-**HakimiLoongBridge**（哈基米 × 龙 双智能体本地协同桥）：面向 **Antigravity（主控 / Overseer）↔ OpenAI Codex（执行器与质疑者 / Executor & Critic）** 的本地双向编排插件与桌面控制台。内置 **Studio / Classic** 双模式界面与 **Electron 可自由拖拽桌面悬浮窗 HUD**（无边框拖拽顶栏、Pin 置顶、可折叠迷你状态胶囊、位置持久化、系统托盘常驻）、全链路 **Token 消耗与上下文占比统计**、双引擎版本漂移保护（`app-server` 优先 + `exec` 安全降级）、跨进程中止投递箱、有界内存 `~/.codex` 本地历史流式读取、Git detached worktree 隔离、会话级协作黑板、结构化工单与审单门禁、独立终端实时滚日志/切换日常 Codex TUI，以及 fail-closed 1-hop 反向只读 MCP 桥接。
+## 快速开始
 
-> **独立部署说明**：运行时数据、工单、黑板、worktree 隔离工作区均存储在独立的 `--data-dir`（默认位于仓库同级的 `<repo-name>-data` 目录），**不会往你当前打开的业务工作区写入桥接运行文件**。
+在 Windows 上安装 Node.js 20 或更高版本，打开仓库根目录下的 PowerShell。首次运行先安装依赖。启动桌面端时会自动构建界面。
+
+```powershell
+npm.cmd install --no-audit --no-fund
+npm.cmd run desktop
+```
+
+- **整理任务**　从 Studio 左侧的「协作看板」或 Classic 顶栏的「看板」进入。单人单机使用无需开启网络服务。
+- **拟定目标**　在本机配置并登录对应的 CLI 后，在 AGY 或 Codex 输入区点「拟目标」，写下方向和资源限制。核对草稿后再手动发送。详见[拟定 Goal](docs/user-manual.md#先拟定-goal再决定要不要开始)。
+- **查看帮助**　按 `F1` 打开离线帮助。安装 Antigravity 插件的步骤见[第 2 节](#2-安装升级与卸载)。
+
+## 协作看板
+
+先选择本机项目。还没有项目时，选择目录、填写本机标识，点「仅在本机登记」。填写共同目标、显示名和设备名，点「创建本机看板」。同伴已有看板时，直接在「新建或加入」中选择「连接已有看板」。
+
+![Studio 协作看板示例，四列展示任务状态，下方按成员列出理解、建议与验收决定](docs/images/collaboration-board.png)
+
+*示例使用虚构成员和测试项目。看板中的「参考 Codex」「参考 AGY」由发言人标注。*
+
+| 使用场景 | 如何连接 |
+| --- | --- |
+| 单人单机 | 在本机创建任务，填写验收要求，认领后开始工作。 |
+| 单人多机 | 共享看板后，在「成员与设备」中选「配对我的另一台设备」。新电脑用服务地址和配对码连接，沿用你的身份、分工和权限。 |
+| 多人同机 | 各用独立系统账户、Bridge 数据目录和 Agent 登录。托管方开启本机连接，为同伴签发新成员邀请。 |
+| 多人多机 | 一台电脑托管，其他人使用受信任的 HTTPS 地址或私有隧道，在「新建或加入」中输入服务地址和邀请码。 |
+
+**邀请同事用「邀请新成员」，自己的设备才用配对码。** 两种码都只能使用一次，有效期 30 分钟。桌面端的「开启本机连接」默认监听 `127.0.0.1:8796`。跨电脑连接请按[HTTPS 或 SSH 隧道指南](docs/bridge-collaboration.md#共享已经创建的看板)配置。
+
+### 一起完成一张任务卡
+
+1. 一人认领任务，其他人写下分工并点「公布分工并加入」。负责人和参与者都可以为自己的项目生成本机 Codex 工单草稿。
+2. 点「各人理解」比较方案。在卡片里勾选要参考的意见，预览材料，确认后向自己的 Codex 或 AGY 提问。答复先留在本机，编辑摘要、填入发言框并点「发布到看板」后才会分享。
+3. 看板负责人在「待回应」里处理建议并记录理由。任务负责人汇总分支、提交和验证结果，提交验收。看板负责人可以通过、退回或重新打开任务。
+
+托管方可以读取已发布的看板内容。团队成员无法通过看板直接启动你电脑上的任务。代码、Git 分支和本机工单状态仍由各自管理。设备撤销、连接恢复与数据备份见[协作看板使用指南](docs/bridge-collaboration.md)。
 
 ---
 
 ## 1. 核心架构与安全边界
+
+桌面端提供 Studio 和 Classic 两套界面，支持悬浮窗、系统托盘、用量统计、项目接力、Git worktree 隔离和结构化工单。项目协作看板用于成员分工，原有会话黑板保留 Agent 在单次会话中的留言与约定。
 
 - **Antigravity 主控复核（[rules/AGENTS.md](./rules/AGENTS.md)）**：Codex 负责写代码、跑验证与提出 `## Plan Critique & Risks` 计划质疑；Antigravity 不盲信结论，必须独立核对 `git diff`、源文件与测试输出后才能采纳或合并。
 - **默认只读 + 结构化工单（`WO-001`...）**：侧边栏沙箱上限默认 `sandbox="read-only"`，工单审批模式默认 `workOrderMode="write-confirm"`：
@@ -38,7 +74,7 @@ npm.cmd run install:plugin
 ```
 
 `install:plugin`（[scripts/install-plugin.mjs](./scripts/install-plugin.mjs)）会依次完成：
-1. 构建侧边栏单文件应用 [dist/monitor.html](./dist/monitor.html)；
+1. 在本机生成侧边栏单文件应用 `dist/monitor.html`。
 2. 更新 [mcp_config.json](./mcp_config.json) 中的 `--data-dir`；
 3. 在 `~/.gemini/config/plugins/agy-codex-bridge` 建立指向本地仓库根目录的目录联接（Windows NTFS junction）；
    > 若当前正在运行的 Antigravity 会话占用了插件目录句柄，安装脚本会自动降级为同步轻量 manifest stub（约 5 KB）直接指向本地仓库根目录。**重启 Antigravity 后**可再执行一次 `npm.cmd run install:plugin` 换回 0 字节目录联接并加载最新代码。
@@ -78,7 +114,7 @@ npm.cmd run desktop
 - **迷你悬浮条 / 完整面板切换**：点 **悬浮条** 折叠为紧凑状态胶囊（显示运行状态、待审工单数、实时 Token 消耗），点 **展开** 或点击待审徽章回到完整 7 页签监控面板；展开尺寸与胶囊坐标分别持久化在 `${DATA_DIR}/desktop-window.json`（多屏/拔屏自动夹紧）。
 - **系统托盘常驻**：点关闭/「—」隐藏到 Windows 系统托盘，左键托盘图标随时唤出，右键菜单提供显示/隐藏、折叠切换、置顶、直达待审工单与安全退出。
 - **Token 消耗统计**：自动采集 `app-server`（`thread/tokenUsage/updated`）、`exec --json`（`turn.completed.usage`）、`~/.codex` rollout（`token_count` / `token_usage_record`）与反向 `agy` 调用的真实 Token 明细（Input / Cached 命中率 / Output / Reasoning / 上下文窗口占用条），汇总在顶栏 Token 抽屉、迷你胶囊、任务卡片、本地历史详情与工单导出 Markdown 中。
-- **安全与打包隔离**：`electron` 仅位于 `devDependencies`（`install:plugin --copy` 仍保持无 Electron 轻量安装）；主进程仅通过私有 `node.exe` worker 与 `bridge-app://` 协议 + CSP 哈希 + 22 个 `app_*` 白名单通信，不开放本地 HTTP 端口。
+- **桌面通信与打包**　Electron 属于开发依赖，`install:plugin --copy` 保持轻量安装。桌面端通过本机工作进程和 `app_*` 工具白名单通信，默认不开启看板监听。用户可以在「成员与设备」中单独共享选定的看板。
 
 ---
 
@@ -179,12 +215,14 @@ npm.cmd run desktop
 
 ### 5.2 运行时目录结构（`${DATA_DIR}`）与内置上限
 
-默认路径解析顺序：`--data-dir <path>` → `PLUGIN_DATA` 环境变量 → `~/.gemini/antigravity/plugin_data/agy-codex-bridge`（通过 [mcp_config.json](./mcp_config.json) 安装后默认传入 `--data-dir <data-dir>`）。
+桌面端和独立看板服务依次查找 `--data-dir`、`PLUGIN_DATA`、仓库 [mcp_config.json](./mcp_config.json) 里的数据目录，最后使用仓库同级的 `<repo-name>-data`。其他后台命令默认依次查找 `--data-dir`、`PLUGIN_DATA`、`~/.gemini/antigravity/plugin_data/agy-codex-bridge`。需要共用数据时请显式指定同一个目录。
 
 - `settings.json`：侧边栏持久化配置与 `revision` 版本号
 - `jobs.json`：任务历史与当前事件流（最多保留 `80` 条任务，单任务最多保留 `250` 条事件与 `25` 轮 prompt，由 [storage.mjs](./src/backend/storage.mjs) 按原子重命名持久化）
 - `work-orders.json`：结构化工单台账（最多保留最近 `120` 条工单）
 - `friction-logs.json`：派发与执行卡顿台账（最多保留 `200` 条记录，优先保留 `open` 待优化项）
+- `collaboration/<看板ID>.json` 保存本机托管的目标、成员、任务和已发布讨论。
+- `harness/<登记摘要>/collaboration.json` 保存个人连接和设备凭据。请保护此文件，不要将数据目录提交到 Git 或交给其他成员。
 - `boards/<sha256(sessionId)>.json`：会话隔离黑板（单会话最多保留 `200` 条留言，`seq` 单调递增）
 - `signals/<jobId>.w<n>.json` 与 `signals/board.<hash>.json`：`wait-job.mjs` 监听的唤醒信号
 - `worktrees/<jobId>/`：detached Git worktree 隔离目录
@@ -240,6 +278,9 @@ Windows 桌面版可在 Gemini 网页主控下直接发送消息并回读绑定�
 
 ## 6. 文档索引
 
+- [协作看板使用指南](docs/bridge-collaboration.md)说明设备配对、成员邀请、独立服务、权限和断线恢复。
+- [看板验证记录](docs/development/records/2026-12-24-collaboration-board.md)与[连接验证记录](docs/development/records/2026-12-24-collaboration-hub.md)覆盖本机多客户端、回环 HTTPS、双界面和模拟 Agent。真实跨电脑网络和真实模型调用仍需按部署环境验证。
+- [仓库开发约定](AGENTS.md)和[执行与验收路线图](docs/agent-harness-roadmap.md)说明维护流程。
 - [Bridge 九批开发路线图](docs/bridge-roadmap.md)提供总目标、九条单批 `/goal`、验收条件和续做进度表。
 - 协议与完整数据结构契约：[CONTRACT.md](./CONTRACT.md)、[src/shared/schemas.mjs](./src/shared/schemas.mjs)
 - Antigravity 协作流 SOP：[skills/codex-collab/SKILL.md](./skills/codex-collab/SKILL.md)

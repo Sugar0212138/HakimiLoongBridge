@@ -557,6 +557,9 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
             <span class="st-nav-left">${ICO.orders}<span>工单</span></span>
             <span id="st-cnt-wo" class="st-nav-meta"></span>
           </button>
+          <button class="st-nav-item" type="button" data-collaboration-open>
+            <span class="st-nav-left"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m6-16v16M6 8v6m6-6v3m6-3v8"/></svg><span>协作看板</span></span>
+          </button>
           <button class="st-nav-item" data-st-nav="history" type="button">
             <span class="st-nav-left">${ICO.history}<span>历史</span></span>
             <span id="st-cnt-hist" class="st-nav-meta"></span>

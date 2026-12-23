@@ -21,10 +21,11 @@ function spliceSlot(documentHtml, slotToken, replacement) {
 
 async function bundleSidebar() {
   const manual = await readFile(fromRoot("docs/user-manual.md"), "utf8");
-  const [templateHtml, rawCss, studioCss, compiled] = await Promise.all([
+  const [templateHtml, rawCss, studioCss, boardCss, compiled] = await Promise.all([
     readFile(fromRoot("src/ui/index.html"), "utf8"),
     readFile(fromRoot("src/ui/styles.css"), "utf8"),
     readFile(fromRoot("src/ui/studio.css"), "utf8"),
+    readFile(fromRoot("src/ui/collaboration.css"), "utf8"),
     esbuild.build({
       entryPoints: [fromRoot("src/ui/app.ts")],
       define: { __BRIDGE_HELP__: JSON.stringify(buildHelp(manual)) },
@@ -46,7 +47,7 @@ async function bundleSidebar() {
     throw new Error("esbuild produced no JavaScript output");
   }
 
-  const combinedCss = `${rawCss}\n\n${studioCss}`;
+  const combinedCss = `${rawCss}\n\n${studioCss}\n\n${boardCss}`;
   const styledHtml = spliceSlot(
     templateHtml,
     "<!--__APP_STYLES__-->",

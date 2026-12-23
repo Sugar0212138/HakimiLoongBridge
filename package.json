@@ -24,6 +24,7 @@
     "test": "node --test tests/backend/*.test.mjs tests/contract/*.test.mjs",
     "test:backend": "node --test tests/backend/*.test.mjs",
     "install:plugin": "node scripts/install-plugin.mjs",
+    "collaboration": "node scripts/collaboration.mjs",
     "service:start": "node scripts/bridge-service.mjs start",
     "service:web": "node scripts/bridge-service.mjs start --web-mcp",
     "service:cli": "node scripts/bridge-service.mjs"

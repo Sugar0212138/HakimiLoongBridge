@@ -399,9 +399,15 @@ export function createAppService(options) {
   }).strict();
   app("app_project_relay", {project_id: str, notes: relayNotes.optional(), codex_sessions: z.boolean().optional(),
     context:z.record(z.unknown()).optional(),
+    collaboration:z.record(z.unknown()).optional(),
     management:z.record(z.unknown()).optional(),
     long_task_default:LongTaskPolicySchema.nullable().optional(),
     codex_target: webTarget.optional()}, "Read project jobs and maintain the project handoff card", async a => {
+    if (a.collaboration) {
+      if (!options.desktop) throw Error("协作看板仅限本机桌面管理");
+      const {collaborationAction}=await import("./collaboration.mjs");
+      return collaborationAction(localService(),a.project_id,a.collaboration,workOrders);
+    }
     if (a.context) {
       if (!options.desktop) throw Error("任务上下文仅限本机桌面管理");
       const {contextAction,claimContext,settleContext}=await import("./task-context.mjs");
@@ -1291,7 +1297,14 @@ export function createAppService(options) {
     model: z.string().optional(),
     effort: OPTIONAL_EFFORT_SCHEMA.optional(),
     include_context: z.boolean().optional(),
+    board_ticket: z.string().uuid().optional(),
   }, "Ask an ephemeral read-only /btw side question without polluting main thread history", async a => {
+    if (a.board_ticket) {
+      if (!options.desktop) throw Error("协作看板仅限本机桌面提问");
+      const {claimBoardQuestion}=await import("./collaboration.mjs");
+      const packet=await claimBoardQuestion(localService(),a.board_ticket,a.target,a.prompt);
+      a={...packet,target:a.target,include_context:false};
+    }
     const settings = await store.settings();
     if (a.target === "codex") {
       let threadId = a.thread_id;

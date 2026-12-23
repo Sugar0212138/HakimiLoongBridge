@@ -57,6 +57,14 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-24　[每位成员用本机 Codex 或 AGY 起草意见和开发工单](records/2026-12-24-collaboration-agents.md)
+
+- 2026-12-24　[从看板登记本地只读项目并保留已有授权](records/2026-12-24-collaboration-registration.md)
+
+- 2026-12-24　[多人共用任务卡、分工、署名意见与验收看板](records/2026-12-24-collaboration-board.md) · [快速开始与看板示例](../../README.md#快速开始)
+
+- 2026-12-24　[单台托管共享看板、一次性邀请与本人多设备配对](records/2026-12-24-collaboration-hub.md)
+
 - 2026-12-24　[用只读建议拟定可验收的 Goal 草稿](records/2026-12-24-goal-design.md)
 
 - 2026-12-24　[B09 将跨项目论文引用绑定到已核实的实验与接收任务](records/2026-12-24-workspace-sharing.md)
@@ -151,6 +159,8 @@ npm.cmd run records:check -- --staged
 - 2026-12-04　[初版协作协议、执行器和侧栏](records/2026-12-04-bridge-foundation.md)
 
 ## 架构决策
+
+- 2026-12-24　[成员、设备、本机 Agent 与共享看板的边界](../adr/2026-12-24-collaboration-hub.md)
 
 - 2026-12-24　[按实验版本和目标任务授权本机跨项目引用](../adr/2026-12-24-workspace-sharing.md)
 
