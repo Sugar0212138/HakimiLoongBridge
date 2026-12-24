@@ -19,6 +19,10 @@ sudo apt install ./HakimiLoongBridge-0.4.0-ubuntu-24.04-amd64.deb
 
 从应用菜单打开 HakimiLoong Bridge。安装包根据 [Ubuntu 24.04 的用户命名空间规则](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)，为 `/opt/hakimiloong-bridge/hakimiloong-bridge` 提供专用 AppArmor 配置，以便 Chromium 使用沙箱。卸载可用 `sudo apt purge hakimiloong-bridge`，个人数据另行保留。
 
+## 测试范围
+
+Ubuntu 包在 24.04 构建机上用 apt 安装、启动和卸载。Mac 包使用原生 ARM64 版 Electron 和 Node。构建时挂载 DMG，核对主程序、辅助进程、框架及 Node 的架构和签名。在 Intel Mac 上启动同版本的对照包，比对两个应用的代码、界面和依赖文件。该检查没有覆盖 Apple Silicon 实机启动和首次下载后的系统安全提示。
+
 ## 首次使用
 
 - 执行任务需另装并登录 Codex CLI。使用 AGY 主控时，另装并登录 AGY CLI。到「健康」检查识别结果。工作树功能还需要 Git。Bridge 不附带任何登录信息、API 密钥或模型额度。

@@ -36,6 +36,8 @@
 
 [Intel Mac 的启动错误](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51588002678/job/159446086318)为 `spawn node ENOENT`，数据目录也落在 Resources。核对 [Electron 45.6.1 的 IsPackaged](https://github.com/electron/electron/blob/v45.6.1/shell/browser/api/electron_api_app.cc#L904)，原脚本只改了外层名称，内部主程序仍叫 Electron，未进入安装版配置。改为同时设置主程序、辅助进程与对应 plist。第一轮 ARM 失败是否同因无法确认。
 
+`022d444` 的[双平台复测](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51588668374)通过 Ubuntu 24.04 安装与 Intel Mac 启动。Windows 全量回归再次通过 416 项，Unix 专项 3 项在 WSL 中通过。前两次 ARM64 重试均因构建机未接单结束。按[补充决策](../../adr/2026-12-24-arm64-package-checks.md)增加跨架构构建核验，仅发布 ARM64 映像。
+
 ## 7. 限制与风险
 
 仅针对 macOS arm64 与 Ubuntu 24.04 LTS x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。

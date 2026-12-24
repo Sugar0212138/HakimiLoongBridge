@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["${{ github.ref == 'refs/heads/release/desktop-diagnostics' && 'macos-15-intel' || 'macos-26' }}", ubuntu-24.04]
+        os: ["${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/release/desktop-diagnostics') && 'macos-15-intel' || 'macos-26' }}", ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -26,7 +26,6 @@ jobs:
           node -p 'process.platform+" "+process.arch'
           if [[ "$GITHUB_REF_TYPE" = tag ]]; then
             test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
-            if [[ "$RUNNER_OS" = macOS ]]; then test "$RUNNER_ARCH" = ARM64; fi
           fi
       - name: Install Linux desktop test dependencies
         if: runner.os == 'Linux'
@@ -52,10 +51,11 @@ jobs:
             exit 1
           fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: matrix.os != 'macos-15-intel'
         with:
           name: installers-${{ matrix.os }}
-          path: dist/release/*
+          path: |
+            dist/release/*-macOS-arm64.dmg
+            dist/release/*-ubuntu-24.04-amd64.deb
           if-no-files-found: error
           retention-days: 5
           compression-level: 0

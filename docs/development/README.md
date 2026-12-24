@@ -58,6 +58,7 @@ npm.cmd run records:check -- --staged
 ## 功能与修复
 
 - 2026-12-24　[Apple Silicon 和 Linux 桌面安装包与发布核对](records/2026-12-24-desktop-packages.md)
+- 2026-12-24　[Apple Silicon 构建与验证](../adr/2026-12-24-arm64-package-checks.md)
 
 - 2026-12-24　[macOS 和 Linux 的 Gemini 本机连接](records/2026-12-24-gemini-unix.md)
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Run on the target architecture after npm ci and npm run build:ui.
+# Run after npm ci and npm run build:ui. On Intel Macs, also produce an
+# Apple Silicon build after the installed Intel control has passed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(node -p 'require("./package.json").version')
 electron=$(node -p 'require("./package-lock.json").packages["node_modules/electron"].version')
-platform=$(node -p 'process.platform+"-"+process.arch')
+host=$(node -p 'process.platform+"-"+process.arch')
+platform=$host
+if [[ "$host" = darwin-x64 && "${1:-}" = arm64 ]]; then platform=darwin-arm64; fi
 case "$platform" in
   darwin-arm64) sha=dc75a922132e76691ab5fbbbd35c57faf0f584752ceb047cdb1cd207b3711eec ;;
   darwin-x64) sha=038b5d278513e9044f99d6848cb6fbe1fdf86665fc6ac620e4f08e8956130352 ;;
@@ -35,9 +38,20 @@ git archive HEAD src/desktop src/backend src/shared skills rules chrome/gemini \
 cp dist/monitor.html "$payload/app/dist/"
 npm ci --prefix "$payload/app" --no-audit --no-fund --omit=dev --ignore-scripts \
   --registry=https://registry.npmjs.org --replace-registry-host=always
+if [[ "$host" != "$platform" ]]; then
+  # Use the official arm64 distribution. Never ship the build machine's
+  # executable or an architecture-specific npm addon in the arm64 DMG.
+  addons=$(find "$payload/app" -name '*.node' -print)
+  test -z "$addons"
+  runtime=node-v24.14.1-darwin-arm64
+  fetch "https://nodejs.org/dist/v24.14.1/$runtime.tar.gz" "$work/node.tar.gz" 25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe
+  tar -xzf "$work/node.tar.gz" -C "$work" "$runtime/bin/node" "$runtime/LICENSE"
+  nodebin="$work/$runtime/bin/node"
+else
+  "$nodebin" -e 'require("node:sqlite").DatabaseSync'
+fi
 cp "$nodebin" "$payload/bin/node"
 cp "$(dirname "$nodebin")/../LICENSE" "$payload/bin/LICENSE"
-"$payload/bin/node" -e 'require("node:sqlite").DatabaseSync'
 node --input-type=module - "$work" <<'JS'
 import {buildTrayIconPng} from "./src/desktop/tray-icon.mjs";
 import {mkdirSync,writeFileSync} from "node:fs";
@@ -95,7 +109,23 @@ if [[ "$platform" = darwin-* ]]; then
   ditto "$work/mount/$name.app" "$work/Installed Bridge.app"
   hdiutil detach "$work/mount"
   codesign --verify --deep --strict "$work/Installed Bridge.app"
-  node scripts/smoke-desktop.mjs "$work/Installed Bridge.app/Contents/MacOS/$name"
+  installed="$work/Installed Bridge.app/Contents"
+  if [[ "$platform" = darwin-arm64 ]]; then
+    for file in "$installed/MacOS/$name" "$installed/Resources/bin/node" \
+                "$installed/Frameworks/Electron Framework.framework/Electron Framework" \
+                "$installed/Frameworks/"*Helper*.app/Contents/MacOS/*; do
+      lipo "$file" -verify_arch arm64
+    done
+    codesign --verify --strict "$installed/Resources/bin/node"
+  fi
+  if [[ "$platform" = "$host" ]]; then
+    node scripts/smoke-desktop.mjs "$installed/MacOS/$name"
+  else
+    diff -qr "$2" "$installed/Resources/app"
+  fi
+  if [[ "$platform" = darwin-x64 ]]; then
+    bash scripts/package-desktop.sh arm64 "$installed/Resources/app"
+  fi
   exit 0
 fi
 
