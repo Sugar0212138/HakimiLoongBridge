@@ -11,13 +11,15 @@ case "$platform" in
   *) echo "Unsupported build host: $platform" >&2; exit 1 ;;
 esac
 work=$(mktemp -d)
+trap 'echo "Packaging failed at line $LINENO in $platform"' ERR
+trap 'rm -rf -- "$work"' EXIT
 out="$PWD/dist/release"
 mkdir -p "$out"
 prefix="HakimiLoongBridge-$version"
 nodebin=$(node -p 'process.execPath')
 test "$(node -p 'process.versions.node')" = "24.14.1"
 fetch() {
-  curl --fail --location --retry 4 --connect-timeout 25 --proto '=https' -o "$2" "$1"
+  curl --silent --show-error --fail --location --retry 4 --connect-timeout 25 --proto '=https' -o "$2" "$1"
   echo "$3  $2" | shasum -a 256 -c -
 }
 fetch "https://github.com/electron/electron/releases/download/v$electron/electron-v$electron-$platform.zip" "$work/electron.zip" "$sha"
@@ -112,7 +114,7 @@ Description: Desktop workspace for Codex, Antigravity and Gemini
 EOF
 chmod 4755 "$app/chrome-sandbox"
 deb="$out/$prefix-linux-amd64.deb"
-dpkg-deb --root-owner-group -Zxz -z5 --build "$debroot" "$deb"
+dpkg-deb --root-owner-group -Zxz -z2 --build "$debroot" "$deb"
 dpkg-deb -x "$deb" "$work/installed deb"
 xvfb-run -a node scripts/smoke-desktop.mjs "$work/installed deb/opt/$icon/$icon"
 
