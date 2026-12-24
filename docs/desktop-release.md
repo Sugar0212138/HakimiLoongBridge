@@ -1,18 +1,26 @@
 # HakimiLoong Bridge 0.4.0 桌面版
 
-适用于 Apple Silicon Mac 和 x86_64 Linux 图形桌面。每个安装包都带有 Electron、Node.js 24.14.1、内置帮助和 Skill。安装 Bridge 不需要先安装开发工具链。
+适用于 Apple Silicon Mac 和 Ubuntu 24.04 LTS x86_64 图形桌面。每个安装包都带有 Electron、Node.js 24.14.1、内置帮助和 Skill。安装 Bridge 不需要先安装开发工具链。
 
-## macOS · Apple Silicon
+## macOS 13 或更新版本 · Apple Silicon
 
 1. 下载 `HakimiLoongBridge-0.4.0-macOS-arm64.dmg`，用 `shasum -a 256` 核对文件与本次发布的 `SHA256SUMS`。
 2. 打开磁盘映像，将 **HakimiLoong Bridge** 拖入「应用程序」，推出磁盘映像，从「应用程序」启动。
 3. 本版仅做本地 ad hoc 签名，没有 Apple Developer ID 签名或公证。系统可能阻止首次打开。请先核对来源和摘要。若系统策略允许且你决定信任此版本，可参考 [Apple 的说明](https://support.apple.com/zh-cn/102445)在「系统设置 → 隐私与安全性」中确认。不要关闭系统安全保护。受管理设备请遵循组织策略。
 
-## Linux · x86_64
+## Ubuntu 24.04 LTS · x86_64
 
-下载后运行 `sha256sum` 与发布的 `SHA256SUMS` 比对。以下两种方式任选一种。
+推荐下载 `HakimiLoongBridge-0.4.0-ubuntu-24.04-amd64.deb` 和 `SHA256SUMS`，在下载目录先核对摘要，成功后再安装。
 
-- **Ubuntu / Debian 系** 建议使用 `.deb`。在下载目录执行 `sudo apt install ./HakimiLoongBridge-0.4.0-linux-amd64.deb`，随后从应用菜单打开 HakimiLoong Bridge。
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./HakimiLoongBridge-0.4.0-ubuntu-24.04-amd64.deb
+```
+
+从应用菜单打开 HakimiLoong Bridge。安装包根据 [Ubuntu 24.04 的用户命名空间规则](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)，为 `/opt/hakimiloong-bridge/hakimiloong-bridge` 提供专用 AppArmor 配置，以便 Chromium 使用沙箱。卸载可用 `sudo apt purge hakimiloong-bridge`，个人数据另行保留。
+
+### 可选的 Linux 便携包
+
 - **AppImage** 下载 `HakimiLoongBridge-0.4.0-linux-x86_64.AppImage`，执行 `chmod +x HakimiLoongBridge-0.4.0-linux-x86_64.AppImage` 后以普通用户运行 `./HakimiLoongBridge-0.4.0-linux-x86_64.AppImage`。需有可用的图形桌面、AppImage 挂载和 Chromium 沙箱支持。若系统限制用户命名空间或挂载，请优先使用上面的 deb 包。不要用 root 运行桌面应用。
 
 ## 首次使用

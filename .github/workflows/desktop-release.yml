@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-22.04]
+        os: [macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -31,7 +31,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libasound2 libxss1 libgbm1 libx11-xcb1 libnotify4 desktop-file-utils
+          sudo apt-get install -y xvfb xauth apparmor desktop-file-utils
       - name: Build and test
         run: |
           npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
@@ -44,6 +44,25 @@ jobs:
             node -e 'const text = require("node:fs").readFileSync(process.env.RUNNER_TEMP+"/desktop-build.log","utf8").slice(-2200); console.log("::error title=Desktop package::"+text.replaceAll("%","%25").replaceAll("\n","%0A").replaceAll("\r","%0D"))'
             exit 1
           fi
+      - name: Install and verify on Ubuntu 24.04 LTS
+        if: runner.os == 'Linux'
+        run: |
+          . /etc/os-release
+          test "$VERSION_ID" = 24.04
+          sudo apt-get install -y ./dist/release/*.deb
+          name=hakimiloong-bridge
+          exe="/opt/$name/$name"
+          test "$(stat -c '%U:%G:%a' "$exe")" = root:root:755
+          test ! -u "/opt/$name/chrome-sandbox"
+          sudo apparmor_parser -Q "/etc/apparmor.d/$name"
+          desktop-file-validate "/usr/share/applications/$name.desktop"
+          xvfb-run -a node scripts/smoke-desktop.mjs "$exe"
+          sudo apt-get purge -y "$name"
+          test ! -e "$exe"
+          test ! -e "/etc/apparmor.d/$name"
+          mkdir -p "$RUNNER_TEMP/test image"
+          (cd "$RUNNER_TEMP/test image" && "$GITHUB_WORKSPACE"/dist/release/*.AppImage --appimage-extract >/dev/null)
+          xvfb-run -a node scripts/smoke-desktop.mjs "$RUNNER_TEMP/test image/squashfs-root/AppRun"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: installers-${{ matrix.os }}
@@ -73,7 +92,7 @@ jobs:
         run: |
           cd installers
           prefix=HakimiLoongBridge-${GITHUB_REF_NAME#v}
-          files=("$prefix-macOS-arm64.dmg" "$prefix-linux-amd64.deb" "$prefix-linux-x86_64.AppImage")
+          files=("$prefix-macOS-arm64.dmg" "$prefix-ubuntu-24.04-amd64.deb" "$prefix-linux-x86_64.AppImage")
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \

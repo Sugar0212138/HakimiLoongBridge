@@ -108,20 +108,46 @@ Section: devel
 Priority: optional
 Architecture: amd64
 Maintainer: HakimiLoong Bridge <Sugar0212138@users.noreply.github.com>
-Depends: libgtk-3-0, libnss3, libasound2, libxss1, libgbm1, libatk-bridge2.0-0, libxkbcommon0, libx11-xcb1, libnotify4
+Depends: libgtk-3-0t64, libnss3, libasound2t64, libxss1, libgbm1, libatk-bridge2.0-0t64, libxkbcommon0, libx11-xcb1, libnotify4, libxrandr2, libxfixes3, libxcomposite1, libxdamage1, libcups2t64
 Recommends: git
 Description: Desktop workspace for Codex, Antigravity and Gemini
 EOF
-chmod 4755 "$app/chrome-sandbox"
-deb="$out/$prefix-linux-amd64.deb"
+# Noble restricts unprivileged user namespaces. Grant this only to the
+# root-owned installed binary, without a setuid helper or global sysctl change.
+chmod 0755 "$app/chrome-sandbox" "$app/$icon"
+mkdir -p "$debroot/etc/apparmor.d"
+cat > "$debroot/etc/apparmor.d/$icon" <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+/opt/$icon/$icon flags=(unconfined) {
+  userns,
+  include if exists <local/$icon>
+}
+EOF
+echo "/etc/apparmor.d/$icon" > "$debroot/DEBIAN/conffiles"
+cat > "$debroot/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+profile=/etc/apparmor.d/hakimiloong-bridge
+if [ "$1" = configure ] && [ -f "$profile" ] && command -v aa-enabled >/dev/null && aa-enabled -q; then
+  apparmor_parser -r "$profile"
+fi
+EOF
+cat > "$debroot/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+profile=/etc/apparmor.d/hakimiloong-bridge
+if [ "$1" = remove ] && [ -f "$profile" ] && command -v aa-enabled >/dev/null && aa-enabled -q; then
+  apparmor_parser -R "$profile" || echo "AppArmor profile was not loaded" >&2
+fi
+EOF
+chmod 755 "$debroot/DEBIAN/postinst" "$debroot/DEBIAN/prerm"
+deb="$out/$prefix-ubuntu-24.04-amd64.deb"
 dpkg-deb --root-owner-group -Zxz -z2 --build "$debroot" "$deb"
-dpkg-deb -x "$deb" "$work/installed deb"
-xvfb-run -a node scripts/smoke-desktop.mjs "$work/installed deb/opt/$icon/$icon"
 
 appdir="$work/Bridge.AppDir"
 mkdir "$appdir"
 mv "$app" "$appdir/bridge"
-chmod 0755 "$appdir/bridge/chrome-sandbox"
 sed "s|^Exec=.*|Exec=$icon|" "$desktop" > "$appdir/$icon.desktop"
 cp "$work/Bridge.iconset/icon_256x256.png" "$appdir/$icon.png"
 cat > "$appdir/AppRun" <<'EOF'
@@ -135,5 +161,3 @@ chmod +x "$work/appimagetool"
 image="$out/$prefix-linux-x86_64.AppImage"
 ARCH=x86_64 "$work/appimagetool" --appimage-extract-and-run --runtime-file "$work/runtime" "$appdir" "$image"
 chmod +x "$image"
-(cd "$work" && "$image" --appimage-extract >/dev/null)
-xvfb-run -a node scripts/smoke-desktop.mjs "$work/squashfs-root/AppRun"
