@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04]
+        os: ["${{ github.ref == 'refs/heads/release/desktop-diagnostics' && 'macos-15-intel' || 'macos-26' }}", ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -26,6 +26,7 @@ jobs:
           node -p 'process.platform+" "+process.arch'
           if [[ "$GITHUB_REF_TYPE" = tag ]]; then
             test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+            if [[ "$RUNNER_OS" = macOS ]]; then test "$RUNNER_ARCH" = ARM64; fi
           fi
       - name: Install Linux desktop test dependencies
         if: runner.os == 'Linux'
@@ -39,31 +40,19 @@ jobs:
           node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs
       - name: Package and launch installed desktop
         shell: bash
+        env:
+          BRIDGE_RUNNER: ${{ runner.environment }}
         run: |
-          if ! bash scripts/package-desktop.sh 2>&1 | tee "$RUNNER_TEMP/desktop-build.log"; then
+          verify() {
+            bash scripts/package-desktop.sh || return 1
+            if [[ "$RUNNER_OS" = Linux ]]; then bash scripts/test-ubuntu-desktop.sh || return 1; fi
+          }
+          if ! verify 2>&1 | tee "$RUNNER_TEMP/desktop-build.log"; then
             node -e 'const text = require("node:fs").readFileSync(process.env.RUNNER_TEMP+"/desktop-build.log","utf8").slice(-2200); console.log("::error title=Desktop package::"+text.replaceAll("%","%25").replaceAll("\n","%0A").replaceAll("\r","%0D"))'
             exit 1
           fi
-      - name: Install and verify on Ubuntu 24.04 LTS
-        if: runner.os == 'Linux'
-        run: |
-          . /etc/os-release
-          test "$VERSION_ID" = 24.04
-          sudo apt-get install -y ./dist/release/*.deb
-          name=hakimiloong-bridge
-          exe="/opt/$name/$name"
-          test "$(stat -c '%U:%G:%a' "$exe")" = root:root:755
-          test ! -u "/opt/$name/chrome-sandbox"
-          sudo apparmor_parser -Q "/etc/apparmor.d/$name"
-          desktop-file-validate "/usr/share/applications/$name.desktop"
-          xvfb-run -a node scripts/smoke-desktop.mjs "$exe"
-          sudo apt-get purge -y "$name"
-          test ! -e "$exe"
-          test ! -e "/etc/apparmor.d/$name"
-          mkdir -p "$RUNNER_TEMP/test image"
-          (cd "$RUNNER_TEMP/test image" && "$GITHUB_WORKSPACE"/dist/release/*.AppImage --appimage-extract >/dev/null)
-          xvfb-run -a node scripts/smoke-desktop.mjs "$RUNNER_TEMP/test image/squashfs-root/AppRun"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: matrix.os != 'macos-15-intel'
         with:
           name: installers-${{ matrix.os }}
           path: dist/release/*

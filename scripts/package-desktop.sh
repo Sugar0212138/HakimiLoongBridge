@@ -7,6 +7,7 @@ electron=$(node -p 'require("./package-lock.json").packages["node_modules/electr
 platform=$(node -p 'process.platform+"-"+process.arch')
 case "$platform" in
   darwin-arm64) sha=dc75a922132e76691ab5fbbbd35c57faf0f584752ceb047cdb1cd207b3711eec ;;
+  darwin-x64) sha=038b5d278513e9044f99d6848cb6fbe1fdf86665fc6ac620e4f08e8956130352 ;;
   linux-x64) sha=c0970f342bf3d1483195437015f1bb0d319478f6c3d210d538ed21e4222f6a3c ;;
   *) echo "Unsupported build host: $platform" >&2; exit 1 ;;
 esac
@@ -46,7 +47,7 @@ for (const n of [16,32,128,256,512]) for (const factor of [1,2])
   writeFileSync(dir+"/icon_"+n+"x"+n+(factor===2?"@2x":"")+".png",buildTrayIconPng("idle",n*factor));
 JS
 
-if [[ "$platform" = darwin-arm64 ]]; then
+if [[ "$platform" = darwin-* ]]; then
   ditto -x -k "$work/electron.zip" "$work/electron"
   name="HakimiLoong Bridge"
   stage="$work/dmg"
@@ -70,7 +71,7 @@ if [[ "$platform" = darwin-arm64 ]]; then
   codesign --force --deep --sign - --timestamp=none "$app"
   codesign --verify --deep --strict --verbose=2 "$app"
   ln -s /Applications "$stage/Applications"
-  dmg="$out/$prefix-macOS-arm64.dmg"
+  dmg="$out/$prefix-macOS-${platform#darwin-}.dmg"
   hdiutil create -ov -volname "$name" -srcfolder "$stage" -format UDZO "$dmg"
   hdiutil verify "$dmg"
   mkdir "$work/mount"

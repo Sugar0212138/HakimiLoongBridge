@@ -30,6 +30,8 @@
 
 用户选定 Ubuntu 24.04 LTS 后，将构建与运行验证切换到该版本。核对本地 Noble 软件源，改用 t64 库名。按 [Ubuntu 说明](https://documentation.ubuntu.com/release-notes/24.04/)只为安装路径配置 userns，去掉 setuid 位。WSL 24.04 的 apparmor_parser 离线解析、维护脚本语法和工作流 YAML 检查通过。WSL 无该内核接口，不能据此确认强制策略。CI 以 apt 安装、从 /opt 启动、清除包并检查配置移除，再试运行解包的 AppImage。
 
+[Ubuntu 首轮 24.04 预检](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51587298081)打包成功，安装验收阶段退出 1。将该段拆至 `scripts/test-ubuntu-desktop.sh`，只在托管的临时环境安装并卸载，记录失败行。Apple Silicon 资源排队期间用独立诊断分支在 Intel Mac 检查相同打包步骤。诊断用的 Intel 包不上传，正式标签仍要求 Mac 架构为 ARM64。
+
 ## 7. 限制与风险
 
 仅针对 macOS arm64 与 Linux x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。Linux 软件依赖、AppImage 挂载及不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
