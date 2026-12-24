@@ -412,8 +412,9 @@ export function createAppService(options) {
       if (!options.desktop) throw Error("任务上下文仅限本机桌面管理");
       const {contextAction,claimContext,settleContext}=await import("./task-context.mjs");
       const service=localService();
-      if (a.context.op!=="deliver") return contextAction(service,a.project_id,a.context);
-      const {intent,prompt,cwd,title}=await claimContext(service,a.project_id,a.context.ticket,"local");
+      if (a.context.op==="create_order") return claimContext(service,a.project_id,a.context.ticket,"order",undefined,undefined,workOrders);
+      if (a.context.op!=="deliver") return contextAction(service,a.project_id,a.context,workOrders);
+      const {intent,prompt,cwd,title}=await claimContext(service,a.project_id,a.context.ticket,"local",undefined,undefined,workOrders);
       if (intent.target==="agy") {
         const config=await store.settings();
         if (config.activeController!=="agy") throw Error("请先切回 AGY 并核对本轮");
@@ -1016,7 +1017,13 @@ export function createAppService(options) {
           throw new Error(`被控对话 ${effectiveThreadId.slice(0, 8)} 同时关联了工单 ${others.map(o => o.id).join("、")}；请先选择由哪个工单使用该对话，或为本工单改开全新对话。`);
         }
       }
-      const approved = await workOrders.claimDraft(work_order_id, edits, { sessionId: sid });
+      const approved = await workOrders.claimDraft(work_order_id, edits, { sessionId: sid,
+        validateTask:async(order,updates)=>{
+          if (!options.desktop) throw Error("任务工单仅限本机桌面批准");
+          const {validateTaskOrder}=await import("./task-context.mjs");
+          await validateTaskOrder(localService(),order,updates);
+        },
+      });
       if (approved.resumeLocalThreadId && claim_thread_owner && typeof workOrders.setThreadOwner === "function") {
         await workOrders.setThreadOwner(approved.resumeLocalThreadId, approved.id);
       }
@@ -1298,7 +1305,13 @@ export function createAppService(options) {
     effort: OPTIONAL_EFFORT_SCHEMA.optional(),
     include_context: z.boolean().optional(),
     board_ticket: z.string().uuid().optional(),
+    exploration:z.object({project_id:str,registration:str,image:z.string().max(2800000).optional()}).strict().optional(),
   }, "Ask an ephemeral read-only /btw side question without polluting main thread history", async a => {
+    if (a.exploration) {
+      if (!options.desktop) throw Error("需求探索仅限本机桌面");
+      const {askExploration}=await import("./requirement-exploration.mjs");
+      return {...await askExploration(localService(),engine,a),askedAt:now()};
+    }
     if (a.board_ticket) {
       if (!options.desktop) throw Error("协作看板仅限本机桌面提问");
       const {claimBoardQuestion}=await import("./collaboration.mjs");

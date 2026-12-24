@@ -8,6 +8,7 @@ import vm from "node:vm";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseAgyModelsOutput } from "../../src/backend/overseer-manager.mjs";
+import { inProcessBrowser,inspectHtml } from "../fixtures/board-browser.mjs";
 
 const chrome=[process.env.BRIDGE_TEST_CHROME,"C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/usr/bin/chromium","/usr/bin/google-chrome",
@@ -90,7 +91,8 @@ test("open AGY selectors detect a lost catalog update and recover on Studio and 
     const catalog=parseAgyModelsOutput(old+"gemini-helium-high\tGemini Helium (High)\n");
     const check=receipt=>assert.ok(receipt.rows.includes("Gemini Helium"),"stale open model selector");
     for(const mode of ["studio","classic"]){
-      const r=inspect(dir,mode,mountedPicker(mode,snap,catalog));
+      const html=mountedPicker(mode,snap,catalog);
+      const r=inProcessBrowser ? await inspectHtml(t,html) : inspect(dir,mode,html);
       assert.equal(r.count,2);
       assert.equal(r.prev,"gemini-4-neon-high");
       assert.deepEqual(r.before.backend,["gemini-4-neon-high","gemini-helium-high"]);

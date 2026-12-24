@@ -67,7 +67,7 @@ export function composeDispatchedPrompt(wo) {
     return (base || `Work Order ${wo.id}: ${wo.title}`).slice(0, LIMITS.maxStoredPromptChars);
   }
   const specBlock = `## Approved Work Order (${wo.id})\n${sections.join("\n")}`;
-  if (wo.changeRequest) {
+  if (wo.changeRequest || wo.taskOrigin) {
     const full=[base,specBlock].filter(Boolean).join("\n\n");
     if (full.length>LIMITS.maxStoredPromptChars) throw Error("申请过长，不能截断已批准的范围或验收条件，请拆分任务");
     return full;
@@ -205,6 +205,10 @@ export class WorkOrderStore {
     return withLock(this.file, async () => {
       const state = await this.readState();
       const proposal = input.changeRequest;
+      if (input.taskOrigin) {
+        const prior=state.orders.find(o=>o.taskOrigin===input.taskOrigin && !["approved","cancelled"].includes(o.status));
+        if (prior) throw Error("该任务已有未结束的工单 "+prior.id+"，请到工单中核对，未重复创建。");
+      }
       if (proposal && Object.hasOwn(state.proposals,proposal.key)) {
         const prior = state.proposals[proposal.key];
         if (prior.fingerprint !== proposal.fingerprint) throw Error("同一申请标识已绑定不同内容");
@@ -217,6 +221,7 @@ export class WorkOrderStore {
       const id = `WO-${String(seq).padStart(3, "0")}`;
       const stamp = now();
       const order = WorkOrderSchema.parse({
+        ...(input.taskOrigin && {taskOrigin:input.taskOrigin,taskProject:input.taskProject}),
         id,
         ...(proposal && {changeRequest:proposal}),
         sessionId: input.sessionId,
@@ -260,7 +265,7 @@ export class WorkOrderStore {
    * Atomically claim a draft Work Order (draft -> dispatched) under file lock
    * so concurrent approvals cannot double-dispatch or revive a cancelled draft.
    */
-  async claimDraft(id, edits = {}, { sessionId, approvedFingerprint } = {}) {
+  async claimDraft(id, edits = {}, { sessionId, approvedFingerprint, validateTask } = {}) {
     return withLock(this.file, async () => {
       const state = await this.readState();
       const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
@@ -271,6 +276,10 @@ export class WorkOrderStore {
       }
       if (current.status !== "draft") {
         throw new Error(`Work order ${id} cannot be approved because its status is '${current.status}'`);
+      }
+      if (current.taskOrigin) {
+        if (!validateTask) throw Error("请在本机核对任务和项目登记后批准");
+        await validateTask(current,edits);
       }
       const parent=current.changeRequest?.parentJobId;
       if (parent) {
@@ -333,13 +342,19 @@ export class WorkOrderStore {
     });
   }
 
-  async update(id, changes, { sessionId, verifiedChange } = {}) {
+  async update(id, changes, { sessionId, verifiedChange, withdrawOrigin } = {}) {
     return withLock(this.file, async () => {
       const state = await this.readState();
       const idx = state.orders.findIndex((o) => o.id === id && matchesSession(o, sessionId));
       if (idx < 0) throw new Error(`Work order not found for session: ${id}`);
       const current = state.orders[idx];
 
+      if (withdrawOrigin && (current.taskOrigin!==withdrawOrigin || current.status!=="draft" || current.jobId))
+        throw Error("原草稿已变化或已派发，请刷新并核对执行状态");
+      if (current.taskOrigin && changes.cwd!==undefined && changes.cwd!==current.cwd)
+        throw Error("任务工单不能更换项目目录，请撤回后重建");
+      if (current.taskOrigin && ["dispatched","rework"].includes(current.status) && changes.status==="cancelled")
+        throw Error("请先中止并核对本轮执行，不能直接撤回已派发的工单");
       if (current.changeRequest) {
         // Recheck under the same lock as claiming, even for a stale draft dialog.
         if (current.status==="dispatched" && changes.status==="cancelled") throw Error("请先核对并中止运行中的任务");

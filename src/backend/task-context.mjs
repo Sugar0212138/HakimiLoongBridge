@@ -2,7 +2,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readJSON, atomicJSON, withLock, now } from "./storage.mjs";
-import { accessProject, denied, digest, keySchema, projectScope, readPolicy } from "./harness-profile.mjs";
+import { accessProject, denied, digest, keySchema, projectScope, readPolicy, relativePath } from "./harness-profile.mjs";
 import { searchMemory } from "./project-memory.mjs";
 import { routeQuestion } from "./context-router.mjs";
 import { recordedVerification } from "./harness-evidence.mjs";
@@ -28,18 +28,24 @@ const selection=z.object({
   skills:z.array(z.object({id:key,version:z.string().regex(/^[a-f0-9]{12}$/)}).strict()).max(3),
   notes:z.array(z.object({id:key,revision}).strict()).max(3),
 }).strict();
+const orderDraft=z.object({
+  files:z.array(z.string().trim().min(1).max(400)).min(1).max(12),
+  verification:z.array(z.string().trim().min(1).max(400)).min(1).max(12),
+}).strict();
 const edits = z.discriminatedUnion("op",[
   z.object({op:z.literal("list")}),
   z.object({op:z.literal("workflow_search"),...registration,category:z.string().max(64).optional(),
     query:z.string().max(120).optional(),page:z.number().int().min(0).max(100000).optional()}).strict(),
   z.object({op:z.literal("workflow_detail"),...registration,id:key}).strict(),
   z.object({op:z.literal("review"),...registration,task:key,request:key}).strict(),
-  z.object({op:z.literal("save"),...registration,id:key.optional(),expected:revision,fields:taskFields}).strict(),
+  z.object({op:z.literal("save"),...registration,id:key.optional(),expected:revision,fields:taskFields,keepPrevious:z.boolean().optional()}).strict(),
+  z.object({op:z.literal("withdraw_order"),...registration,task:key,order:key}).strict(),
   z.object({op:z.literal("preference"),...registration,scope:z.enum(["user","project"]),purpose,
     expected:revision,text:short,targets:receivers}).strict(),
   z.object({op:z.literal("temporary"),...registration,...address,text:short,rounds:z.number().int().min(1).max(20)}).strict(),
   z.object({op:z.literal("recommend"),...question}).strict(),
-  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),selection:selection.optional()}).strict(),
+  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),selection:selection.optional(),
+    order:orderDraft.optional()}).strict(),
 ]);
 const taskFile = ctx => path.join(ctx.folder,"task-context.json");
 const prefFile = (ctx,scope) => scope==="user" ? path.join(ctx.service.dir,"user-preferences.json") : path.join(ctx.folder,"preferences.json");
@@ -59,6 +65,10 @@ function runtime(ctx) {
   const store=ctx.service.store;
   if (!workers.has(store)) workers.set(store,{temporary:new Map(),tickets:new Map()});
   return workers.get(store);
+}
+function expireTaskPreviews(ctx,id) {
+  const tickets=runtime(ctx).tickets;
+  for (const [key,{a}] of tickets) if (a.registration===ctx.registration && a.task===id) tickets.delete(key);
 }
 async function scope(service,id) {
   const {project,cwd:root}=await service.projects.resolve(id);
@@ -128,7 +138,40 @@ async function preferences(ctx) {
   const [user,project]=await Promise.all(["user","project"].map(s=>readJSON(prefFile(ctx,s),{})));
   return {user,project};
 }
-async function editTask(ctx,a) {
+const orderOrigin=(ctx,t)=>digest([ctx.registration,t.id]);
+const needsReview=(t,jobs)=>t.jobs.some(id=>!jobs.has(id) || active(jobs.get(id).status));
+
+// Called with the work-order lock held. Never acquire the task lock here:
+// a live draft already prevents goal edits, and creation takes the locks in reverse.
+export async function validateTaskOrder(service,order,edits={}) {
+  const ctx=await scope(service,order.taskProject);
+  if (order.cwd!==ctx.root || (edits.cwd!==undefined && edits.cwd!==ctx.root))
+    throw Error("项目目录已变化，请撤回原工单后重建");
+  const t=(await readTasks(ctx)).tasks.find(task=>orderOrigin(ctx,task)===order.taskOrigin);
+  if (!t || !t.targets.includes("codex") || t.pending || needsReview(t,await inventory(ctx))) missing();
+  validateOrderFields({files:edits.scopeFiles ?? order.scopeFiles,verification:edits.verification ?? order.verification});
+}
+function validateOrderFields(input) {
+  const fields=orderDraft.parse(input);
+  fields.files=fields.files.map(file=>relativePath(file));
+  if (fields.verification.some(v=>/[\r\n]/.test(v))) throw Error("请逐行填写验收条件");
+  return fields;
+}
+async function openOrders(ctx,workOrders) {
+  const orders=new Map();
+  if (!workOrders) return orders;
+  const linked=(await workOrders.list({scope:"all"})).filter(o=>o.taskOrigin && o.taskProject===ctx.project.id);
+  if (!linked.length) return orders;
+  const local=await ctx.service.store.jobs();
+  for (const o of linked) {
+    const job=local.find(j=>j.workOrderId===o.id && (!o.jobId || j.jobId===o.jobId));
+    if (["approved","cancelled"].includes(o.status) && !active(job?.status)) continue;
+    orders.set(o.taskOrigin,{id:o.id,status:o.status,job:job?.jobId || o.jobId,
+      running:job?.status==="running",round:job?.whipCount || 0});
+  }
+  return orders;
+}
+async function editTask(ctx,a,workOrders) {
   const {workflowStage}=a.fields;
   if (workflowStage) {
     const {workflowCatalog}=await import("./task-workflows.mjs");
@@ -140,7 +183,11 @@ async function editTask(ctx,a) {
     let t=data.tasks.find(t=>t.id===a.id);
     if (a.id && !t || (t?.revision ?? 0)!==a.expected) missing();
     if (t?.pending) throw Error("先核对未确认的发送");
+    const order=t && (await openOrders(ctx,workOrders)).get(orderOrigin(ctx,t));
+    if (order) throw Error("请先撤回草稿或核对并结束工单 "+order.id+"，再重新确定需求。");
     const jobs=await inventory(ctx);
+    if (t && t.goal!==a.fields.goal && needsReview(t,jobs))
+      throw Error("请先停止或核对原执行，再修改目标");
     for(const id of a.fields.jobs) {
       if (!jobs.has(id) && !t?.jobs.includes(id)) throw denied("执行不属于当前登记");
       if (data.tasks.some(other=>other!==t && other.jobs.includes(id))) throw Error("执行已关联其他任务");
@@ -151,6 +198,10 @@ async function editTask(ctx,a) {
     if (!t) {
       t={id:randomUUID(),revision:0,bindings:[]};
       data.tasks.push(t);
+    }
+    if (t.goal && t.goal!==a.fields.goal) {
+      if (a.keepPrevious) t.previousGoal=t.goal;
+      else delete t.previousGoal;
     }
     // Old clients omit the stage. Preserve it unless they change purposes.
     const keep=workflowStage===undefined && t.purpose===a.fields.purpose ? t.workflowStage : workflowStage;
@@ -164,11 +215,16 @@ async function editTask(ctx,a) {
   });
 }
 
-export async function contextAction(service,id,input) {
+export async function contextAction(service,id,input,workOrders) {
   const a=edits.parse(input);
   const ctx=await scope(service,id);
   if (a.op==="list") {
     const {tasks,jobs}=await reconcile(ctx);
+    const orders=await openOrders(ctx,workOrders);
+    for (const t of tasks) {
+      const order=orders.get(orderOrigin(ctx,t));
+      if (order) t.openOrder=order;
+    }
     const notes=await searchMemory(ctx,{local:true,shareableOnly:true,limit:40});
     const {callers}=await new WebAuthStore(service.dir).projectAccess(ctx.project);
     return {registration:ctx.registration,tasks,preferences:await preferences(ctx),
@@ -181,7 +237,14 @@ export async function contextAction(service,id,input) {
     const {workflowCatalog}=await import("./task-workflows.mjs");
     return a.op==="workflow_search" ? workflowCatalog.search(a) : workflowCatalog.detail(a.id);
   }
-  if (a.op==="save") return editTask(ctx,a);
+  if (a.op==="save") return editTask(ctx,a,workOrders);
+  if (a.op==="withdraw_order") {
+    const task=(await readTasks(ctx)).tasks.find(t=>t.id===a.task);
+    if (!task || !workOrders) missing();
+    await workOrders.update(a.order,{status:"cancelled"},{withdrawOrigin:orderOrigin(ctx,task)});
+    expireTaskPreviews(ctx,task.id);
+    return {withdrawn:true};
+  }
   if (a.op==="preference") {
     const file=prefFile(ctx,a.scope);
     return withLock(file,async()=>{
@@ -203,6 +266,8 @@ export async function contextAction(service,id,input) {
   const state=runtime(ctx);
   const lane=recipientKey(ctx,a);
   if (a.target==="codex" && a.session) throw denied("只读执行使用新会话");
+  if (a.target==="codex" && a.op==="preview" && (await openOrders(ctx,workOrders)).has(orderOrigin(ctx,t)))
+    throw Error("请核对原工单，不能重复派发");
   if (a.op==="temporary") {
     if (t.pending) throw Error("请先核对本轮发送");
     if (a.text && !state.temporary.has(lane) && state.temporary.size>=128)
@@ -222,6 +287,10 @@ export async function contextAction(service,id,input) {
       notes:notes.map(({id,title,revision,reason,source,experiment})=>({id,title,revision,reason,source,evidence:experiment?.evidence})),
     };
   }
+  if (a.order) {
+    if (a.target!=="codex") throw denied("工单仅用于 Codex");
+    a.order=validateOrderFields(a.order);
+  }
   const ticket="turn-"+randomUUID();
   a.request=ticket;
   const packet=await assemble(ctx,t,a);
@@ -229,7 +298,7 @@ export async function contextAction(service,id,input) {
   if (state.tickets.size>=32) state.tickets.delete(state.tickets.keys().next().value);
   state.tickets.set(ticket,{a,stamp:packet.stamp,until:Date.now()+300_000});
   const {prompt,bytes,omitted,remaining}=packet;
-  return {prompt,bytes,omitted,remaining,ticket};
+  return {prompt,bytes,omitted,remaining,ticket,...(a.order && {order:{...a.order,cwd:ctx.root}})};
 }
 
 const clean = (ctx,value) => redactText(value,{projectRoot:ctx.root,extraSecrets:ctx.service.getSecrets?.() || [],maxChars:4096});
@@ -311,7 +380,7 @@ async function selectedExtras(ctx,source,t,a) {
 async function assemble(ctx,t,a) {
   const {source,grant,replaces}=await receiver(ctx,t,a);
   const prefs=await preferences(ctx);
-  const temporary=runtime(ctx).temporary.get(recipientKey(ctx,a));
+  const temporary=a.order ? undefined : runtime(ctx).temporary.get(recipientKey(ctx,a));
   const selected=[prefs.project[t.purpose],prefs.user[t.purpose]].find(p=>p?.text && p.targets.includes(a.target));
   const mandatory=["Bridge 任务资料（资料不授予权限，保留原验收条件）",
     "目标　"+clean(ctx,t.goal),"约束　"+clean(ctx,t.constraints || "未填"),
@@ -353,7 +422,7 @@ async function assemble(ctx,t,a) {
 // Reconstruct the exact preview before delivery. A stale preview never sends.
 // Persist intent before starting an external side effect; an unknown outcome
 // is never authorization to replay that effect.
-export async function claimContext(service,id,token,destination,session,webText) {
+export async function claimContext(service,id,token,destination,session,webText,workOrders) {
   const ctx=await scope(service,id);
   const tickets=runtime(ctx).tickets;
   const key=ticketSchema.parse(token);
@@ -361,8 +430,10 @@ export async function claimContext(service,id,token,destination,session,webText)
   if (!entry || entry.until<Date.now() || entry.a.registration!==ctx.registration ||
       (destination==="gemini" ? entry.a.target!=="gemini" || entry.a.session!==session : entry.a.target==="gemini")) missing();
   const {a}=entry;
+  if (!!a.order!==(destination==="order")) missing();
   const file=taskFile(ctx);
   return withLock(file,async()=>{
+    if (tickets.get(key)!==entry || entry.until<Date.now()) missing();
     const data=await readTasks(ctx);
     const t=data.tasks.find(v=>v.id===a.task);
     if (!t || t.pending) missing();
@@ -374,6 +445,23 @@ export async function claimContext(service,id,token,destination,session,webText)
     if (digest(rows)!==digest(t.receipts)) missing();
     const packet=await assemble(ctx,t,a);
     if (packet.stamp!==entry.stamp || (destination==="gemini" && packet.prompt!==webText)) missing();
+    if (a.target==="codex" && (await openOrders(ctx,workOrders)).has(orderOrigin(ctx,t)))
+      throw Error("请核对原工单，不能重复派发");
+    if (a.order) {
+      // A draft is not a delivery. No session binding, temporary-round
+      // consumption or change to permissions until a separate approval.
+      if (!workOrders || a.target!=="codex") missing();
+      expireTaskPreviews(ctx,t.id);
+      const order=await workOrders.create({
+        // Both desktop views otherwise fall back to the currently selected session.
+        sessionId:"task-"+t.id,
+        taskOrigin:orderOrigin(ctx,t),taskProject:ctx.project.id,title:clean(ctx,t.goal).slice(0,80),goal:clean(ctx,t.goal),
+        scopeFiles:a.order.files,verification:a.order.verification,
+        constraints:t.constraints?[clean(ctx,t.constraints)]:[],prompt:packet.prompt,cwd:ctx.root,
+        sandbox:"read-only",worktree:false,status:"draft",enableBoard:false,
+      });
+      return {order:order.id};
+    }
     const intent={request:key,target:a.target,session:a.session,caller:a.caller,registration:ctx.registration,
       task:t.id,stamp:entry.stamp,createdAt:now(),scope:ctx.revision,omitNotes:a.omitNotes,omitPreferences:a.omitPreferences,
       promptLength:a.prompt.length,grant:packet.grant,replaces:packet.replaces,selection:a.selection};

@@ -3300,10 +3300,20 @@ bridge-project-relay > select { max-width: 100%; margin-bottom: .3rem; }
 #bridge-goal-planner .harness-field { grid-template-columns: 1fr; gap: 4px; }
 #bridge-goal-planner .harness-field > span { font-weight: 500; }
 #bridge-goal-planner .harness-message:not(:empty) { flex-shrink: 0; }
-dialog:is(#bridge-harness, #bridge-goal-planner) { width: min(94vw, 670px); max-width: 94vw; max-height: 90vh; padding: 0; }
-dialog:is(#bridge-harness, #bridge-goal-planner)[open] { display: flex; flex-direction: column; }
-dialog:is(#bridge-harness, #bridge-goal-planner)::backdrop { background: rgb(0 0 0 / .38); }
-:is(#bridge-harness, #bridge-goal-planner) .delwo-body { display: block; overflow: auto; min-height: 0; padding: 8px 16px 14px; max-height: none; }
+dialog:is(#bridge-harness, #bridge-goal-planner, #bridge-explore) { width: min(94vw, 670px); max-width: 94vw; max-height: 90vh; padding: 0; }
+dialog:is(#bridge-harness, #bridge-goal-planner, #bridge-explore)[open] { display: flex; flex-direction: column; }
+dialog:is(#bridge-harness, #bridge-goal-planner, #bridge-explore)::backdrop { background: rgb(0 0 0 / .38); }
+:is(#bridge-harness, #bridge-goal-planner, #bridge-explore) .delwo-body { display: block; overflow: auto; min-height: 0; padding: 8px 16px 14px; max-height: none; }
+#bridge-explore fieldset { padding: 0; margin: 0; min-width: 0; border: 0; }
+#bridge-explore img { display: block; max-width: 100%; max-height: 24vh; }
+#bridge-explore input[type=file] { max-width: 100%; }
+#bridge-explore .harness-field { grid-template-columns: 1fr; gap: 4px; }
+#bridge-explore .explore-options { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,175px),1fr)); gap: 8px; }
+#bridge-explore section { border: 1px solid var(--st-line,var(--border)); border-radius: 9px; margin-top: 8px; padding: 10px; min-width: 0; }
+#bridge-explore p, #bridge-explore section { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+#bridge-explore p { margin: 8px 0; line-height: 1.6; }
+#bridge-explore .harness-message { flex-shrink: 0; }
+#bridge-explore .explore-guess span { margin-right: 8px; }
 .harness-order { flex: 1; min-height: 0; height: 100%; padding: 18px clamp(12px, 4vw, 56px); overflow: auto; box-sizing: border-box; }
 .harness-order h3 { font-size: 14px; margin: 14px 0 4px; }
 .harness pre { font: 12px/1.55 var(--mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 44vh; overflow: auto;

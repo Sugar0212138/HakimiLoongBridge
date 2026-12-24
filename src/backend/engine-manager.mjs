@@ -499,11 +499,12 @@ export class EngineManager {
     }
     return res;
   }
-  async askBtw({ threadId, prompt, cwd, model, effort } = {}) {
+  async askBtw({ threadId, prompt, cwd, model, effort, exploration } = {}) {
     const cap = await this.cap();
     const liveSettings = await this.store.settings().catch(() => null);
     const baseEnv = applyProxyEnv(this.options.env || process.env, liveSettings?.proxyUrl);
     return this.app.askBtw({
+      exploration,
       threadId,
       prompt,
       cwd: cwd || process.cwd(),

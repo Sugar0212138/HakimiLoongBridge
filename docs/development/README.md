@@ -57,6 +57,12 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-24　[从模糊想法比较小样、确认和恢复目标](records/2026-12-24-requirement-exploration.md)
+
+- 2026-12-24　[从任务上下文准备和撤回 Codex 工单](records/2026-12-24-task-order-draft.md)
+
+- 2026-12-24　[为本机页面回归提供可选的 Chrome 进程内运行方式](records/2026-12-24-isolated-browser-tests.md)
+
 - 2026-12-24　[每位成员用本机 Codex 或 AGY 起草意见和开发工单](records/2026-12-24-collaboration-agents.md)
 
 - 2026-12-24　[从看板登记本地只读项目并保留已有授权](records/2026-12-24-collaboration-registration.md)
@@ -159,6 +165,8 @@ npm.cmd run records:check -- --staged
 - 2026-12-04　[初版协作协议、执行器和侧栏](records/2026-12-04-bridge-foundation.md)
 
 ## 架构决策
+
+- 2026-12-24　[将需求探索、任务确认与执行分开](../adr/2026-12-24-requirement-exploration.md)
 
 - 2026-12-24　[成员、设备、本机 Agent 与共享看板的边界](../adr/2026-12-24-collaboration-hub.md)
 

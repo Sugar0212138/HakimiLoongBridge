@@ -861,6 +861,8 @@ export const ChangeRequestSchema = z.object({
   depth:z.number().int().min(0),failures:z.array(z.string()),hypotheses:z.array(z.string()),
 });
 export const WorkOrderSchema = z.object({
+  taskOrigin:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  taskProject:z.string().min(1).optional(),
   changeRequest:ChangeRequestSchema.optional(),
   id: z.string().regex(/^WO-\d{3,}$/),
   sessionId: z.string().optional(),

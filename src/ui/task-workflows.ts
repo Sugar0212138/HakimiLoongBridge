@@ -123,10 +123,15 @@ export function workflowPicker(request:Request,feedback:HTMLElement,purpose:HTML
     sequence++;
     results.replaceChildren();
   };
-  library.ontoggle=()=>{if (library.open && !loaded) void search();};
+  library.ontoggle=()=>{if (library.open && !loaded && !query.value) void search();};
   library.append(field("工作类别",category),field("关键词",query),find,results);
   editor.append(current,library);
-  return {editor,read:()=>{
+  return {editor,async suggest(keyword:string) {
+    query.value=keyword;
+    category.value="";
+    library.open=true;
+    await search();
+  },read:()=>{
     if (loadingChoice && loadingChoice===sequence) throw Error("正在加载工作流，请稍后保存");
     return selected;
   }};

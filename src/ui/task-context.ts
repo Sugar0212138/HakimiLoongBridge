@@ -1,10 +1,12 @@
 import { harnessControls } from "./harness.js";
 import { stageGuide,workflowPicker,type Workflow } from "./task-workflows.js";
+import { exploreRequirements } from "./requirement-exploration.js";
 
 type Target="agy"|"gemini"|"codex";
 type Purpose="writing"|"research";
 type Session={profile?:string;url?:string};
-type Preview={ticket:string;bytes:number;prompt:string;remaining:number;omitted:string[]};
+type Preview={ticket:string;bytes:number;prompt:string;remaining:number;omitted:string[];
+  order?:{cwd:string;files:string[];verification:string[]}};
 type Suggestions={
   skills:{id:string;title:string;reason:string;requires:string[];bytes:number;version:string;
     external?:boolean;section?:string;excerpt?:boolean}[];
@@ -12,6 +14,7 @@ type Suggestions={
 };
 export type ContextDelivery=(project:string,target:Target,packet:Preview,binding?:Session|null)=>Promise<void>;
 type Task={id:string;revision:number;goal:string;constraints:string;decisions:string;next:string;workflowStage?:string;
+  previousGoal?:string;openOrder?:{id:string;job?:string;status:string;running:boolean;round:number};
   purpose:Purpose;targets:Target[];jobs:string[];notes:string[];
   bindings:{session:string;target:Target}[];pending?:{request:string;target:Target};
   receipts:{id:string;status:string;check?:string;evidence?:string}[]};
@@ -73,27 +76,35 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
   const dialog=element("dialog","","delwo-dialog harness");
   dialog.id="bridge-harness";dialog.setAttribute("aria-label","任务上下文");
   const head=element("div","","delwo-head"),body=element("div","","delwo-body"),feedback=notice();
-  head.append(element("strong","任务上下文 · "+project),button("关闭",feedback,()=>dialog.close()));
+  head.append(element("strong","任务上下文 · "+project),button("关闭",feedback,()=>{if (discard()) dialog.close();}));
   dialog.append(head,body,feedback);dialog.onclose=()=>dialog.remove();
   const address={registration:state.registration};
   const workflows=<T>(request:Record<string,unknown>)=>api<T>({...request,...address});
   const drafts=new Map<string,string>();
   let version=0;
+  let discard=()=>true;
+  dialog.oncancel=e=>{if (!discard()) e.preventDefault();};
   const reload=async(id="")=>{
     const next=await api<State>({op:"list"});
     if (next.registration!==address.registration) throw Error("项目已重新登记，请关闭后重开");
     state=next;await render(id);
   };
-  async function render(id="") {
+  async function render(id="",explore=false) {
     const current=++version;
     const task=state.tasks.find(t=>t.id===id);
     const picker=pick([["","独立会话 · 不附加上下文"],["new","＋ 新建任务"],
       ...state.tasks.map(t=>[t.id,"继续 · "+t.goal.slice(0,50)])]);
     picker.value=id;
-    picker.onchange=()=>{feedback.textContent="";render(picker.value);};
+    discard=()=>true;
+    picker.onchange=()=>{
+      if (!discard()) {picker.value=id;return;}
+      feedback.textContent="";render(picker.value);
+    };
     body.replaceChildren(field("选择工作",picker));
     if (!id) {
-      body.append(hint("关闭后使用原输入框即可。只有在这里预览并发送，才会附加任务资料并消耗临时轮数。"));
+      body.append(button("探索需求",feedback,()=>render("new",true),true),
+        hint("还没想好？先从一段材料或截图比较几种方向。目标明确时选新建或继续任务。"),
+        hint("关闭后使用原输入框即可。只有在这里预览并发送，才会附加任务资料并消耗临时轮数。"));
       return;
     }
     let workflow:Workflow|undefined;
@@ -110,11 +121,50 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     const goal=area(task?.goal,2),constraints=area(task?.constraints,2),decisions=area(task?.decisions,2),next=area(task?.next,2);
     const purpose=pick([["research","研究与开发"],["writing","论文写作"]]);
     purpose.value=task?.purpose||"research";
-    let dirty=false,invalidate:(()=>void)|undefined;
+    let dirty=false,invalidate:(()=>void)|undefined,clearSelection=()=>{};
+    discard=()=>!dirty || window.confirm("放弃未保存的任务修改？");
     const editing=()=>{dirty=true;invalidate?.();};
     const guide=workflowPicker(workflows,feedback,purpose,workflow,task?.workflowStage,editing);
     const targets=permissions(task?.targets);
-    editor.append(field("目标",goal),field("用途",purpose),guide.editor,field("必要约束",constraints),field("已做决定",decisions),
+    const undo=element("div");
+    function replaceGoal(value:string) {
+      const old=goal.value;
+      goal.value=value;
+      editor.open=true;
+      editing();
+      undo.replaceChildren(button("撤销目标替换",feedback,()=>{
+        if (goal.value!==value && !window.confirm("目标已手动修改，仍恢复替换前的文字？")) return;
+        goal.value=old;undo.replaceChildren();editing();
+      }));
+    }
+    function openExplorer() {
+      const original=goal.value;
+      const ensureCurrent=()=>{
+        if (!dialog.open || current!==version || goal.value!==original) throw Error("任务或目标已变化，请重新打开探索。");
+      };
+      exploreRequirements({project,original,ask:async(prompt,image)=>{
+        ensureCurrent();
+        const result=await invoke<{answer:string}>("app_btw_ask",{target:"codex",include_context:false,prompt,
+          exploration:{project_id:project,...address,image}});
+        ensureCurrent();
+        return result.answer;
+      },adopt:(selection,keyword)=>{
+        ensureCurrent();
+        replaceGoal(selection);
+        feedback.textContent="已带回确认内容。请核对约束和接收方，保存后可与主控协作或准备 Codex 执行。";
+        if (keyword) void guide.suggest(keyword);
+      }});
+    }
+    if (!task?.pending) editor.append(button("探索需求",feedback,openExplorer));
+    const retain=box("改目标时在本项目保留上一版目标，仅供恢复",false);
+    editor.append(field("目标",goal),undo);
+    if (task) editor.append(retain.row);
+    if (task?.previousGoal) {
+      const history=group("上一版目标 · 仅本机");
+      history.append(element("pre",task.previousGoal),button("恢复到编辑框",feedback,()=>replaceGoal(task.previousGoal!)));
+      editor.append(history);
+    }
+    editor.append(field("用途",purpose),guide.editor,field("必要约束",constraints),field("已做决定",decisions),
       field("下一步",next),hint("允许在预览确认后向以下接收方发送资料。网页接手还需要网页授权。"),targets.row);
     const checks=(label:string,items:{id:string;title:string}[],ids:string[]=[])=>{
       const details=group(label+" · "+ids.length);
@@ -137,7 +187,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     const notes=checks("选择已确认且有效的项目记忆",state.notes,task?.notes);
     editor.oninput=editing;
     editor.append(button("保存任务",feedback,async()=>{
-      const saved=await api<Task>({op:"save",...address,id:task?.id,expected:task?.revision||0,
+      const saved=await api<Task>({op:"save",...address,id:task?.id,expected:task?.revision||0,keepPrevious:retain.input.checked,
         fields:{goal:goal.value,purpose:purpose.value,workflowStage:guide.read(),constraints:constraints.value,decisions:decisions.value,
           next:next.value,targets:targets.read(),jobs:jobs(),notes:notes()}});
       if (current===version) {
@@ -146,10 +196,36 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
       }
     },true));
     body.append(editor);
+    if (explore) openExplorer();
     if (!task) return;
     body.append(hint("修订 "+task.revision+" · 已关联 "+task.bindings.length+" 段对话"),
-      button("刷新原任务",feedback,()=>reload(id)));
+      button("刷新原任务",feedback,()=>{if (discard()) return reload(id);}));
+    const openOrder=task.openOrder;
+    if (openOrder) {
+      const {id:order,job,status,running,round}=openOrder;
+      const controls=element("div");
+      body.append(controls);
+      controls.append(hint("关联工单 "+order+(job?" · "+job:"")+"。改目标前请先撤回草稿，或在工单中核对变更并结束原任务。"));
+      if (status==="draft") controls.append(button("撤回工单草稿",feedback,async()=>{
+        if (!window.confirm("撤回 "+order+"？原工单标记为已取消，不会执行。")) return;
+        await api({op:"withdraw_order",...address,task:id,order});
+        if (current!==version) return;
+        delete task.openOrder;
+        controls.remove();
+        clearSelection();
+        feedback.textContent="已撤回 "+order+"，可重新确定目标。";
+      }));
+      if (running && job) controls.append(button("请求中止原执行",feedback,async()=>{
+        if (!window.confirm("请求中止 "+job+"？已写入的文件不会自动恢复。")) return;
+        await invoke("app_abort_job",{job_id:job,expected_round:round});
+        if (current!==version) return;
+        controls.replaceChildren(hint("请在工单中核对 "+order+" 是否已停止并完成审阅。"));
+        feedback.textContent="已请求中止。请先核对停止结果和实际差异，再决定是否重新派发。";
+      }));
+    }
     for(const r of task.receipts) body.append(hint(r.id+" · "+r.status+(r.check?" · 最近检查 "+r.check+" · "+(r.evidence||"暂无证据"):"")));
+    if (task.receipts.some(r=>["running","queued","awaiting_approval","需核对"].includes(r.status)))
+      body.append(hint("改目标前请在「任务与授权」核对原执行。需要停止时中止原轮次，再刷新原任务。"));
     if(task.pending) {
       body.append(hint("上次发送待核对 · "+task.pending.request+"。先查看原对话及任务回执，切勿重发。"),
         button("已核对，关闭本次待确认记录",feedback,async()=>{
@@ -176,7 +252,12 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     }
     body.append(prefs);
     const send=group("本轮上下文",true);
-    const dest=pick([[gemini?"gemini":"agy",gemini?"Gemini · 当前网页对话":"AGY · 只读接手"],["codex","Codex · 新建只读执行"]]);
+    const dest=pick([[gemini?"gemini":"agy",gemini?"协作 · Gemini 当前对话":"协作 · AGY 只读接手"],
+      ["codex","执行 · Codex 新建只读任务"],["order","准备执行 · Codex 工单草稿"]]);
+    const orderFields=element("div"),files=area("",2),verification=area("",2);
+    const lines=(text:string)=>text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    orderFields.append(hint("保存到本机工单，暂不执行。默认只读。修改文件需在工单中核对权限、范围和验收条件后再批准。"),
+      field("范围 · 每行一个项目相对路径",files),field("验收条件 · 每行一项",verification));
     const caller=pick([["","选择已授权网页调用方"],...state.callers.map(c=>[c,c])]);
     const threads=pick([...task.bindings.filter(b=>b.target==="agy").reverse().map(b=>[b.session,"续接 "+b.session]),["","新建 AGY 对话"]]);
     const webRow=field("网页接收方",caller),agyRow=field("接手对话",threads);
@@ -189,7 +270,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     const view=element("div"),choices=element("div");
     let readChoices:ReturnType<typeof showSuggestions>|undefined;
     let generation=0;
-    const clearSelection=()=>{
+    clearSelection=()=>{
       generation++;view.replaceChildren();readChoices=undefined;choices.replaceChildren();
     };
     invalidate=()=>{clearSelection();send.hidden=true;feedback.textContent="请先保存任务修改，再预览本轮内容。";};
@@ -198,13 +279,19 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
       else {generation++;view.replaceChildren();}
     };
     const sync=()=>{
+      clearSelection();
       webRow.hidden=dest.value!=="gemini";agyRow.hidden=dest.value!=="agy";
-      rounds.disabled=dest.value==="codex";
+      orderFields.hidden=dest.value!=="order";
+      ephemeral.hidden=dest.value==="order";
+      rounds.disabled=dest.value==="codex" || dest.value==="order";
+      const orderPrompt="请按已确认目标和工单范围实施，逐项验证并报告变更、未通过项和剩余风险。";
+      if (dest.value==="order" && prompt.value===defaultPrompt) prompt.value=orderPrompt;
+      else if (dest.value!=="order" && prompt.value===orderPrompt) prompt.value=defaultPrompt;
       if (rounds.disabled) rounds.value="1";
     };
-    dest.onchange=sync;sync();
+    dest.onchange=sync;
     async function receiver(){
-      const target=dest.value as Target;
+      const target=(dest.value==="order"?"codex":dest.value) as Target;
       let session="";
       if (target==="gemini"){
         if(!binding?.url || !binding.profile)throw Error("请先选择 Gemini 对话");
@@ -221,7 +308,8 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
           text:limit.value,rounds:recipient.target==="codex"?1:Number(rounds.value)});
         generation++;view.replaceChildren();feedback.textContent="剩余 "+remaining+" 轮";
       }));
-    send.append(field("发送到",dest),webRow,agyRow,ephemeral);
+    send.append(field("本轮方式",dest),webRow,agyRow,orderFields,ephemeral);
+    sync();
     if (workflow && stage) {
       send.append(stageGuide(workflow,stage),button("填入本阶段要求",feedback,()=>{
         if (dirty) throw Error("请先保存任务修改");
@@ -249,15 +337,29 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
         const seq=++generation;
         view.replaceChildren();
         const recipient=await receiver();
+        const order=dest.value==="order"?{files:lines(files.value),verification:lines(verification.value)}:undefined;
+        if (order && (!order.files.length || !order.verification.length)) throw Error("请先填写执行范围和验收条件。");
         const packet=await api<Preview>({op:"preview",...recipient,caller:caller.value||undefined,prompt:prompt.value,
-          omitNotes:omit.input.checked,omitPreferences:noPref.input.checked,selection:readChoices?.()});
+          omitNotes:omit.input.checked,omitPreferences:noPref.input.checked,selection:readChoices?.(),order});
         if(version!==current||seq!==generation||!dialog.open)return;
+        if (!!order!==!!packet.order) throw Error("请更新 Bridge 后重新预览。");
+        if (packet.order) view.append(element("strong","工单草稿 · "+packet.order.cwd),
+          element("pre","范围\n"+packet.order.files.join("\n")+"\n验收条件\n"+packet.order.verification.join("\n")));
         view.append(hint(names[recipient.target]+" · 附加 "+packet.bytes+" 字节 · 临时要求剩余 "+packet.remaining+
           " 轮"+(packet.omitted.length?" · 未纳入 "+packet.omitted.join("、"):"")+
-          (recipient.target==="codex"?" · 派发时另附标准只读工单编号和目标":"")),element("pre",packet.prompt),
-          button(recipient.target==="codex"?"确认新建只读执行":"确认发送并接手",feedback,async()=>{
+          (packet.order?" · 确认后以下资料会保存到本机工单，不附加临时要求":
+            recipient.target==="codex"?" · 派发时另附标准只读工单编号和目标":"")),element("pre",packet.prompt),
+          button(packet.order?"确认创建工单草稿":recipient.target==="codex"?"确认新建只读执行":"确认发送并接手",feedback,async()=>{
             if(dirty || seq!==generation || version!==current)throw Error("内容已变化，请重新预览");
             generation++;view.replaceChildren();
+            if (packet.order) {
+              const result=await api<{order:string}>({op:"create_order",ticket:packet.ticket});
+              if (current===version) {
+                await reload(id);
+                feedback.textContent="已创建 "+result.order+"，尚未执行。请在「工单」中核对并批准，找不到时切换到全部会话。";
+              }
+              return;
+            }
             await deliver(project,recipient.target,packet,binding);
             dialog.close();
           },true));

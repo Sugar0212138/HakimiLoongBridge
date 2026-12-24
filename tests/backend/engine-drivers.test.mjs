@@ -270,11 +270,13 @@ test("app-server supports native turn/steer, thread/compact/start, and ephemeral
     const p = child();
     const write = msg => p.stdout.write(JSON.stringify(msg) + "\n");
     let forkFails = false;
+    let forkCount=0, start, turn;
     const app = new AppServer({ launch: async () => p });
     createInterface({ input: p.stdin }).on("line", line => {
       const msg = JSON.parse(line);
       if (msg.id === undefined) return;
       if (msg.method === "thread/fork") {
+        forkCount++;
         if (forkFails) return write({ id: msg.id, error: { code: -32601, message: "fork unavailable" } });
         assert.equal(msg.params.ephemeral, true);
         assert.equal(msg.params.sandbox, "read-only");
@@ -282,9 +284,11 @@ test("app-server supports native turn/steer, thread/compact/start, and ephemeral
         return write({ id: msg.id, result: { thread: { id: "t-fork-1" }, model: "gpt-6.2-sol" } });
       }
       if (msg.method === "thread/start") {
+        start=msg.params;
         return write({ id: msg.id, result: { thread: { id: "t-fresh-1" }, model: "gpt-6.2-sol" } });
       }
       if (msg.method === "turn/start") {
+        turn=msg.params;
         const tid = msg.params.threadId;
         assert.equal(msg.params.sandboxPolicy.type, "readOnly");
         write({ id: msg.id, result: { turn: { id: "btw-r1" } } });
@@ -303,6 +307,17 @@ test("app-server supports native turn/steer, thread/compact/start, and ephemeral
     const fallback = await app.askBtw({ threadId: "t-main", prompt: "fallback q", cwd: process.cwd(), cap: { flags: { "app-server": true } }, env: {} });
     assert.equal(fallback.mode, "codex-ephemeral");
     assert.equal(fallback.answer, "side answer from t-fresh-1");
+    const image="data:image/png;base64,iVBORw0KGgo=";
+    const explored=await app.askBtw({threadId:"t-main",prompt:"compare",cwd:process.cwd(),exploration:{image},
+      cap:{flags:{"app-server":true}},env:{}});
+    assert.equal(explored.answer,"side answer from t-fresh-1");
+    assert.equal(forkCount,2);
+    assert.equal(start.ephemeral,true);
+    assert.equal(start.sandbox,"read-only");
+    assert.equal(start.approvalPolicy,"never");
+    assert.equal(start.config.web_search,"disabled");
+    assert.deepEqual(start.config.mcp_servers,{});
+    assert.deepEqual(turn.input[1],{type:"image",url:image});
     app.stop();
   }
 });
