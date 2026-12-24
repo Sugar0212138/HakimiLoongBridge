@@ -4,6 +4,14 @@
 
 ## 安装与选择对话
 
+### macOS 和 Linux 安装版
+
+在菜单栏或托盘中打开「安装或更新 Gemini 网页连接」，确认后进入 `chrome://extensions`，启用开发者模式，加载 `~/.acbridge-gemini/extension`。请使用标准 Google Chrome 用户配置。安装包已带 Node，不需要编译下面的 Windows 程序。安装后新旧版本切换都应重新登记并在 Chrome 重新加载扩展。
+
+停用时先从 Chrome 移除扩展并退出 Bridge。确认 `com.acbridge.gemini.json` 的 path 指向本用户的 `.acbridge-gemini/host` 后，可删除这一个清单和 `~/.acbridge-gemini`。macOS 清单位于 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts`，Linux 默认在 `~/.config/google-chrome/NativeMessagingHosts`，如设置 XDG_CONFIG_HOME 则使用对应目录。此操作不会删除项目和聊天数据库。
+
+### Windows 源码版
+
 在日常使用 Chrome 的 Windows 账户中打开 PowerShell，在 Bridge 仓库运行以下命令。脚本用 Windows 自带的 .NET Framework C# 编译器构建本机程序，向当前用户的 Chrome NativeMessagingHosts 注册清单。用 `-BuildOnly` 可以只构建。
 
 ```powershell

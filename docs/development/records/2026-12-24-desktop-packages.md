@@ -26,6 +26,8 @@
 
 本地第一轮全量回归时索引先于记录落盘，记录校验失败。补齐文档后 Windows 全量复测 419 项，416 通过，3 个 Unix 专项按平台跳过。三项均已在 Ubuntu 通过。[首次预检](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51584549459)的 macOS 构建步骤退出 1，公开注释未标明具体环节。增加失败阶段与有限日志尾部提示，保留试启动检查。调整 deb 压缩等级，退出时清理本次打包的临时目录。
 
+首轮与[第二轮](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51585022716)的 Ubuntu 22.04 均通过打包与运行检查。第二轮 macOS 15 等待可用的 arm64 构建机，同时用 macOS 26 的 Apple Silicon 构建机复测，继续检查目标架构。用户名下 Chrome 的安装与移除说明及双轮握手测试同批更新。
+
 ## 7. 限制与风险
 
 仅针对 macOS arm64 与 Linux x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。Linux 软件依赖、AppImage 挂载及不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
