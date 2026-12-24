@@ -32,12 +32,16 @@
 
 [Ubuntu 首轮 24.04 预检](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51587298081)打包成功，安装验收阶段退出 1。将该段拆至 `scripts/test-ubuntu-desktop.sh`，只在托管的临时环境安装并卸载，记录失败行。Apple Silicon 资源排队期间用独立诊断分支在 Intel Mac 检查相同打包步骤。诊断用的 Intel 包不上传，正式标签仍要求 Mac 架构为 ARM64。
 
+[诊断结果](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51588002678/job/159446085721)显示 24.04 的 deb 安装、试运行和卸载均已通过。失败位置为解包的 AppImage，Chromium 在缺少可用沙箱时退出。Ubuntu 目标只提供可按路径配置的 deb，撤下 AppImage 并移除相应的运行时复制分支。没有放宽系统限制。
+
+[Intel Mac 的启动错误](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51588002678/job/159446086318)为 `spawn node ENOENT`，数据目录也落在 Resources。核对 [Electron 45.6.1 的 IsPackaged](https://github.com/electron/electron/blob/v45.6.1/shell/browser/api/electron_api_app.cc#L904)，原脚本只改了外层名称，内部主程序仍叫 Electron，未进入安装版配置。改为同时设置主程序、辅助进程与对应 plist。第一轮 ARM 失败是否同因无法确认。
+
 ## 7. 限制与风险
 
-仅针对 macOS arm64 与 Linux x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。Linux 软件依赖、AppImage 挂载及不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
+仅针对 macOS arm64 与 Ubuntu 24.04 LTS x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
 
 ## 8. Git 提交与可复现实验
 
 初稿时未提交，基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。记录与实现一同提交，可按本路径 `git log --follow` 查找。
 
-在原生环境按工作流安装 Node 24.14.1 与系统库，执行 `npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always`、`npm run build:ui` 与 `node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs`。通过 Actions 手动预检构建，再用对应版本标签发布。核对 DMG、deb、AppImage 和 SHA256SUMS。
+在原生环境按工作流安装 Node 24.14.1 与系统库，执行 `npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always`、`npm run build:ui` 与 `node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs`。通过 Actions 手动预检构建，再用对应版本标签发布。核对 DMG、deb 和 SHA256SUMS。

@@ -48,7 +48,7 @@ async function replace(file,write) {
 }
 
 // Only called from a user-confirmed tray action. Store the extension outside
-// the read-only app directory so that AppImage remounts keep a stable path.
+// the read-only app directory at a stable path.
 export async function installChromeHost({node,repoRoot,home=os.homedir(),platform=process.platform,env=process.env}) {
   const root=await privateDirectory(path.join(home,".acbridge-gemini"));
   const ext=await privateDirectory(path.join(root,"extension"));
@@ -66,10 +66,7 @@ export async function installChromeHost({node,repoRoot,home=os.homedir(),platfor
     await copy(path.join(repoRoot,"chrome/gemini",file),path.join(ext,file));
   await copy(path.join(repoRoot,"src/desktop/gemini-host.mjs"),path.join(root,"host.mjs"));
   const binary=path.join(root,"node");
-  if(env.APPIMAGE) {
-    await copy(node,binary);
-    await copy(path.join(path.dirname(node),"LICENSE"),path.join(root,"LICENSE"));
-  } else await replace(binary,tmp=>fs.symlink(node,tmp));
+  await replace(binary,tmp=>fs.symlink(node,tmp));
   await replace(host,tmp=>fs.writeFile(tmp,'#!/bin/sh\nexec "$HOME/.acbridge-gemini/node" "$HOME/.acbridge-gemini/host.mjs" "$@"\n',{mode:0o700}));
   await replace(manifest,tmp=>fs.writeFile(tmp,JSON.stringify({name,description:"ACBridge Gemini conversation",
     path:host,type:"stdio",allowed_origins:[origin]},null,2),{mode:0o600}));

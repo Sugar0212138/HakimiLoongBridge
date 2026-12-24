@@ -19,13 +19,9 @@ sudo apt install ./HakimiLoongBridge-0.4.0-ubuntu-24.04-amd64.deb
 
 从应用菜单打开 HakimiLoong Bridge。安装包根据 [Ubuntu 24.04 的用户命名空间规则](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)，为 `/opt/hakimiloong-bridge/hakimiloong-bridge` 提供专用 AppArmor 配置，以便 Chromium 使用沙箱。卸载可用 `sudo apt purge hakimiloong-bridge`，个人数据另行保留。
 
-### 可选的 Linux 便携包
-
-- **AppImage** 下载 `HakimiLoongBridge-0.4.0-linux-x86_64.AppImage`，执行 `chmod +x HakimiLoongBridge-0.4.0-linux-x86_64.AppImage` 后以普通用户运行 `./HakimiLoongBridge-0.4.0-linux-x86_64.AppImage`。需有可用的图形桌面、AppImage 挂载和 Chromium 沙箱支持。若系统限制用户命名空间或挂载，请优先使用上面的 deb 包。不要用 root 运行桌面应用。
-
 ## 首次使用
 
 - 执行任务需另装并登录 Codex CLI。使用 AGY 主控时，另装并登录 AGY CLI。到「健康」检查识别结果。工作树功能还需要 Git。Bridge 不附带任何登录信息、API 密钥或模型额度。
 - 数据默认保存在 `~/.gemini/antigravity/plugin_data/agy-codex-bridge`。升级前建议备份。若从源码版迁移，先退出旧进程，可用 `--data-dir` 指定原目录。不要让两个进程同时操作同一个数据目录。
 - **可选 Gemini 网页** 使用标准 Google Chrome 配置。在托盘或菜单栏右键选择「安装或更新 Gemini 网页连接」，确认后在 `chrome://extensions` 开启开发者模式，加载 `~/.acbridge-gemini/extension`。操作仅为当前用户登记 `com.acbridge.gemini`。升级或移动应用后请重做这一步并重新加载扩展。网页登录、工具确认仍由本人完成。Web MCP 派单需要单独授权。参阅 [Gemini 接入说明](https://github.com/Sugar0212138/HakimiLoongBridge/blob/v0.4.0/docs/gemini-web-control.md)。
-- 首版验证范围为原生架构上的打包、桌面启动、界面和后端通信，以及模拟 Chrome 的本机消息交互。AppImage 在自动化环境中解包试运行。未使用真实模型账户、真实网页登录或生产项目。
+- 自动化测试使用临时数据目录和模拟 Chrome 的本机消息交互。未使用真实模型账户、真实网页登录或生产项目。

@@ -61,9 +61,25 @@ if [[ "$platform" = darwin-* ]]; then
   cp "$work/electron/LICENSE" "$work/electron/LICENSES.chromium.html" "$resources/"
   iconutil -c icns "$work/Bridge.iconset" -o "$resources/bridge.icns"
   plist="$contents/Info.plist"
+  # Electron infers app.isPackaged from the executable's basename. Keep
+  # Chromium's helper names, plist entries and the main binary in sync.
+  identifier=io.github.sugar0212138.hakimiloongbridge
+  mv "$contents/MacOS/Electron" "$contents/MacOS/$name"
+  plutil -replace CFBundleExecutable -string "$name" "$plist"
+  for helper in "$contents/Frameworks/Electron Helper"*.app; do
+    original=$(basename "$helper" .app)
+    renamed="$name${original#Electron}"
+    info="$helper/Contents/Info.plist"
+    suffix=$(echo "${original#Electron Helper}" | tr -cd '[:alnum:]')
+    mv "$helper/Contents/MacOS/$original" "$helper/Contents/MacOS/$renamed"
+    plutil -replace CFBundleExecutable -string "$renamed" "$info"
+    plutil -replace CFBundleName -string "$renamed" "$info"
+    plutil -replace CFBundleIdentifier -string "$identifier.helper${suffix:+.$suffix}" "$info"
+    mv "$helper" "$contents/Frameworks/$renamed.app"
+  done
   plutil -replace CFBundleDisplayName -string "$name" "$plist"
   plutil -replace CFBundleName -string "$name" "$plist"
-  plutil -replace CFBundleIdentifier -string io.github.sugar0212138.hakimiloongbridge "$plist"
+  plutil -replace CFBundleIdentifier -string "$identifier" "$plist"
   plutil -replace CFBundleIconFile -string bridge.icns "$plist"
   plutil -replace CFBundleShortVersionString -string "$version" "$plist"
   plutil -replace CFBundleVersion -string "$version" "$plist"
@@ -79,7 +95,7 @@ if [[ "$platform" = darwin-* ]]; then
   ditto "$work/mount/$name.app" "$work/Installed Bridge.app"
   hdiutil detach "$work/mount"
   codesign --verify --deep --strict "$work/Installed Bridge.app"
-  node scripts/smoke-desktop.mjs "$work/Installed Bridge.app/Contents/MacOS/Electron"
+  node scripts/smoke-desktop.mjs "$work/Installed Bridge.app/Contents/MacOS/$name"
   exit 0
 fi
 
@@ -145,20 +161,3 @@ EOF
 chmod 755 "$debroot/DEBIAN/postinst" "$debroot/DEBIAN/prerm"
 deb="$out/$prefix-ubuntu-24.04-amd64.deb"
 dpkg-deb --root-owner-group -Zxz -z2 --build "$debroot" "$deb"
-
-appdir="$work/Bridge.AppDir"
-mkdir "$appdir"
-mv "$app" "$appdir/bridge"
-sed "s|^Exec=.*|Exec=$icon|" "$desktop" > "$appdir/$icon.desktop"
-cp "$work/Bridge.iconset/icon_256x256.png" "$appdir/$icon.png"
-cat > "$appdir/AppRun" <<'EOF'
-#!/bin/sh
-exec "$(dirname "$0")/bridge/hakimiloong-bridge" "$@"
-EOF
-chmod 755 "$appdir/AppRun"
-fetch https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage "$work/appimagetool" ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-fetch https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 "$work/runtime" 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
-chmod +x "$work/appimagetool"
-image="$out/$prefix-linux-x86_64.AppImage"
-ARCH=x86_64 "$work/appimagetool" --appimage-extract-and-run --runtime-file "$work/runtime" "$appdir" "$image"
-chmod +x "$image"

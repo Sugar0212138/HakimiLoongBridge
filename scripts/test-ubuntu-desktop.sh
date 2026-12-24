@@ -18,7 +18,3 @@ xvfb-run -a node scripts/smoke-desktop.mjs "$exe"
 sudo apt-get purge -y "$name"
 test ! -e "$exe"
 test ! -e "/etc/apparmor.d/$name"
-echo "Running extracted AppImage"
-mkdir -p "$RUNNER_TEMP/test image"
-(cd "$RUNNER_TEMP/test image" && "$GITHUB_WORKSPACE"/dist/release/*.AppImage --appimage-extract >/dev/null)
-xvfb-run -a node scripts/smoke-desktop.mjs "$RUNNER_TEMP/test image/squashfs-root/AppRun"

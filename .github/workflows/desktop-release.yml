@@ -81,7 +81,7 @@ jobs:
         run: |
           cd installers
           prefix=HakimiLoongBridge-${GITHUB_REF_NAME#v}
-          files=("$prefix-macOS-arm64.dmg" "$prefix-ubuntu-24.04-amd64.deb" "$prefix-linux-x86_64.AppImage")
+          files=("$prefix-macOS-arm64.dmg" "$prefix-ubuntu-24.04-amd64.deb")
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
