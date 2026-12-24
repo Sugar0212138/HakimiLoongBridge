@@ -32,4 +32,4 @@ Ubuntu 24.04 WSL 隔离运行 `node --test tests/backend/desktop-package.test.mj
 
 ## 8. Git 提交与可复现实验
 
-初稿时未提交，基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。按本记录的 Git 路径查找实现提交。使用临时 HOME 执行以上测试，确认连接不涉及公网。见[桌面安装包记录](2026-12-24-desktop-packages.md)。
+基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。`a28c36a` 引入用户级连接和安装入口，`5730c5d` 加入双轮握手测试，`022d444` 统一运行时链接。使用临时 HOME 执行以上测试，确认连接不涉及公网。见[桌面安装包记录](2026-12-24-desktop-packages.md)。

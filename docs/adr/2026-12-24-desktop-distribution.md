@@ -1,6 +1,6 @@
 # 独立桌面运行时与原生构建
 
-状态　已采纳，2026-12-24。适用于[桌面分发](../development/records/2026-12-24-desktop-packages.md)和[本机消息通道](../development/records/2026-12-24-gemini-unix.md)。
+状态　已采纳，2026-12-24。适用于[桌面分发](../development/records/2026-12-24-desktop-packages.md)和[本机消息通道](../development/records/2026-12-24-gemini-unix.md)。标签作业的 Mac 试启动要求已由 [Apple Silicon 构建与验证](2026-12-24-arm64-package-checks.md)替代。
 
 ## 背景与约束
 

@@ -38,12 +38,14 @@
 
 `022d444` 的[双平台复测](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51588668374)通过 Ubuntu 24.04 安装与 Intel Mac 启动。Windows 全量回归再次通过 416 项，Unix 专项 3 项在 WSL 中通过。前两次 ARM64 重试均因构建机未接单结束。按[补充决策](../../adr/2026-12-24-arm64-package-checks.md)增加跨架构构建核验，仅发布 ARM64 映像。
 
+[跨架构构建](https://github.com/Sugar0212138/HakimiLoongBridge/actions/runs/51589283499)在 `6662f2a` 两端通过，已生成 ARM64 DMG 与 amd64 deb。DMG 挂载、签名、ARM64 架构与两份应用目录比对均通过，实际启动的是 Intel 对照包。Ubuntu 安装、试启动与卸载通过。Windows 再次构建 UI 并完成 419 项全量测试，416 通过、3 项按平台跳过，WSL Ubuntu 24.04 专项 10/10。另核对工作流 YAML 与六段 shell 语法。为避免标签发布时重新构建，改为取回相同提交的成功构建产物。
+
 ## 7. 限制与风险
 
 仅针对 macOS arm64 与 Ubuntu 24.04 LTS x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
 
 ## 8. Git 提交与可复现实验
 
-初稿时未提交，基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。记录与实现一同提交，可按本路径 `git log --follow` 查找。
+基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。`a28c36a` 引入桌面包，`0db738d` 与 `5730c5d` 补充诊断和回归，`96ecc51` 切到 Ubuntu 24.04，`c6e9d1a` 细分安装验证，`022d444` 修复 Mac 运行时选择并移除 AppImage，`6662f2a` 增加 ARM64 架构、签名与跨包内容检查。
 
-在原生环境按工作流安装 Node 24.14.1 与系统库，执行 `npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always`、`npm run build:ui` 与 `node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs`。通过 Actions 手动预检构建，再用对应版本标签发布。核对 DMG、deb 和 SHA256SUMS。
+在原生环境按工作流安装 Node 24.14.1 与系统库，执行 `npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always`、`npm run build:ui` 与 `node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs`。手动触发用于 ARM64 预检。推送 `release/desktop-<版本号>` 生成候选文件，在构建通过且文件仍处于五天保留期内，发布同一提交的 `v<版本号>` 标签。标签作业核对推送分支、工作流、成功状态和完整提交号，直接发布这次验收的文件。核对 DMG、deb 和 SHA256SUMS。

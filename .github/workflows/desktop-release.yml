@@ -8,10 +8,11 @@ permissions:
   contents: read
 jobs:
   package:
+    if: github.ref_type == 'branch'
     strategy:
       fail-fast: false
       matrix:
-        os: ["${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/release/desktop-diagnostics') && 'macos-15-intel' || 'macos-26' }}", ubuntu-24.04]
+        os: ["${{ github.event_name == 'workflow_dispatch' && 'macos-26' || 'macos-15-intel' }}", ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -24,8 +25,8 @@ jobs:
       - name: Check architecture and version
         run: |
           node -p 'process.platform+" "+process.arch'
-          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
-            test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+          if [[ "$GITHUB_EVENT_NAME" = push ]]; then
+            test "$GITHUB_REF_NAME" = "release/desktop-$(node -p 'require("./package.json").version')"
           fi
       - name: Install Linux desktop test dependencies
         if: runner.os == 'Linux'
@@ -61,17 +62,31 @@ jobs:
           compression-level: 0
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: package
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Require a successful version-branch build of the exact tagged commit
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/desktop-release.yml/runs" \
+            -f event=push -f branch="release/desktop-$version" -f status=success -f head_sha="$GITHUB_SHA" \
+            --jq '.workflow_runs[0].id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "id=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.candidate.outputs.id }}
           pattern: installers-*
           path: installers
           merge-multiple: true
