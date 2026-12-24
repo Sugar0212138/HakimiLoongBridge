@@ -6,6 +6,8 @@ HakimiLoongBridge（哈基米 × 龙）把 Antigravity（AGY）、Gemini 网页�
 
 ## 快速开始
 
+**macOS Apple Silicon 和 Linux x86_64** 可从 [GitHub Releases](https://github.com/Sugar0212138/HakimiLoongBridge/releases) 下载桌面安装包。先阅读[安装、签名和外部工具说明](docs/desktop-release.md)。后端 Node 运行时已内置，Codex、AGY 和浏览器需按使用方式另行安装。
+
 在 Windows 上安装 Node.js 20 或更高版本，打开仓库根目录下的 PowerShell。首次运行先安装依赖。启动桌面端时会自动构建界面。
 
 ```powershell

@@ -35,13 +35,18 @@ import { createNgrokTunnel } from "./ngrok-tunnel.mjs";
 import { createWebMcpLauncher } from "./web-mcp-launcher.mjs";
 import { resourceModes, summaryInterval } from "../shared/runtime-policy.mjs";
 import { desktopMemory } from "./runtime-resources.mjs";
+import { configurePackage } from "./packaged.mjs";
+import { installChromeHost } from "./gemini-unix.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const monitorHtmlPath = path.join(repoRoot, "dist", "monitor.html");
 const preloadPath = path.join(__dirname, "preload.cjs");
 const workerScriptPath = path.join(__dirname, "backend-worker.mjs");
-const dataDir = resolveDesktopDataDir({ argv: process.argv.slice(2), env: process.env, repoRoot });
+const packaged = app.isPackaged && ["darwin","linux"].includes(process.platform);
+if (packaged) configurePackage(process.resourcesPath);
+const dataOptions = {env:process.env,repoRoot:packaged ? undefined : repoRoot};
+const dataDir = resolveDesktopDataDir({...dataOptions,argv:process.argv.slice(packaged ? 1 : 2)});
 
 const ngrokTunnel = createNgrokTunnel();
 const webMcpLauncher = createWebMcpLauncher({ repoRoot, dataDir });
@@ -309,6 +314,18 @@ function hideToTray() {
   scheduleSummaryPoll();
 }
 
+async function setupGemini() {
+  const {response}=await dialog.showMessageBox(win,{
+    type:"question",title:"连接 Gemini 网页",message:"为当前用户安装或更新 Chrome 本机连接？",
+    detail:"只允许 ACBridge Gemini 扩展。安装后请在 chrome://extensions 开启开发者模式，点「加载已解压的扩展程序」，选择打开的目录。",
+    buttons:["安装并打开扩展目录","取消"],defaultId:1,cancelId:1,
+  });
+  if (response!==0) return;
+  const folder=await installChromeHost({node:resolveNodeExecutable(),repoRoot});
+  const error=await shell.openPath(folder);
+  if(error) throw Error(error);
+}
+
 function updateTrayMenu() {
   if (!tray || tray.isDestroyed()) return;
   const st = stateStore.get();
@@ -332,6 +349,8 @@ function updateTrayMenu() {
       checked: Boolean(st?.alwaysOnTop),
       click: (item) => setAlwaysOnTop(item.checked),
     },
+    ...(packaged?[{label:"安装或更新 Gemini 网页连接",click:()=>void setupGemini()
+      .catch(error=>dialog.showErrorBox("Gemini 网页连接",error.message))}]:[]),
     { type: "separator" },
     {
       label: drafts > 0 ? `查看待审工单 (${drafts})` : "打开工单面板",
@@ -677,9 +696,10 @@ function createTray() {
   updateTrayMenu();
 }
 
+app.on("activate", () => { if (win && !win.isDestroyed()) showAndFocusWindow(); });
 app.on("second-instance", (_event, argv, _cwd, additionalData) => {
   showAndFocusWindow();
-  const otherDir = additionalData?.dataDir || resolveDesktopDataDir({ argv, env: process.env, repoRoot });
+  const otherDir = additionalData?.dataDir || resolveDesktopDataDir({...dataOptions, argv});
   if (otherDir && path.resolve(otherDir) !== path.resolve(dataDir)) {
     dialog.showMessageBox(win, {
       type: "info",

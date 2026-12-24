@@ -204,6 +204,6 @@ test("desktop backend-worker serves snapshot with usageSummary, desktop_summary,
     );
   } finally {
     await runtime.handleMessage({ kind: "shutdown", abortLocal: true });
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   }
 });

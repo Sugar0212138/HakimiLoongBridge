@@ -1,0 +1,35 @@
+# Apple Silicon 和 Linux 桌面安装包与发布核对
+
+## 1. 修改动机
+
+用户希望从 GitHub 下载可独立打开的本地桌面程序，使用原有项目管理、主控和工单流程。
+
+## 2. 原有问题
+
+仓库只提供运行源码和 Windows 快捷方式。移到只读安装位置后，默认数据路径不可写，重命名的 Electron 还可能被当成后端 Node。
+
+## 3. 根因定位
+
+跟踪 main、window-state 与 desktop-security，确认资源解析基于仓库目录，数据会选取同级目录，worker 需要能加载 SQLite 的真实 Node。核对现有发布标签和工作流，未发现现成安装包流程。
+
+## 4. 方案与取舍
+
+按[独立桌面运行时决策](../../adr/2026-12-24-desktop-distribution.md)选原生构建并内置 Node。保留源码方式，安装版单独设置数据与命令路径。用独立桌面配置从安装文件试运行后再发版。
+
+## 5. 核心模块
+
+`src/desktop/main.mjs`、`packaged.mjs` 设置运行时和窗口恢复。`scripts/package-desktop.sh` 与 `scripts/smoke-desktop.mjs` 创建和试启动安装包。`.github/workflows/desktop-release.yml` 做预检和标签发布。统一版本号，README 和[安装说明](../../desktop-release.md)标明支持范围。Chrome 通道见[单独记录](2026-12-24-gemini-unix.md)。
+
+## 6. 验证与实际结果
+
+本地 UI 构建成功。Windows 专项在 desktop.test.mjs 退出清理目录时出现 EPERM，改为异步有限重试，保留原断言。Ubuntu 24.04 的 WSL 环境下打包及需求探索专项 10/10。首次提交用于两平台构建预检，产物验收和发布状态以对应 Actions 运行结果为准。
+
+## 7. 限制与风险
+
+仅针对 macOS arm64 与 Linux x86_64。ad hoc 签名不能代替 Apple 开发者签名和公证。Linux 软件依赖、AppImage 挂载及不同桌面托盘行为需要实机复核。真实模型、用户项目和账户不参与自动验收。
+
+## 8. Git 提交与可复现实验
+
+初稿时未提交，基线 `2e13f252816b2e6e6da37e46cd2ad1f98ec44adf`。记录与实现一同提交，可按本路径 `git log --follow` 查找。
+
+在原生环境按工作流安装 Node 24.14.1 与系统库，执行 `npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always`、`npm run build:ui` 与 `node --test tests/backend/desktop-package.test.mjs tests/backend/requirement-exploration.test.mjs`。通过 Actions 手动预检构建，再用对应版本标签发布。核对 DMG、deb、AppImage 和 SHA256SUMS。

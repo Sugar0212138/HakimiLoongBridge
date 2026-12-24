@@ -10,6 +10,7 @@ import { geminiHandoffPrompt, isGeminiToolPrompt } from "../shared/gemini-prompt
 import { ProjectRelay } from "../backend/project-relay.mjs";
 import { openGeminiDB } from "./gemini-db.mjs";
 import { frame, onFrames } from "./gemini-wire.mjs";
+import { openGeminiSocket } from "./gemini-unix.mjs";
 
 const nativeExe = fileURLToPath(new URL("../../dist/gemini-native/GeminiPipe.exe", import.meta.url));
 const active = t => t && !["closed", "completed", "rejected", "interrupted"].includes(t.status);
@@ -99,6 +100,22 @@ export class GeminiChannel {
         if ((t.relayQuery || t.webReview) && !active(t)) await this.finishRelay(t);
       }
       if (process.platform === "win32") this.listen();
+      else if (this.env.ACBRIDGE_UNIX_CHANNEL==="1") {
+        this.unixServer=await openGeminiSocket(socket=>{
+          if (this.stopped || this.child) return socket.destroy();
+          const child={stdin:socket,stdout:socket,kill:()=>socket.destroy()};
+          this.child=child;
+          socket.once("close",()=>{
+            if(this.child!==child || this.stopped) return;
+            this.child=null;
+            this.peer=null;
+            void this.enqueue(()=>{if(!this.stopped) return this.disconnected();});
+          });
+          onFrames(socket,m=>{void this.enqueue(()=>this.receive(child,m)).catch(child.kill);},child.kill);
+        });
+        if (this.stopped) this.unixServer.close();
+        this.nativeStatus="waiting";
+      }
     }).catch(err => { this.error = err.message; this.notify(this.state()); });
   }
   quotaScope() {
@@ -1324,6 +1341,7 @@ export class GeminiChannel {
     clearTimeout(this.pendingQuota?.timer);
     this.finishAttend("Gemini 通道已关闭");
     this.child?.kill();
+    this.unixServer?.close();
     this.db?.close();
   }
 }

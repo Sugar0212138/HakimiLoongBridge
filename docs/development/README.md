@@ -57,6 +57,10 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-24　[Apple Silicon 和 Linux 桌面安装包与发布核对](records/2026-12-24-desktop-packages.md)
+
+- 2026-12-24　[macOS 和 Linux 的 Gemini 本机连接](records/2026-12-24-gemini-unix.md)
+
 - 2026-12-24　[从模糊想法比较小样、确认和恢复目标](records/2026-12-24-requirement-exploration.md)
 
 - 2026-12-24　[从任务上下文准备和撤回 Codex 工单](records/2026-12-24-task-order-draft.md)
@@ -165,6 +169,8 @@ npm.cmd run records:check -- --staged
 - 2026-12-04　[初版协作协议、执行器和侧栏](records/2026-12-04-bridge-foundation.md)
 
 ## 架构决策
+
+- 2026-12-24　[独立桌面运行时与原生构建](../adr/2026-12-24-desktop-distribution.md)
 
 - 2026-12-24　[将需求探索、任务确认与执行分开](../adr/2026-12-24-requirement-exploration.md)
 
