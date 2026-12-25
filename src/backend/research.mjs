@@ -26,13 +26,13 @@ const measurement=z.object({
   measured_device:label.optional(),samples:z.array(z.number().finite().positive()).max(1000).optional()
 }).strict();
 
-function statistics(values) {
+export function statistics(values) {
   const sorted=values.slice().sort((a,b)=>a-b),i=sorted.length>>1;
   const median=sorted.length%2 ? sorted[i]:sorted[i-1]/2+sorted[i]/2;
   return {median,variation:(sorted.at(-1)-sorted[0])/median,min:sorted[0],max:sorted.at(-1)};
 }
 
-function decide(trial,base,plan) {
+export function decide(trial,base,plan) {
   if (trial.max_error>plan.tolerance) return "inaccurate";
   if (trial.variation>plan.maxVariation) return "unstable";
   if (!base) return "baseline";

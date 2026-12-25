@@ -4,7 +4,9 @@
 
 **首期进展**　C0–C3 已落地并使用隔离数据验证。[操作步骤](user-manual.md#只接手其中一项任务)和[实现决策](adr/2026-12-16-task-context.md)说明接手入口、授权和确认边界。真实登录窗口、模型用量和 GPU 未测。没有迁移用户资料或启动外部任务。
 
-首期采用单独的任务面板，用户选定记录，预览后手动确认。沿用已有入口完成实际交付。终态与证据在用户读取任务时按原始回执更新。记录按次确认，尚不扣除重复条目。[隔离基线](development/records/2026-12-16-context-baseline.md)中首次接手节省有限，尚无真实补读量，暂缓 C4。C5、C6 仍为提案。
+首期采用单独的任务面板，用户选定记录，预览后手动确认。沿用已有入口完成实际交付。终态与证据在用户读取任务时按原始回执更新。[首期隔离基线](development/records/2026-12-16-context-baseline.md)中首次接手节省有限，当时暂缓 C4。
+
+**2026-12-25 进展**　[实施计划与验收](context-delivery-plan.md)补充了多轮重复对照和内存约束。C4 在已确认连续的原会话按次选择，C5、C6 仅在本机复核。已支持按任务阶段明确调整 Skill 排序。以下按时间保留各阶段决策。真实模型补读量、GPU 及跨设备实测仍待验证。
 
 **2026-12-17 补充**　新增项目 Skill 注册表和按本轮问题推荐资料的入口。[使用步骤](user-manual.md#为本轮推荐-skill-和资料)与[路由决策](adr/2026-12-17-context-routing.md)说明选择、依赖和授权范围。推荐结果由用户预览后确认，未启动跨轮增量同步或自动实验裁决。
 
@@ -49,9 +51,9 @@
 | 已实现 | C3.6 项目 Skill 注册表 | `harness-skills.mjs`、`harness-admin.mjs`、`src/ui/harness.ts` | 统一管理触发规则、依赖、内容版本、正文字节数及项目启用项 |
 | 已实现 | C3.7 本轮上下文路由 | `context-router.mjs`、`project-memory.mjs`、`task-context.mjs`、`src/ui/task-context.ts` | 本地查询当前问题，选择有效记录和获准指导，发送前再核验 |
 | 已实现 | C3.8 正文感知 Skill 路由 | `skill-documents.mjs`、`skill-index.mjs`、`harness-skills.mjs`、`scripts/benchmark-skill-routing.mjs` | 发现外部文档，按哈希增量维护 FTS5 章节，比较三种召回方式，按项目许可和本轮选择交付 |
-| P1 | C4 按条目增量同步，依赖 C3 | `task-context.mjs`、`gemini-db.mjs`、`gemini-channel.mjs`、Codex 执行适配层 | 同一会话只补变化与新命中的条目。断线、上下文压缩和授权变化时能安全恢复。若首版重复量很低则暂缓 |
-| P1 | C5 有条件的失败复用，依赖 C3 | `project-memory.mjs`、`harness-evidence.mjs`、`harness-checks.mjs` | 用历史失败解释当前风险。相同条件可回查，条件有变化则列出差异。缺少依据时标为待核验，保留主动复现实验的入口 |
-| P2 | C6 RaySimGPU 联合验收，依赖 C5 | 项目检查配置、`harness-evaluation.mjs`、`literature-evidence.mjs` | 对每项结论分别展示正确性、性能和文献依据。能从结论查到输入、代码、检查和原始结果。先在一个项目验证，再考虑通用化 |
+| P1 | [C4 增量接手](development/records/2026-12-25-context-delta.md)，依赖 C3 | `task-context.mjs`、`gemini-db.mjs`、`gemini-channel.mjs` | 同一 AGY 或 Gemini 对话可省略未变记录。用户确认未压缩，连续性存疑恢复完整。Codex 单次执行和工单仍使用完整组装 |
+| P1 | [C5 有条件的失败复用](development/records/2026-12-25-failure-recheck.md)，依赖 C3 | `project-memory.mjs`、`harness-evidence.mjs`、`harness-checks.mjs` | 复查原回执、工作区和检查条件。历史失败只提示风险，复现实验仍须单独批准 |
+| P2 | [C6 RaySimGPU 联合复核](development/records/2026-12-25-ray-review.md)，依赖 C5 | `project-memory.mjs`、`research.mjs`、`ray-review.mjs` | 分别核对数学条件、数值、计时和文献版本。已用合成数据演练，实际 GPU 待验 |
 
 C1、C2 可分别开发。C5 可以早于 C4，优先用科研案例验证价值。暂缓自动遍历所有本地聊天、后台模型总结、向量服务及完整论文编辑器。
 

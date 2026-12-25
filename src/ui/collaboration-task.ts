@@ -1,6 +1,7 @@
 import {element,field,row,entry,editor,hint,pane,select,tag,box,copyText,kinds,sources,statuses,participates,postLabel,
   outcomes,when,labelOf,textRequired,unanswered,type TaskUI,type Card,type Post} from "./board-view.js";
 
+import {boardCode} from "./board-code.js";
 type Preview={ticket:string;prompt:string};
 type Target="codex"|"agy"|"work";
 export type TaskDraft={
@@ -19,6 +20,7 @@ export function taskDetail(ui:TaskUI,c:Card,d:TaskDraft) {
   const top=row(action("‹ 看板",ui.back),tag(statuses[c.status],c.status),hint(labelOf(b,c.assignee)));
   const description=pane("",top,element("h2",c.title));
   if(c.criteria) description.append(element("p",c.criteria,"cb-body"));
+  description.append(boardCode(ui,c));
   for(const person of c.contributors) {
     description.append(row(element("strong",labelOf(b,person.member)),element("span",person.scope,"cb-body")));
   }

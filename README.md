@@ -16,6 +16,7 @@ npm.cmd run desktop
 ```
 
 - **整理任务**　从 Studio 左侧的「协作看板」或 Classic 顶栏的「看板」进入。单人单机使用无需开启网络服务。
+- **并行开发**　在看板中选项目，进入「并行开发」。让两路 Codex 分工、竞争或接力，查看独立验收和逐文件差异，确认后才写入原目录。见[配置和操作示例](docs/parallel-development.md)。
 - **拟定目标**　在本机配置并登录对应的 CLI 后，在 AGY 或 Codex 输入区点「拟目标」，写下方向和资源限制。核对草稿后再手动发送。详见[拟定 Goal](docs/user-manual.md#先拟定-goal再决定要不要开始)。
 - **查看帮助**　按 `F1` 打开离线帮助。安装 Antigravity 插件的步骤见[第 2 节](#2-安装升级与卸载)。
 
@@ -258,7 +259,7 @@ node scripts/bridge-service.mjs revoke-token --all --data-dir D:\agy-codex-bridg
 - **网页派单去重**　Bridge 为每轮网页消息保留一个 `request_id`，为该轮的 Codex 执行另发一个 `dispatch_key`。同项目、同键、同参数的授权重试返回原 `job_id`。改动任务内容或给当前轮换键会被拒绝。旧客户端仍可按调用者、项目和 `request_id` 重试。
 - **默认安全边界**　远端 MCP 提供 `submit_task`、`get_task_status`、`get_task_result` 三个只读工具，支持 Bearer Token 及 OAuth 2.1 PKCE + RFC 7591 DCR。服务检查登记项目、调用者及 CLI 参数。AGY 可通过 `codex_status(job_id)` 查询回执，接管仍需本地确认。
 - **按项目启用**　从「任务与授权」设置本轮或项目长任务、允许检索的目录、预算与共享记忆。扩展工具不随 Web MCP 启动自动开启。`propose_change` 只能申请，本机逐单批准后才会在原工作区执行。查阅[操作与验收指南](docs/agent-harness.md)了解范围检查的限制及回退方式。
-- **文献证据包**　在 Gemini 网页主控的 Bridge 输入框写 `/paper 论文.pdf#page=3,4` 并换行输入问题。页码可省略。Bridge 按 SHA-256 缓存原文件、逐页文本和按需生成的页图。PDF 阅读器需要可导入 `pypdfium2` 和 `PIL` 的 Python，可通过 `BRIDGE_PDF_PYTHON` 指定解释器。手动全文对照、补读和计量步骤见 [TiamiTwin 单篇对照](docs/tiamitwin-evidence-pilot.md)。
+- **文献证据包**　在 Gemini 网页主控的 Bridge 输入框写 `/paper 论文.pdf#page=3,4` 并换行输入问题。页码可省略。Bridge 按 SHA-256 缓存原文件、逐页文本和按需生成的页图。源码版运行 `npm run check:pdf` 离线检查，需要时运行 `npm run setup:pdf` 安装当前用户专用的阅读器。可通过 `BRIDGE_PDF_PYTHON` 指定已有 Python。详见[阅读器配置](docs/desktop-release.md#可选-pdf-阅读器)和 [TiamiTwin 单篇对照](docs/tiamitwin-evidence-pilot.md)。
 - **外部 HTTPS 入口**：默认关闭，仅监听 `127.0.0.1`；如需接入 Gemini 网页「Connected Apps → Custom apps」，须由用户在明确知情后另行配置受控 HTTPS 反向代理/隧道，并传入 `--public-base-url https://<your-domain>`。
 
 Windows 桌面版可在 Gemini 网页主控下直接发送消息并回读绑定对话的回答。首次使用请先安装当前用户的 Chrome Native Messaging host 和扩展。[安装、绑定与真实窗口验收](docs/gemini-web-control.md)

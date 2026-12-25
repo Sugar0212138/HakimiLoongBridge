@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { LIMITS, TERMINAL_THREAD_ID, normalizeTokenUsage, reportedInputTokens } from "../shared/schemas.mjs";
-import { childEnvironment, launch, killTree } from "./capabilities.mjs";
+import { childEnvironment, launch, killTree, ownsProcessGroup } from "./capabilities.mjs";
 import { ownerExited, safeId } from "./storage.mjs";
 
 /**
@@ -82,7 +82,7 @@ export function buildCodexExecArgs(
   job,
   cap,
   outFile,
-  { platform = process.platform, env = process.env, mcpServers = {}, modelAliases = DEFAULT_MODEL_ALIASES } = {}
+  { platform = process.platform, env = process.env, mcpServers = {}, modelAliases = DEFAULT_MODEL_ALIASES, isolatedCopy = false } = {}
 ) {
   const resumeId = validateResumeSessionId(job.threadId || job.codexSessionId || job.resumeSessionId);
   const sub = resumeId ? "exec resume" : "exec";
@@ -113,6 +113,14 @@ export function buildCodexExecArgs(
   if (platform === "win32") {
     args.push("-c", "windows.sandbox=" + JSON.stringify(windowsSandbox(env)));
   }
+  if (isolatedCopy) {
+    if (resumeId || !has("--ignore-user-config") || !has("--ephemeral") || !has("--skip-git-repo-check"))
+      throw Error("此版本的 Codex 不支持隔离运行");
+    args.push("--ignore-user-config","--ephemeral",
+      "-c","sandbox_workspace_write.exclude_slash_tmp=true",
+      "-c","sandbox_workspace_write.exclude_tmpdir_env_var=true",
+      "-c","sandbox_workspace_write.network_access=false");
+  }
   if (has("--skip-git-repo-check")) args.push("--skip-git-repo-check");
   if (resolvedModel) args.push("--model", resolvedModel);
   if (job.developerInstructions) {
@@ -138,7 +146,7 @@ export function buildCodexExecArgs(
 }
 
 /**
- * Verify that a child process (and on Windows its entire process tree) has actually exited.
+ * Verify that a child process and any dedicated POSIX group have exited.
  * Never falsely claims success if the process still responds to liveness checks.
  */
 export async function killProcessTreeVerified(
@@ -147,10 +155,19 @@ export async function killProcessTreeVerified(
 ) {
   if (!child) return { confirmedStopped: true, pid: undefined, exitCode: null, signalCode: null };
   const pid = child.pid;
-  const alreadyGone = () =>
+  // Only signal groups created here. In particular never target a shared
+  // terminal group, a restored PID or an injected launcher by assumption.
+  const group = platform!=="win32" && ownsProcessGroup(child);
+  const alreadyGone = () => {
+    if(group) {
+      try {process.kill(-pid,0);return false;}
+      catch(e) {return e.code==="ESRCH";}
+    }
+    return (
     (child.exitCode !== null && child.exitCode !== undefined) ||
     (child.signalCode !== null && child.signalCode !== undefined) ||
-    (Number.isSafeInteger(pid) && pid > 0 && isExited(pid));
+    (Number.isSafeInteger(pid) && pid > 0 && isExited(pid)));
+  };
 
   if (!pid || alreadyGone()) {
     return { confirmedStopped: true, pid, exitCode: child.exitCode ?? null, signalCode: child.signalCode ?? null };
@@ -192,7 +209,8 @@ export async function killProcessTreeVerified(
     });
   } else {
     try {
-      child.kill("SIGKILL");
+      if(group) process.kill(-pid,"SIGKILL");
+      else child.kill("SIGKILL");
     } catch (err) {
       killError = err.message;
     }
@@ -276,6 +294,7 @@ export async function runCodexExec(job, prompt, ctx) {
       cwd: job.executionCwd || job.cwd,
       env: ctx.env,
       caller: ctx.caller || "antigravity",
+      ownGroup:true,
     });
   } catch (error) {
     clearTimeout(timeoutTimer);
@@ -328,6 +347,9 @@ export async function runCodexExec(job, prompt, ctx) {
   });
 
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  // readline starts consuming stdout immediately. Subscribe before onSpawn
+  // awaits the ownership lock, or a fast CLI can lose its thread.started.
+  const events = lines[Symbol.asyncIterator]();
   // A live process can retain either pipe indefinitely after an unconfirmed
   // interrupt. Stop waiting on IO and report that the lock must be retained.
   const interrupted = new Promise(resolve => {
@@ -351,7 +373,7 @@ export async function runCodexExec(job, prompt, ctx) {
     // take the normal verified-cancellation path, with all listeners installed.
     await ctx.onSpawn?.(child.pid, child);
     if (!internalAbort.signal.aborted) child.stdin.end(prompt);
-    for await (const line of lines) {
+    for await (const line of events) {
       if (internalAbort.signal.aborted) break;
       if (!line.trim()) continue;
       await writeLogLine(line);
@@ -502,6 +524,8 @@ export async function runCodexExec(job, prompt, ctx) {
     clearTimeout(timeoutTimer);
     externalSignal?.removeEventListener?.("abort", onExternalAbort);
     lines.close();
+    if (ctx.isolatedCopy && cancelConfirmed && (child.exitCode !== null || child.signalCode !== null))
+      await fs.unlink(outFile).catch(() => {});
     if (logHandle) await logHandle.close().catch(() => {});
     if (child.exitCode === null && child.signalCode === null) {
       const verify = await triggerKill();

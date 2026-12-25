@@ -1,0 +1,76 @@
+{
+  "scenario": "Windows to Ubuntu 24.04 WSL on one physical machine. Temporary local repositories. One fixed Git diff per run. No model.",
+  "scope": "Application JSON bytes exclude HTTP headers. Logs are empty on success. RSS snapshots cover the test listener process only.",
+  "samples": [
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 1146,
+      "durationMs": 43,
+      "recovery": {
+        "closedOnRetry": true,
+        "lateRunRejected": true,
+        "registeredJobRecovered": true
+      },
+      "runBytes": 9278,
+      "watchReplyBytes": 760,
+      "logBytes": 0,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 16094,
+      "serviceIdleRss": 104513536,
+      "serviceAfterDispatchRss": 106246144,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    },
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 1154,
+      "durationMs": 47,
+      "recovery": {
+        "closedOnRetry": true,
+        "lateRunRejected": true,
+        "registeredJobRecovered": true
+      },
+      "runBytes": 9278,
+      "watchReplyBytes": 760,
+      "logBytes": 0,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 16094,
+      "serviceIdleRss": 104992768,
+      "serviceAfterDispatchRss": 106434560,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    }
+  ]
+}

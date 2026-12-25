@@ -6,7 +6,7 @@ import { checkDefinition, classifyFailure, diffExcerpt, recoveryAdvice, runCheck
 import { reserveOperation, startOperation, settleOperation, updateStep } from "./harness-budget.mjs";
 import { WorkOrderStore } from "./work-orders.mjs";
 import { assertActiveController } from "./controller-gate.mjs";
-import { recordFailure } from "./project-memory.mjs";
+import { recordFailure,searchMemory } from "./project-memory.mjs";
 import { redactText } from "./redactor.mjs";
 
 import { measureQuality, reworkScope } from "./harness-quality.mjs";
@@ -97,6 +97,56 @@ export async function isCurrentEvidence(ctx,job,order,row) {
   if (!row?.version || (await readJSON(receiptFile(ctx,job),null))?.id !== row.evidence_id) return false;
   if (!await sameDefinitions(ctx,order)) return false;
   return (await workspaceVersion(ctx)).version === row.version;
+}
+
+// Read-only, on demand. A memory entry is an index into the original
+// verification, never the source of a new verification decision.
+export async function reviewFailure(ctx,id,expected) {
+  if(!ctx.local || !ctx.policy.enabled) throw denied();
+  const [note]=await searchMemory(ctx,{id,kind:"failure",local:true});
+  if(!note || note.revision!==expected) throw Error("失败记录已变化，请刷新");
+  const unknown=reason=>({status:"unknown",differences:[reason],next:recoveryAdvice.unknown});
+  const match=/^([\w-]+) \/ (check-[a-f0-9]{32})$/.exec(note.source);
+  if(!match || id!=="failure-"+digest(match.slice(1)).slice(0,32)) return unknown("缺少自动记录的检查来源");
+  const [,jobId,evidence]=match;
+  const stored=(await ctx.service.store.jobs()).find(j=>j.jobId===jobId);
+  if(!stored?.changeRequest?.callerId) return unknown("找不到原作业");
+  let job,order,row,latest;
+  try {
+    ({job,order}=await resolveChange({...ctx,principal:{id:stored.changeRequest.callerId}},jobId));
+    row=await loadEvidence(ctx,job,evidence);
+    latest=await readJSON(receiptFile(ctx,job),null);
+  } catch {return unknown("原工单或回执无法核实");}
+  const req=order.changeRequest;
+  if(!latest?.id || row?.status!=="failed" || !row.version || note.version!==row.version ||
+     row.registration_id!==digest(ctx.folder) || req.registration!==row.registration_id ||
+     !req.definitions || !Array.isArray(req.checkIds) || !Array.isArray(row.checks) ||
+     row.checks.some(c=>!c?.id)) return unknown("原检查版本、登记或定义缺失");
+  const changes=[];
+  if(latest.id!==evidence) changes.push("已有更新的检查回执");
+  if(note.validity==="stale") changes.push("关联文件版本变化或已不可读");
+  if(req.revision!==ctx.revision) changes.push("项目授权或检查配置变化");
+  const failed=row.checks.filter(c=>c.status==="failed").map(c=>c.id);
+  if(!failed.length || failed.some(k=>!req.checkIds.includes(k) || !req.definitions[k]))
+    return unknown("没有可核实的失败检查项，请核对原审批和评审意见");
+  let unavailable=false;
+  for(const k of req.checkIds) {
+    const check=ctx.policy.checks.find(c=>c.id===k);
+    if(!check) {changes.push("检查已停用 "+k);continue;}
+    try {
+      if(await checkDefinition(ctx,check)!==req.definitions[k]) changes.push("检查程序、参数或输入变化 "+k);
+    } catch {changes.push("无法核实检查环境 "+k);unavailable=true;}
+  }
+  let current;
+  try {current=(await workspaceVersion(ctx)).version;}
+  catch {return unknown("工作区版本无法核对");}
+  await ctx.recheck();
+  if((await readJSON(receiptFile(ctx,job),null))?.id!==latest.id) return unknown("复核时原检查已更新");
+  if(current!==row.version) changes.push("工作区内容已变化");
+  const status=unavailable?"unknown":changes.length?"changed":"same";
+  return {status,job:jobId,round:row.round,evidence,version:row.version,current,checks:failed,
+    category:row.category,differences:changes,next:status==="same"?recoveryAdvice[row.category]||recoveryAdvice.unknown:
+      "先核对差异，按当前版本重新申请相关检查。勿沿用旧结论。"};
 }
 function stepInfo(order) {
   const req = order.changeRequest;

@@ -27,6 +27,8 @@ const desktopAction=z.discriminatedUnion("op",[
   z.object({op:z.literal("preview"),...bound,card:roomId,selected:z.array(roomId).max(8),
     target:z.enum(["codex","agy","work"]),question:z.string().trim().max(1000)}).strict(),
   z.object({op:z.literal("draft"),...bound,ticket:roomId}).strict(),
+  z.object({op:z.literal("code"),...bound,card:roomId,action:z.record(z.unknown())}).strict(),
+  z.object({op:z.literal("objective"),...registration,action:z.record(z.unknown())}).strict(),
 ]);
 
 const runtimes=new WeakMap();
@@ -124,6 +126,14 @@ export async function collaborationAction(service,id,input,workOrders) {
   const ctx=await scope(service,id);
   if(a.op==="list") return index(ctx,await readIndex(ctx));
   if(ctx.registration!==a.registration) throw Error("项目登记已变化，请重新打开协作看板。");
+  if(a.op==="objective") {
+    const {objectiveAction}=await import("./objectives.mjs");
+    return objectiveAction(ctx,a.action,async(source,ref,action)=>{
+      const current=await scope(service,source);
+      return collaborationAction(service,source,{op:"code",registration:current.registration,
+        binding:ref.binding,card:ref.card,action},workOrders);
+    });
+  }
   const privacy={projectRoot:ctx.cwd,extraSecrets:service.getSecrets?.() || []};
   if(["create","join","disconnect","start","stop"].includes(a.op)) {
     return withLock(ctx.file,async()=>{
@@ -157,6 +167,10 @@ export async function collaborationAction(service,id,input,workOrders) {
     });
   }
   const link=linkFor(await readIndex(ctx),a.binding);
+  if(a.op==="code") {
+    const {desktopCode}=await import("./board-code.mjs");
+    return desktopCode(ctx,link,a.card,a.action,()=>guard(ctx,link));
+  }
   if(a.op==="preview") return preview(ctx,link,a);
   if(a.op==="draft") {
     const packet=await consume(ctx,a.ticket,"work",link.id);

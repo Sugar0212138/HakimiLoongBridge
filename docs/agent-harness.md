@@ -149,6 +149,8 @@ npm.cmd run harness -- configure --project $id --file $policyFile --data-dir $st
 
 ### 角色协作与隔离候选
 
+桌面端的[并行开发](parallel-development.md)可单独启用本机 Codex 执行，复用下述角色队列、授权文件副本和预算。它使用桌面选定的 Codex 模型，无需为此安装自定义适配器。已有团队的 CPU、内存、并行和调用上限仍限制调度。下文描述通用角色适配器的设置。
+
 本机策略可添加 `team`，未配置时沿用单模型流程。下例路径与摘要需替换成本机已审核的独立 Node 适配器。用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 得到摘要并转小写。为授权的每个角色指定可用模型。角色可选 planning、exploration、architecture、development、testing、review、research、experiment 和 acceptance。验收角色只提出建议，仍由人决定。
 
 ```json
@@ -284,6 +286,12 @@ npm.cmd run harness -- configure --project $id --file $policyFile --data-dir $st
 入口必须在授权可读范围。测试从入口得到返回值后、断言之前调用 `t.diagnostic("bridge-entry src/picker.mjs#refresh")`。用例名须唯一。自定义 marker 程序另打印完整的 `bridge-entry src/picker.mjs#refresh` 行，不指定断言失败。测试程序及映射由本机审核，Bridge 无法独立证明这些声明的语义。辅助测试仍须通过，缺少已登记入口的条件还需人工复核。旧工单沿用原批准内容。
 
 仅对需要修复前对照的 Node 检查指定 `expectedFailure`。先在旧版本运行同一用例，使用单行自定义断言消息，例如 `assert.ok(visible, "stale open model selector")`。再按下方步骤申请返工。在同一修订、相同输入、原失败版本上修复后，`before` 指回旧任务、轮次和证据。检查首次就通过、失败用例不匹配、只输出成功标志都不能构成这组对照。移除入口配置后新申请回到人工复核，策略变化会使未结申请需要重新核对。
+
+### RaySimGPU 独立复核
+
+在 `optimize` 计划的 `conditions.path_set` 中保存该批已枚举路径的 SHA-256 摘要（64 位小写十六进制）。固定路径表示、顺序和编码。测量程序应以实际路径计算并核对摘要，数值与计时两个阶段均在返回的 `conditions` 中包含它。旧计划仍可执行，缺少摘要时联合复核不采纳提速结论。Bridge 可检查登记与回执是否一致，无法证明测量程序确实枚举了全部路径。
+
+在「记忆与实验」确认原基线与候选记录后按[操作说明](user-manual.md#核对旧失败和科研结论)复算。使用原计划登记的误差容差、波动和改善阈值。功率上界另算。检查文献时只验证本项目原证据包记录和获准 PDF 的版本，不自动读取新页面或启动新实验。
 
 ## 4. 申请、验收和返工
 

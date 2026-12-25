@@ -121,6 +121,10 @@ export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=
     };
     window.codexBridgeDesktop={
       platform:"desktop",onSummaryChange(){},onWindowStateChange(){},onNavigateTab(){},
+      ...(snapshot.settings.activeController==="gemini" && {
+        onGeminiWeb(cb){window.geminiUpdate=cb;},
+        geminiWeb:(action,payload)=>window.codexBridgeDesktop.invokeTool("fixture_gemini",{action,payload}),
+      }),
       getWindowState:async()=>({visible:true,collapsed:false}),
       pickDirectory:async()=>({path:pickPath,canceled:!pickPath}),
       invokeTool:async(name,args)=>{

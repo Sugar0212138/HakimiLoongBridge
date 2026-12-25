@@ -33,7 +33,7 @@ fetch "https://github.com/electron/electron/releases/download/v$electron/electro
 payload="$work/payload"
 mkdir -p "$payload/app/dist" "$payload/bin"
 git archive HEAD src/desktop src/backend src/shared skills rules chrome/gemini \
-  scripts/bridge-service.mjs scripts/watch-terminal.mjs scripts/wait-job.mjs \
+  scripts/bridge-service.mjs scripts/watch-terminal.mjs scripts/wait-job.mjs scripts/setup-pdf.mjs \
   package.json package-lock.json plugin.json | tar -x -C "$payload/app"
 cp dist/monitor.html "$payload/app/dist/"
 npm ci --prefix "$payload/app" --no-audit --no-fund --omit=dev --ignore-scripts \

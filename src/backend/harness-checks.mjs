@@ -236,7 +236,9 @@ export async function runCheck(ctx, check, {signal,onSpawn,measurement,roleInput
       if (check.format === "node-test") {
         if (!/^node(?:\.exe)?$/i.test(path.basename(exe)) || args[0]!=="--test" || args.length<2 ||
             args.slice(1).some(p=>p.startsWith("-") || !check.inputs.includes(p))) throw Error("Node 检查只接受已登记的测试文件");
-        args.splice(0,1,"--permission","--allow-fs-read="+ctx.root,"--test","--test-isolation=none","--test-reporter=tap");
+        // Node 22 accepts only the experimental spelling. The check executable
+        // can differ from the desktop runtime, so use the shared spelling.
+        args.splice(0,1,"--permission","--allow-fs-read="+ctx.root,"--test","--experimental-test-isolation=none","--test-reporter=tap");
       }
       if (measurement && (!ctx.local || check!==ctx.policy.research?.runner)) throw Error("实验程序未授权");
       if(roleInput && (!ctx.local || !ctx.policy.team || exe!==process.execPath)) throw Error("角色执行器未授权");

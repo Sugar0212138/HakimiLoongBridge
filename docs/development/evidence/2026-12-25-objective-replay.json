@@ -1,0 +1,100 @@
+{
+  "scope": "Isolated synthetic fixtures. Each pair reuses the same source versions, questions and permissions. No model or real GPU. The research comparison ends at the paper preview.",
+  "measurement": "UTF-8 JSON at the desktop tool boundary. Input bytes count reads of selected fixture files only, after binding. Excludes ledger, cache, Git subprocess and transport overhead. Missing model usage is null.",
+  "windows": [
+    {
+      "purpose": "career",
+      "first": {
+        "requestBytes": 5379,
+        "responseBytes": 7289,
+        "excerptReads": 3,
+        "excerptBytes": 109,
+        "cacheHits": 0,
+        "reportedTokens": null,
+        "inputBytes": 109,
+        "paperPreviewBytes": 0
+      },
+      "repeat": {
+        "requestBytes": 5379,
+        "responseBytes": 7283,
+        "excerptReads": 0,
+        "excerptBytes": 0,
+        "cacheHits": 3,
+        "reportedTokens": null,
+        "inputBytes": 0,
+        "paperPreviewBytes": 0
+      }
+    },
+    {
+      "purpose": "research",
+      "first": {
+        "requestBytes": 5136,
+        "responseBytes": 6564,
+        "excerptReads": 2,
+        "excerptBytes": 80,
+        "cacheHits": 0,
+        "reportedTokens": null,
+        "inputBytes": 95,
+        "paperPreviewBytes": 15
+      },
+      "repeat": {
+        "requestBytes": 5136,
+        "responseBytes": 6560,
+        "excerptReads": 0,
+        "excerptBytes": 0,
+        "cacheHits": 2,
+        "reportedTokens": null,
+        "inputBytes": 15,
+        "paperPreviewBytes": 15
+      }
+    }
+  ],
+  "ubuntu2404Wsl": [
+    {
+      "purpose": "career",
+      "first": {
+        "requestBytes": 5379,
+        "responseBytes": 7289,
+        "excerptReads": 3,
+        "excerptBytes": 109,
+        "cacheHits": 0,
+        "reportedTokens": null,
+        "inputBytes": 109,
+        "paperPreviewBytes": 0
+      },
+      "repeat": {
+        "requestBytes": 5379,
+        "responseBytes": 7283,
+        "excerptReads": 0,
+        "excerptBytes": 0,
+        "cacheHits": 3,
+        "reportedTokens": null,
+        "inputBytes": 0,
+        "paperPreviewBytes": 0
+      }
+    },
+    {
+      "purpose": "research",
+      "first": {
+        "requestBytes": 5136,
+        "responseBytes": 6564,
+        "excerptReads": 2,
+        "excerptBytes": 80,
+        "cacheHits": 0,
+        "reportedTokens": null,
+        "inputBytes": 95,
+        "paperPreviewBytes": 15
+      },
+      "repeat": {
+        "requestBytes": 5136,
+        "responseBytes": 6560,
+        "excerptReads": 0,
+        "excerptBytes": 0,
+        "cacheHits": 2,
+        "reportedTokens": null,
+        "inputBytes": 15,
+        "paperPreviewBytes": 15
+      }
+    }
+  ]
+}

@@ -38,6 +38,7 @@ async function permission(ctx) {
   if (!epoch) throw unavailable();
   return digest([registration(ctx),ctx.revision,epoch]);
 }
+export {permission as workspacePermission};
 
 // Never pass the local memory entry, source text, paths, raw samples or review
 // notes to the recipient. Reconstruct the numerical summary on every use.

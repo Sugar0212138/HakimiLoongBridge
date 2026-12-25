@@ -382,6 +382,7 @@ export function createAppService(options) {
   }
 
   const appTools = [];
+  let parallel;
   const app = (name, fields, description, handler) => appTools.push({ name, fields, description, handler });
   app("app_get_snapshot", { ...scope, selected_job_id: optional, include_diff: z.boolean().optional(),
     refresh_quota: z.boolean().optional(), refresh_models: z.boolean().optional() }, "Read monitor state", snapshot);
@@ -398,11 +399,18 @@ export function createAppService(options) {
     model: z.string().max(80).optional(), reasoning_effort: EFFORT_SCHEMA.optional(),
   }).strict();
   app("app_project_relay", {project_id: str, notes: relayNotes.optional(), codex_sessions: z.boolean().optional(),
+    ...(options.desktop && {parallel:z.record(z.unknown()).optional()}),
     context:z.record(z.unknown()).optional(),
     collaboration:z.record(z.unknown()).optional(),
     management:z.record(z.unknown()).optional(),
     long_task_default:LongTaskPolicySchema.nullable().optional(),
     codex_target: webTarget.optional()}, "Read project jobs and maintain the project handoff card", async a => {
+    if (a.parallel) {
+      if(!options.desktop || Object.keys(a).length!==2) throw Error("并行开发仅限独立的本机桌面请求");
+      const {createParallel}=await import("./parallel.mjs");
+      parallel??=createParallel(localService(),engine,options.parallelOptions);
+      return parallel.invoke(a.project_id,a.parallel);
+    }
     if (a.collaboration) {
       if (!options.desktop) throw Error("协作看板仅限本机桌面管理");
       const {collaborationAction}=await import("./collaboration.mjs");
@@ -410,7 +418,7 @@ export function createAppService(options) {
     }
     if (a.context) {
       if (!options.desktop) throw Error("任务上下文仅限本机桌面管理");
-      const {contextAction,claimContext,settleContext}=await import("./task-context.mjs");
+      const {contextAction,claimContext,settleContext,agyContinuity}=await import("./task-context.mjs");
       const service=localService();
       if (a.context.op==="create_order") return claimContext(service,a.project_id,a.context.ticket,"order",undefined,undefined,workOrders);
       if (a.context.op!=="deliver") return contextAction(service,a.project_id,a.context,workOrders);
@@ -422,7 +430,7 @@ export function createAppService(options) {
         const thread=await overseer.send({thread_id:intent.session || undefined,cwd,title,prompt,relayReadOnly:true,
           proxy_url:config.proxyUrl,model:intent.session ? undefined : config.overseerModel || undefined,
           effort:intent.session ? undefined : config.overseerEffort || undefined});
-        await settleContext(service,a.project_id,intent,{session:thread.id});
+        await settleContext(service,a.project_id,intent,{session:thread.id,continuity:agyContinuity(overseer,thread,prompt)});
         return {target:"agy",thread:thread.id};
       }
       const job=await dispatchTask({title,prompt,cwd,sandbox:"read-only",worktree:false},true);
@@ -1372,6 +1380,7 @@ export function createAppService(options) {
   async function invokeAppTool(name, rawArgs = {}) {
     if (!APP_TOOL_NAMES.includes(name)) throw new Error("Unknown app tool: " + name);
     const tool = toolsByName.get(name);
+    if(name==="app_project_relay" && rawArgs?.parallel && !options.desktop) throw Error("并行开发仅限本机桌面");
     return tool.handler(z.object(tool.fields).parse(rawArgs));
   }
 
@@ -1381,5 +1390,6 @@ export function createAppService(options) {
     }
   }
 
-  return { appTools, invokeAppTool, registerAppTools, snapshot, getDesktopSummary, health, listScopedFriction, exportFrictionReport, overseer };
+  return { appTools, invokeAppTool, registerAppTools, snapshot, getDesktopSummary, health, listScopedFriction, exportFrictionReport, overseer,
+    parallelIds:()=>parallel?.ids() || [],closeParallel:abort=>parallel?.close(abort) };
 }

@@ -83,7 +83,8 @@ export const treeDir=(ctx,run,tree)=>path.join(ctx.folder,"candidates",run.key,t
 async function location(ctx,run,task,p) {
   const file=path.join(treeDir(ctx,run,task.tree),relativePath(p));
   const stat=await fs.lstat(file);
-  if (!stat.isFile() || stat.nlink!==1 || normalizeComparePath(await fs.realpath(file))!==normalizeComparePath(file)) throw denied();
+  if (!stat.isFile() || stat.nlink!==1 || (run.desktop && stat.size>192000) ||
+      normalizeComparePath(await fs.realpath(file))!==normalizeComparePath(file)) throw denied();
   return file;
 }
 
@@ -98,7 +99,7 @@ export async function roleInput(ctx,run,t) {
     files.push({path:p,text});
   }
   return {role:t.role,model:t.model,goal:t.goal,owner:t.owner,files,write:t.write,baseline:run.baseline,
-    previous:run.tasks.filter(p=>t.after.includes(p.id)).map(p=>({id:p.id,summary:p.result.summary}))};
+    previous:run.tasks.filter(p=>t.after.includes(p.id)).map(p=>({id:p.id,summary:p.result?.summary || "任务未完成"}))};
 }
 
 export async function adapterCheck(ctx,t) {

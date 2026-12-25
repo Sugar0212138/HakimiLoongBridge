@@ -14,6 +14,7 @@ export const Conditions=z.object({
   mode:z.enum(["simulated","gpu","cpu"]),device:brief,driver:brief,compiler:brief,flags:brief,
   precision:brief,warmup:z.number().int().nonnegative().max(100000),synchronization:brief,
   repeats:z.number().int().min(3).max(1000),
+  path_set:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 const protocol=Conditions.extend({
   hypothesis:brief,reference_version:version,tolerance:z.number().finite().nonnegative(),
@@ -195,6 +196,10 @@ export async function compareExperiments(ctx,{left_id,right_id,local=false}) {
   if (left_id===right_id) throw Error("请选择两次不同的实验");
   const rows=await Promise.all([left_id,right_id].map(async id=>(await searchMemory(ctx,{id,local,kind:"experiment",limit:1}))[0]));
   if (rows.some(r=>!r)) throw denied("未找到获准查看的两次实验");
+  return compareExperimentRows(rows);
+}
+export function compareExperimentRows(rows) {
+  const [left_id,right_id]=rows.map(r=>r.id);
   const [left,right]=rows.map(r=>r.experiment);
   const differences=[];
   if (left.name!==right.name) differences.push("experiment");

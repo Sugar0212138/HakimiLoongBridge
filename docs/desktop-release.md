@@ -29,3 +29,18 @@ Ubuntu 包在 24.04 构建机上用 apt 安装、启动和卸载。Mac 包使用
 - 数据默认保存在 `~/.gemini/antigravity/plugin_data/agy-codex-bridge`。升级前建议备份。若从源码版迁移，先退出旧进程，可用 `--data-dir` 指定原目录。不要让两个进程同时操作同一个数据目录。
 - **可选 Gemini 网页** 使用标准 Google Chrome 配置。在托盘或菜单栏右键选择「安装或更新 Gemini 网页连接」，确认后在 `chrome://extensions` 开启开发者模式，加载 `~/.acbridge-gemini/extension`。操作仅为当前用户登记 `com.acbridge.gemini`。升级或移动应用后请重做这一步并重新加载扩展。网页登录、工具确认仍由本人完成。Web MCP 派单需要单独授权。参阅 [Gemini 接入说明](https://github.com/Sugar0212138/HakimiLoongBridge/blob/v0.4.0/docs/gemini-web-control.md)。
 - 自动化测试使用临时数据目录和模拟 Chrome 的本机消息交互。未使用真实模型账户、真实网页登录或生产项目。
+
+## 可选 PDF 阅读器
+
+在实际运行 Bridge 后端的系统上配置一次。Windows、WSL 和独立服务器各自使用本机环境。普通聊天与代码任务无需安装阅读器。源码版从项目根目录运行以下命令。
+
+```sh
+npm run setup:pdf
+npm run check:pdf
+```
+
+在 Windows PowerShell 可将 `npm` 换成 `npm.cmd`。Ubuntu 24.04 需具备 Python 3 和 `python3-venv`，如缺失可用 `sudo apt install python3-venv`。用普通用户运行 Bridge 和安装脚本。安装命令优先复用能正常渲染的 Python，缺少依赖时在 `~/.local/share/agy-codex-bridge/pdf-reader/` 中创建版本独立的虚拟环境，从 PyPI 获取预编译的 pypdfium2 与 Pillow。无需激活环境。离线检查会在内存中渲染一页空白 PDF，并报告组件版本及解释器来源。
+
+显式设置的 `BRIDGE_PDF_PYTHON` 始终优先，指向 Python 可执行文件。设置后两条命令都只检查指定解释器。未设置时依次查找已完成安装的 Bridge 环境、Codex 自带的 Python 和系统 Python。安装中断后如同名目录已存在，先核对是否还有安装进程及目录归属。脚本不会覆盖已有目录。
+
+从本次改动构建的安装包也包含安装脚本，可在应用资源目录执行 `bin/node app/scripts/setup-pdf.mjs`，追加 `--check` 仅做检查。Ubuntu 资源目录是 `/opt/hakimiloong-bridge/resources`，macOS 在应用包内的 `Contents/Resources`。已发布的旧安装包没有该脚本，可通过 `BRIDGE_PDF_PYTHON` 使用准备好的解释器。

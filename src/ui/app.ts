@@ -2525,6 +2525,29 @@ function prepareWebDispatch(project:string, draft:string, binding:ReturnType<typ
     }
   },once ? {...execution,...once} : execution);
 }
+// A planning question never reserves a Codex dispatch or consumes a project
+// handoff. Match only the final answer for this exact web request.
+async function askParallelPlanner(controller:string,prompt:string) {
+  if((currentSnapshot?.settings.activeController||"agy")!==controller) throw Error("主控已变化，请刷新后再拟分工");
+  if(controller==="agy") {
+    const result=await callServer<{answer:string}>("app_btw_ask",{target:"overseer",prompt,include_context:false});
+    return result.answer;
+  }
+  const binding=geminiWebState.binding;
+  if(!desktopBridge?.geminiWeb || !binding || !geminiCanSend()) throw Error("请先选好就绪的 Gemini 对话");
+  const request_id="turn-"+crypto.randomUUID();
+  const sent=await desktopBridge.geminiWeb("send",{request_id,selection:binding.url,profile:binding.profile,text:prompt,draft:prompt});
+  updateGeminiWeb(sent);
+  const end=Date.now()+120000;
+  while(Date.now()<end && document.getElementById("bridge-board")) {
+    const turn=geminiWebState.turns.find(t=>t.request_id===request_id && (!t.profile || t.profile===binding.profile));
+    if(turn?.status==="completed" && turn.reply) return turn.reply;
+    if(!turn || !["pending","click_intent","sent","generating"].includes(turn.status)) break;
+    await new Promise(resolve=>setTimeout(resolve,650));
+  }
+  throw Error("请在原 Gemini 对话核对分工回复，没有自动重发。");
+}
+
 async function sendGeminiWeb(raw: string, projectId?: string, relay_ticket?: string) {
   const binding = geminiWebState.binding;
   const scope = JSON.stringify([binding?.profile,binding?.url]);
@@ -9234,6 +9257,7 @@ async function init(): Promise<void> {
     document.addEventListener("click",e=>{
       if ((e.target as HTMLElement)?.closest?.("[data-collaboration-open]")) {
         showCollaboration(currentSnapshot?.registeredProjects || [],selectedProject(currentSnapshot),callServer,{
+          plan:askParallelPlanner,
           pick:async()=>desktopBridge ? (await desktopBridge.pickDirectory()).path : null,
           registered:()=>void fetchSnapshot(true),
         });

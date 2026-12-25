@@ -1,7 +1,7 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import { z } from "zod";
-import { indexPaper, readEvidencePage } from "./literature-evidence.mjs";
+import { indexPaper, readIndexedPage } from "./literature-evidence.mjs";
 import { redactText } from "./redactor.mjs";
 import { isPathInside, normalizeComparePath } from "./project-registry.mjs";
 import { denied, digest, pathSchema, relativePath, within } from "./harness-profile.mjs";
@@ -131,7 +131,7 @@ export async function readProjectFile(ctx,a) {
     if (!(a.page || a.section) || a.start_line || a.end_line) throw Error("请按物理页码或章节读取 PDF");
     const env = ctx.service.options?.env || process.env;
     const index = await indexPaper(ctx.service.dir,ctx.root,info.rel,env);
-    const page = await readEvidencePage(ctx.service.dir,index.version,a,env);
+    const page = await readIndexedPage(ctx.service.dir,index,a,env);
     const raw = page.content.text;
     const meta = {...page.meta, paper_version:index.version, ...src, truncated:!!raw && raw.length>maxChars};
     result = raw === undefined ? {meta, image:page.content} : {...meta,text:sanitize(ctx,raw)};

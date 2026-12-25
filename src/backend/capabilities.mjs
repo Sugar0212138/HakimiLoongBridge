@@ -56,10 +56,14 @@ export async function resolveExecutable(binary) {
 }
 
 const launchEnvironments = new WeakMap();
-export async function launch(binary, args, { cwd, env = process.env, caller = "antigravity", stdio = "pipe" } = {}) {
+const processGroups = new WeakSet();
+export const ownsProcessGroup=child=>processGroups.has(child);
+export async function launch(binary, args, { cwd, env = process.env, caller = "antigravity", stdio = "pipe", ownGroup = false } = {}) {
   const { command, prefixArgs } = await resolveExecutable(binary);
   const childEnv = childEnvironment(caller, env);
-  const child = spawn(command, [...prefixArgs, ...args], { cwd, shell: false, windowsHide: true, stdio, env: childEnv });
+  const detached=ownGroup && process.platform!=="win32";
+  const child = spawn(command, [...prefixArgs, ...args], { cwd, shell: false, windowsHide: true, stdio, env: childEnv, detached });
+  if(detached && child.pid>1) processGroups.add(child);
   launchEnvironments.set(child, childEnv);
   child.stdin?.on("error", () => {}); // EPIPE is followed by process error/close.
   return child;
@@ -158,6 +162,8 @@ export async function probe(name, { env = process.env, refresh = false, caller =
       for (const flag of ["--stdio","--listen","--json","-o","--sandbox","--cd","--config","--ask-for-approval","--skip-git-repo-check","--include-non-interactive","--thread","--message","--resume","--print","--mode","--disable-slash-commands","--output-format","-r","--model","--effort"])
         flags[[command, flag].filter(Boolean).join(" ")] = has(body, flag);
       if (command === "app-server") flags["app-server stdio://"] = body.includes("stdio://");
+      if (command === "exec") for (const flag of ["--ignore-user-config","--ephemeral"])
+        flags["exec "+flag] = has(body, flag);
       if (name === "agy") flags.plan = /\bplan\b/i.test(body);
     }
     if (name === "codex") {

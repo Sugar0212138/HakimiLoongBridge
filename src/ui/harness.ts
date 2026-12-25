@@ -188,12 +188,68 @@ function describeComparison(data:Comparison) {
   return lines.join("\n");
 }
 
+type RayReport={
+  math:{applicable:boolean;boundDb?:number;limits:string};
+  experiment:{status:string;performance:string;accuracy:string;mode?:string;reasons?:string[];
+    conditions?:Record<string,unknown>;axis?:string;tolerance?:number;workspace?:string;
+    files?:{path:string;version:string}[];origin?:string;
+    trials?:{id:string;evidence:string;value:string|number;max_error:number;median?:number;decision:string}[]};
+  literature:{status:string;path?:string;version?:string;limits?:string;citations?:{page:number;locator:string}[]};
+};
+function rayPanel(api:ReturnType<typeof admin>,feedback:HTMLElement,first:HTMLSelectElement,second:HTMLSelectElement) {
+  const panel=group("RaySimGPU · 联合复核");
+  const keep=input("1","number"),omit=input("0.02","number"),job=input();
+  keep.step=omit.step="any";
+  const same=box("同一批已枚举路径"),incoherent=box("非相干功率求和");
+  const output=element("div");
+  let generation=0;
+  const clear=()=>{generation++;output.replaceChildren();};
+  panel.oninput=clear;
+  const labels:Record<string,string>={unverified:"待核对",sample_only:"仅样例或非 GPU 对照通过",
+    not_passed:"未通过",gpu_passed:"本次 GPU 对照通过",passed:"通过",failed:"未通过",unknown:"待核对",
+    improved:"满足登记的提速条件",not_applicable:"数值未通过，不采纳计时",not_proven:"未证明提速",
+    simulated:"模拟",gpu:"GPU",cpu:"CPU",stale:"原始来源已失效",unconfirmed:"请先核对并确认实验记录"};
+  panel.append(hint("默认功率来自题设。若上方已选两次实验，将同时核对原测量。仅查本机记录，不执行新实验。"),
+    field("保留功率（mW）",keep),field("省略功率上限（mW）",omit),same.row,incoherent.row,
+    field("文献证据包 job_id（可选）",job),button("核对上界和实验依据",feedback,async()=>{
+      clear();
+      const seq=generation;
+      if(!keep.value || !omit.value) throw Error("请填写两项功率");
+      const {math,experiment:e,literature:l}=await api<RayReport>({op:"ray_review",keep:keep.valueAsNumber,
+        omit:omit.valueAsNumber,samePaths:same.input.checked,incoherent:incoherent.input.checked,
+        ...(first.value && second.value && {left_id:first.value,right_id:second.value}),
+        ...(job.value.trim() && {literature_job:job.value.trim()})});
+      if(seq!==generation) return;
+      output.append(element("strong","数学适用范围"),hint(math.applicable?
+        "低估上界 10 log₁₀(1 + U_omit / P_keep) ≈ "+math.boundDb!.toPrecision(6)+" dB":"尚未确认两项前提，不给出上界。"),
+        hint(math.limits),element("strong","独立实验 · "+labels[e.status]),
+        hint("正确性 "+labels[e.accuracy]+" · 性能 "+labels[e.performance]+(e.mode?" · "+labels[e.mode]:"")));
+      for(const reason of e.reasons||[]) output.append(hint(labels[reason]||reason));
+      if(e.trials) {
+        output.append(hint("登记的最大绝对误差容差 "+e.tolerance+"，与上述 dB 上界分别核对。"));
+        for(const trial of e.trials) output.append(hint(e.axis+"="+trial.value+" · 最大绝对误差 "+trial.max_error+
+          (trial.median!==undefined?" · 中位耗时 "+trial.median+" ms":"")+" · "+trial.decision),hint("原始测量 "+trial.evidence));
+        const proof=group("查看输入、工作区和检查版本");
+        proof.append(element("pre",JSON.stringify({conditions:e.conditions,workspace:e.workspace,files:e.files,check:e.origin},null,2)));
+        output.append(proof);
+      }
+      output.append(element("strong","文献对照"),hint("TiamiTwin 仅作阅读对照。题设数值不属于论文实测。"));
+      if(l.status==="reference") {
+        output.append(hint(l.path+" · "+l.version));
+        for(const c of l.citations||[]) output.append(hint("物理页 "+c.page+" · "+c.locator));
+        output.append(hint("不能支持　"+l.limits),hint("公式、图表及适用条件请回看原页。"));
+      } else output.append(hint(l.status==="none"?"未指定文献回执":"原文、授权或证据包无法核实"));
+    }),output);
+  return {panel,clear};
+}
+
 function memoryPanel(invoke:Invoke,project:string,feedback:HTMLElement) {
   const panel=group("记忆与实验");
   const api=admin(invoke,project);
   const term=input(),list=element("div"),editor=element("div");
   const compare=element("div");
   const first=element("select","","select select-compact"),second=first.cloneNode() as HTMLSelectElement;
+  const ray=rayPanel(api,feedback,first,second);
   const result=element("pre");
   function edit(record?:RecordItem) {
     const type=element("select","","select select-compact");
@@ -222,10 +278,22 @@ function memoryPanel(invoke:Invoke,project:string,feedback:HTMLElement) {
   }
   async function search() {
     const {records}=await api<{records:RecordItem[]}>({op:"memory",query:term.value.trim()||undefined});
-    list.replaceChildren();first.replaceChildren();second.replaceChildren();result.textContent="";
+    list.replaceChildren();first.replaceChildren();second.replaceChildren();result.textContent="";ray.clear();
     for (const r of records) {
       const line=group(r.title+(r.privateOnly?" · 仅本机":"")+" · "+(r.validity==="stale"?"已过期":!r.confirmed?"待核实":r.validity==="current"?"已核对":"版本待核对"));
       line.append(hint(r.source+" · "+r.id),element("pre",r.body));
+      if(r.kind==="failure") {
+        const review=element("pre");
+        line.append(button("核对失败条件",feedback,async()=>{
+          review.textContent="";
+          const v=await api<{status:string;job?:string;round?:number;evidence?:string;checks?:string[];
+            version?:string;current?:string;differences:string[];next:string}>({op:"failure_review",id:r.id,expected:r.revision});
+          review.textContent=[v.status==="same"?"已记录条件一致，原失败仅作风险提示":v.status==="changed"?"条件变化":"证据不足，待核对",
+            ...(v.job?["原作业 "+v.job+" · 轮次 "+v.round+" · "+v.evidence,"失败检查 "+v.checks?.join("、"),
+              "原版本 "+v.version,"当前版本 "+v.current]:[]),...v.differences,v.next,
+            "本次只核对记录，不运行测试。需要复现时请另行批准检查。"].join("\n");
+        }),review);
+      }
       if (r.claim) line.append(hint(r.claim.type+" · "+r.claim.locator+" · "+r.claim.experiments.join("、")),
         hint(r.validity==="stale"?"来源已变化，请复核":r.unconfirmed_sources?"实验待确认":"已关联实验"));
       if (r.experiment) {
@@ -244,14 +312,14 @@ function memoryPanel(invoke:Invoke,project:string,feedback:HTMLElement) {
     compare.hidden=first.length<2;second.selectedIndex=1;
   }
   compare.hidden=true;
-  first.onchange=second.onchange=()=>{result.textContent="";};
+  first.onchange=second.onchange=()=>{result.textContent="";ray.clear();};
   compare.append(field("基线",first),field("对照",second),button("比较两次实验",feedback,async()=>{
     const left_id=first.value,right_id=second.value;
     result.textContent="";
     const data=await api<Comparison>({op:"compare",left_id,right_id});
     if (left_id===first.value && right_id===second.value) result.textContent=describeComparison(data);
   }),result);
-  panel.append(field("本项目检索",term),button("查找",feedback,search),button("新增记录",feedback,()=>edit()),editor,compare,list);
+  panel.append(field("本项目检索",term),button("查找",feedback,search),button("新增记录",feedback,()=>edit()),editor,compare,ray.panel,list);
   panel.ontoggle=()=>{if (panel.open) void search().catch(e=>{feedback.textContent=String(e);});};
   return panel;
 }

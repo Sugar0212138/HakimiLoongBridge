@@ -61,6 +61,9 @@ export async function openGeminiDB(dir) {
     db.exec("CREATE INDEX IF NOT EXISTS turns_with_project_by_chat ON turns(json_extract(record,'$.profile'),json_extract(record,'$.conversation'),seq) " +
       "WHERE nullif(json_extract(record,'$.project'),'') IS NOT NULL");
     const scoped = db.prepare("SELECT record FROM turns WHERE json_extract(record,'$.profile')=? AND json_extract(record,'$.conversation')=? ORDER BY seq DESC LIMIT 8");
+    const previous = db.prepare("SELECT request_id,json_extract(record,'$.confirmedAt') AS confirmedAt," +
+      "json_extract(record,'$.status') AS status FROM turns WHERE json_extract(record,'$.profile')=? " +
+      "AND json_extract(record,'$.conversation')=? AND request_id<>? ORDER BY seq DESC LIMIT 1");
     // A retry in another chat can share a receipt without creating another job.
     const dispatches = db.prepare("WITH refs AS (SELECT request_id, json_extract(record,'$.project') AS project, " +
       "json_extract(record,'$.dispatchKey') AS dispatchKey, json_extract(record,'$.profile') AS profile, " +
@@ -117,6 +120,7 @@ export async function openGeminiDB(dir) {
       hasDraftActivity: (profile, url) => !!usedDraft.get(profile, url, profile, url),
       touch: (profile, url, title = "", used = Date.now()) => touch.run(profile, url, title, used),
       scoped: b => scoped.all(b.profile, b.url).reverse().map(r => JSON.parse(r.record)),
+      previousReceipt: (b,except) => previous.get(b.profile,b.url,except || ""),
       dispatches: b => dispatches.all(b.profile,b.url),
       promote(turn, selected, title) {
         db.exec("BEGIN IMMEDIATE");

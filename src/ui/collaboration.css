@@ -23,6 +23,16 @@ html:not([data-desktop="true"]) [data-collaboration-open] {display:none}
 #bridge-board .cb-nav button:not([aria-pressed]) {margin-left:auto}
 #bridge-board .cb-nav button[aria-pressed="true"] {color:var(--cb-green);box-shadow:inset 0 -2px var(--cb-green);font-weight:600}
 #bridge-board .cb-main {overflow:auto;min-height:0;padding:14px 16px 24px;overscroll-behavior:contain}
+#bridge-board .px-panel {overflow-wrap:anywhere;line-height:1.6}
+#bridge-board .px-panel .cb-row {margin:5px 0}
+#bridge-board .px-panel .px-link {flex:1;min-width:120px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+#bridge-board .px-panel .px-state {border-radius:5px;padding:2px 7px;background:var(--cb-bg);font-size:12px;font-weight:600}
+#bridge-board .px-panel .px-state:is([data-state="running"],[data-state="pass"],[data-state="adopted"]) {color:var(--cb-green)}
+#bridge-board .px-panel .px-state:is([data-state="fail"],[data-state="failed"],[data-state="blocked"],[data-state="uncertain"]) {color:var(--red-fg,#b5472c)}
+#bridge-board .px-panel :is(input,textarea,select) {max-width:100%;min-width:0;box-sizing:border-box}
+#bridge-board .px-panel summary {cursor:pointer;color:var(--cb-muted)}
+#bridge-board .px-panel .px-add,#bridge-board .px-panel .px-remove {padding:8px;border-inline-start:3px solid var(--cb-green);margin:0;background:rgba(18,156,100,.08)}
+#bridge-board .px-panel .px-remove {border-color:#d26b50;background:rgba(208,93,70,.08)}
 #bridge-board .cb-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
 #bridge-board .cb-detail {grid-template-columns:minmax(0,1.25fr) minmax(270px,1fr)}
 #bridge-board .cb-pane {
@@ -36,6 +46,9 @@ html:not([data-desktop="true"]) [data-collaboration-open] {display:none}
 #bridge-board .cb-row {display:flex;align-items:center;gap:5px 8px;flex-wrap:wrap;min-width:0}
 #bridge-board .cb-row .select {max-width:100%;flex:0 1 auto;width:auto}
 #bridge-board .cb-row:empty {display:none}
+#bridge-board .cb-task details {min-width:0;margin:8px 0}
+#bridge-board .cb-task summary {cursor:pointer}
+#bridge-board .cb-task pre {overflow:auto;max-height:20rem;white-space:pre-wrap;overflow-wrap:anywhere}
 #bridge-board .delwo-btn {margin:2px 0;padding:5px 10px}
 #bridge-board .delwo-btn+.delwo-btn {margin-left:4px}
 #bridge-board .cb-row .delwo-btn {margin-left:0}

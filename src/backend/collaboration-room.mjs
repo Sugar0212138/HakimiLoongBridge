@@ -55,6 +55,8 @@ export const wireAction=z.discriminatedUnion("op",[
   z.object({op:z.literal("resolve"),...write,card:roomId,post:roomId,outcome,text:body}).strict(),
 ]);
 export const errors={
+  expired:"私件已过期、撤回或未授权此设备。",
+  unsupported:"该看板服务不支持代码关联，可继续使用原看板。",
   denied:"成员、设备或邀请码无效，可能已过期或已撤销。",
   forbidden:"当前身份没有这项权限。",
   invalid:"请检查输入格式、名称和内容长度。",

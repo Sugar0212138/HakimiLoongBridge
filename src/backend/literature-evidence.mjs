@@ -1,13 +1,14 @@
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { EvidencePacketSchema } from "../shared/schemas.mjs";
 import { isPathInside } from "./project-registry.mjs";
 import { atomicJSON, readJSON, withLock } from "./storage.mjs";
+import { pdfRuntime } from "./pdf-runtime.mjs";
+import { digestBlocks } from "./file-digest.mjs";
 
 const execute = promisify(execFile);
 const reader = fileURLToPath(new URL("./pdf-reader.py", import.meta.url));
@@ -16,21 +17,37 @@ const normalize = s => s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").tr
 const cacheDir = (store, version) => path.join(store, "literature-cache", "v1", version);
 
 async function runReader(args, env) {
-  const windows = process.platform === "win32";
-  const bundled = path.join(os.homedir(), ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies",
-    "python", windows ? "python.exe" : "bin/python3");
-  const python = env.BRIDGE_PDF_PYTHON || (await fs.access(bundled).then(() => bundled, () => windows ? "python" : "python3"));
+  const {python, source} = await pdfRuntime(env);
   try {
-    const { stdout } = await execute(python, ["-X", "utf8", reader, ...args], {
+    const { stdout } = await execute(python, [...(source === "managed" ? ["-I"] : []), "-X", "utf8", reader, ...args], {
       env, windowsHide: true, timeout: 60000, maxBuffer: 20 * 1024 * 1024,
     });
     return stdout;
   } catch (err) {
     if (err.code === "ENOENT" || err.stderr?.includes("ModuleNotFoundError")) {
-      throw new Error("PDF reader needs Python with pypdfium2 and Pillow (BRIDGE_PDF_PYTHON)");
+      throw new Error("PDF reader needs Python with pypdfium2 and Pillow. 请运行 npm run setup:pdf 或检查 BRIDGE_PDF_PYTHON");
     }
     throw new Error("Could not extract or render this PDF");
   }
+}
+
+// Keep one bounded buffer even for a cache hit. On a miss the second pass
+// hashes exactly what is written to the temporary copy, before publishing it.
+export async function paperDigest(source,{expected,copy}={}) {
+  const fd=await fs.open(source,"r");
+  try {
+    const stat=await fd.stat({bigint:true});
+    const same=other=>["dev","ino","ctimeNs","mtimeNs","size","nlink"].every(k=>stat[k]===other[k]);
+    if(!stat.isFile() || stat.size>maxPdfBytes) throw Error("PDF must be a file of at most 64 MiB");
+    if(expected && !same(expected)) throw Error("PDF changed while reading");
+    const size=Number(stat.size);
+    if(!size) throw Error("Invalid PDF");
+    const version=await digestBlocks(fd,size,{copy,changed:"PDF changed while reading",checkHeader(chunk) {
+      if(!chunk.subarray(0,1024).includes("%PDF-")) throw Error("Invalid PDF");
+    }});
+    if(!same(await fs.lstat(source,{bigint:true}))) throw Error("PDF changed while reading");
+    return {version,stat};
+  } finally {await fd.close();}
 }
 
 export async function indexPaper(store, projectRoot, relative, env = process.env) {
@@ -41,15 +58,7 @@ export async function indexPaper(store, projectRoot, relative, env = process.env
   const root = await fs.realpath(projectRoot);
   const source = await fs.realpath(path.resolve(root, relative));
   if (!isPathInside(root, source)) throw new Error("PDF outside registered project");
-  const fd = await fs.open(source, "r");
-  let bytes;
-  try {
-    const stat = await fd.stat();
-    if (!stat.isFile() || stat.size > maxPdfBytes) throw new Error("PDF must be a file of at most 64 MiB");
-    bytes = await fd.readFile();
-  } finally { await fd.close(); }
-  if (bytes.length > maxPdfBytes || !bytes.subarray(0, 1024).includes(Buffer.from("%PDF-"))) throw new Error("Invalid PDF");
-  const version = crypto.createHash("sha256").update(bytes).digest("hex");
+  const {version,stat}=await paperDigest(source);
   const dir = cacheDir(store, version);
   const file = path.join(dir, "index.json");
   const cached = await readJSON(file, null);
@@ -59,7 +68,15 @@ export async function indexPaper(store, projectRoot, relative, env = process.env
     if (!index) {
       // Keep the exact bytes that produced the index for later page requests.
       const copy = path.join(dir, "source.pdf");
-      await fs.writeFile(copy, bytes, { mode: 0o600 });
+      const pending=copy+"."+crypto.randomUUID()+".tmp";
+      const output=await fs.open(pending,"wx",0o600);
+      try {
+        try {
+          const written=await paperDigest(source,{expected:stat,copy:output});
+          if(written.version!==version) throw Error("PDF changed while copying");
+        } finally {await output.close();}
+        await fs.rename(pending,copy);
+      } finally {await fs.rm(pending,{force:true});}
       index = JSON.parse(await runReader(["index", copy], env));
       await atomicJSON(file, index);
     }
@@ -153,6 +170,13 @@ export function parseEvidencePacket(response, evidence) {
 export async function readEvidencePage(store, version, read, env = process.env) {
   const index = await readJSON(path.join(cacheDir(store, version), "index.json"), null);
   if (!index) throw new Error("Paper version unavailable");
+  return readIndexedPage(store, {...index, version}, read, env);
+}
+
+// Project reads already verified the PDF and loaded its index in this request.
+// Retained jobs instead open their pinned version through readEvidencePage.
+export async function readIndexedPage(store, index, read, env = process.env) {
+  const {version} = index;
   const candidates = read.section ? sectionPages(index, read.section) : [read.page];
   const page = read.page ?? candidates[0];
   if (!Number.isInteger(page) || !candidates.includes(page) || page < 1 || page > index.pages.length) throw new Error("Page outside requested PDF or section");

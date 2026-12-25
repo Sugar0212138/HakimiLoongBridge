@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
 import { probe } from "../../src/backend/capabilities.mjs";
 import { ownerExited } from "../../src/backend/storage.mjs";
 import {
@@ -15,6 +17,20 @@ import {
 } from "../../src/backend/codex-runner.mjs";
 
 const fakeCodexPath = fileURLToPath(new URL("../fixtures/fake-codex.mjs", import.meta.url));
+
+test("early thread.started survives the asynchronous ownership write before stdin",async t=>{
+  const dir=await makeTempDir(t);
+  const flags=Object.fromEntries(["--sandbox","--json","--config","--cd","-o"].map(f=>["exec "+f,true]));
+  const result=await runCodexExec({jobId:"early",cwd:dir,sandbox:"read-only"},"test",{
+    dir,cap:{found:true,flags},timeoutMs:10000,
+    launch:()=>spawn(process.execPath,["-e",`
+      console.log(JSON.stringify({type:"thread.started",thread_id:"early-thread"}));
+      process.stdin.on("data",()=>{}).on("end",()=>console.log(JSON.stringify({type:"turn.completed"})));
+    `],{cwd:dir,windowsHide:true}),
+    onSpawn:async(_pid,child)=>{await once(child.stdout,"data");await delay(10);},
+  });
+  assert.equal(result.threadId,"early-thread");
+});
 
 async function makeTempDir(t, prefix = "runner-test-") {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -52,7 +68,6 @@ test("Codex resume keeps read-only scope on exec when the installed resume comma
 
 test("web resume rejects a missing or different thread.started even on a successful CLI exit", async t => {
   const dir = await makeTempDir(t);
-  const {spawn} = await import("node:child_process");
   const cap = await probe("codex", {env:{...process.env,CODEX_BINARY_PATH:fakeCodexPath}});
   for (const unexpected of ["", "wrong-thread"]) {
     let seen = false;
@@ -163,7 +178,7 @@ test("runner spawns fake Codex via argv array, streams stdin + segmented logs, s
   assert.ok(!args.includes(prompt));
 });
 
-test("runner reports non-zero exit code, enforces timeout, and kills full Windows process tree on cancel", async (t) => {
+test("runner reports non-zero exit code, enforces timeout, and stops descendants on cancel", async (t) => {
   const dir = await makeTempDir(t);
   const envBase = { ...process.env, CODEX_BINARY_PATH: fakeCodexPath };
   delete envBase.AGY_CODEX_HOP;

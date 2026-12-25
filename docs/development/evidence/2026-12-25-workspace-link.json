@@ -1,0 +1,129 @@
+{
+  "scenario": "Windows desktop process to Ubuntu 24.04 WSL on same machine over loopback with temporary data",
+  "scope": "Node service RSS only, two snapshots. Fixed git diff --check. No provider configured. Estimated JSON body bytes exclude transport headers. No token estimate.",
+  "samples": [
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 637,
+      "durationMs": 39,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 7992,
+      "serviceIdleRss": 104099840,
+      "serviceAfterDispatchRss": 105934848,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    },
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 609,
+      "durationMs": 42,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 7992,
+      "serviceIdleRss": 104542208,
+      "serviceAfterDispatchRss": 106115072,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    }
+  ],
+  "recoveryScope": "Follow-up with cancelPending. actionAndReplyBytes counts successful action and response JSON only, excluding the rejected late run. runBytes includes the run, duplicate, reads and final status. The first close receipt is discarded at the caller.",
+  "recoverySamples": [
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 1140,
+      "durationMs": 131,
+      "recovery": {
+        "closedOnRetry": true,
+        "lateRunRejected": true,
+        "registeredJobRecovered": true
+      },
+      "runBytes": 9490,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 16210,
+      "serviceIdleRss": 103596032,
+      "serviceAfterDispatchRss": 105824256,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    },
+    {
+      "controller": "win32",
+      "node": "linux",
+      "platform": "x64",
+      "nodeVersion": "v22.23.2",
+      "elapsedMs": 1100,
+      "durationMs": 41,
+      "recovery": {
+        "closedOnRetry": true,
+        "lateRunRejected": true,
+        "registeredJobRecovered": true
+      },
+      "runBytes": 9444,
+      "jobs": 1,
+      "exit": 0,
+      "modelCalls": 0,
+      "reportedTokens": null,
+      "actionAndReplyBytes": 16164,
+      "serviceIdleRss": 104787968,
+      "serviceAfterDispatchRss": 106491904,
+      "sourceReadBytes": [
+        26,
+        0
+      ],
+      "excerptReads": [
+        1,
+        0
+      ],
+      "cacheHits": [
+        false,
+        true
+      ]
+    }
+  ]
+}

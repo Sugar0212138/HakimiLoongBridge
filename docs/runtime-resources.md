@@ -38,11 +38,17 @@ npm.cmd run build:ui
 node --test tests/contract/runtime-resources.test.mjs tests/backend/gemini-web.test.mjs
 npm.cmd test
 node scripts/benchmark-runtime.mjs --stress
+node --expose-gc scripts/benchmark-context.mjs --memory
+node --expose-gc scripts/benchmark-context.mjs --memory --cached
 ```
 
 基准脚本使用 12 段模拟对话，每段 12 轮，通过 SnapshotSchema 校验。它检查首包、未变化、单段变化和丢失基线后的重建结果。单次中位时间只涵盖序列化、校验值计算和重建，不包含磁盘、Electron 进程间通信和渲染。增量检查会消耗 CPU，收益取决于轮询频率和数据变化量。压力测试每 100 次记录一次独立 Node 进程的 RSS，不能用来推断整个桌面的常驻内存。
 
-本次本机模拟对照结果如下。传输量按 JSON 编码的字节数计算。
+最后两个命令分别测量 32 MiB 合成文件连续三次文献版本复核和命中已有索引。读取复用一个至多 256 KiB 的缓冲区，`extraRss` 是相对操作前的进程常驻集采样增量，单位为字节。见[运行记录和适用范围](development/records/2026-12-25-context-resources.md)和[缓存对照](development/records/2026-12-25-paper-cache-memory.md)。
+
+用已构建的界面在隔离浏览器复查面板关闭后的残留对象时，可在单独的 PowerShell 窗口设置 `$env:BRIDGE_CONTEXT_STRESS="1"`，运行 `node --test tests/contract/context-features.test.mjs`。每轮打开并关闭「任务与授权」和「任务上下文」，每五轮在测试页面请求垃圾回收并报告 JavaScript 堆字节、节点数和事件监听数。该测试使用临时数据和模拟接手回执。日常桌面不会主动调用垃圾回收。
+
+以下为快照模拟对照。传输量按 JSON 编码的字节数计算。
 
 | 项目 | 原方式 | 均衡模式 |
 | --- | ---: | ---: |

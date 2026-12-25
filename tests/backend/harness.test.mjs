@@ -590,7 +590,7 @@ test("a desktop reservation can bind a change proposal or one read-only task, ne
 });
 
 test("approved Web change, failing independent evidence, bounded same-thread rework, acceptance and stale check",async t=>{
-  const fixture=await setup(t);
+  const fixture=await setup(t,{saveFailures:true});
   const {root,connect,service}=fixture;
   const a=await connect("alice");
   const flow=await execution(t,fixture,async(job,n)=>{
@@ -630,6 +630,19 @@ test("approved Web change, failing independent evidence, bounded same-thread rew
   assert.equal(failed.checks[0].cases.failed,1);
   assert.equal(failed.checks[0].log,undefined);
   assert.equal(failed.category,"code");
+  const {adminAction}=await import("../../src/backend/harness-admin.mjs");
+  const local=a=>adminAction(service,"smoke",a);
+  const note=(await local({op:"memory"})).records.find(n=>n.kind==="failure");
+  assert.equal(note.privateOnly,true);
+  const review=()=>local({op:"failure_review",id:note.id,expected:note.revision});
+  const exact=await review();
+  assert.equal(exact.status,"same",JSON.stringify(exact));
+  assert.deepEqual(exact.checks,["unit"]);
+  assert.equal(exact.evidence,failed.evidence_id);
+  assert.equal(flow.calls(),1);
+  const manual=await local({op:"save",item:{kind:"failure",title:"summary",source:note.source,body:"old report"}});
+  assert.equal((await local({op:"failure_review",id:manual.id,expected:manual.revision})).status,"unknown");
+  await assert.rejects(local({op:"failure_review",id:note.id,expected:999}),/变化/);
   await assert.rejects(flow.decide(id,failed.evidence_id),/未通过/);
   await assert.rejects(flow.engine.whip({job_id:first.jobId,prompt:"bypass"}),/返工/);
   const other=await connect("bob");
@@ -646,6 +659,10 @@ test("approved Web change, failing independent evidence, bounded same-thread rew
   assert.equal(fixed.verificationStatus,"passed",fixed.humanActionReason);
   const old=await a.ok("get_task_evidence",{job_id:first.jobId});
   assert.equal(old.status,"stale");
+  const changed=await review();
+  assert.equal(changed.status,"changed");
+  assert.ok(changed.differences.includes("工作区内容已变化"));
+  assert.equal(flow.calls(),2);
   const good=await a.ok("get_task_evidence",{job_id:fixed.jobId,include_diff:true,include_log:true});
   assert.ok(good.can_accept,JSON.stringify(good));
   assert.deepEqual(good.changed_files,proposal.scope_files);
@@ -1435,6 +1452,47 @@ test("desktop impact correlates only authorized files with an isolated Git index
   await assert.rejects(get(),/授权|启用/);
 });
 
+test("power bound checks the hypotheses and separates a reading reference from measurements",async t=>{
+  const {service,root,ctx,register}=await setup(t);
+  const {adminAction}=await import("../../src/backend/harness-admin.mjs");
+  const {digest}=await import("../../src/backend/harness-profile.mjs");
+  const params={op:"ray_review",keep:1,omit:0.02,samePaths:true,incoherent:true};
+  const review=extra=>adminAction(service,"smoke",{...params,...extra});
+  for(const extra of [{omit:-1},{keep:0},{keep:Infinity},{omit:NaN}]) await assert.rejects(review(extra));
+  assert.equal((await review({omit:0})).math.boundDb,0);
+  assert.ok(Number.isFinite((await review({keep:Number.MIN_VALUE,omit:Number.MAX_VALUE})).math.boundDb));
+  for(const flags of [{samePaths:false},{incoherent:false}]) {
+    const {math}=await review(flags);
+    assert.equal(math.applicable,false);
+    assert.equal(math.boundDb,undefined);
+    assert.match(math.limits,/不覆盖未枚举路径.*RMS/);
+  }
+  const pdf="test/paper.pdf",bytes=Buffer.concat([Buffer.from("%PDF-1.4\nSynthetic version check only"),Buffer.alloc(300000,50)]);
+  await fs.writeFile(path.join(root,pdf),bytes);
+  const packet={jobId:"paper",projectId:"smoke",cwd:root,registrationId:ctx.project.registrationId,
+    literature:{pdf},paperVersion:digest(bytes),status:"succeeded",evidencePages:[2],
+    evidencePacket:{citations:[{page:2,locator:"fixture section"}],cannot_support:"no measured result"}};
+  t.mock.method(service,"readJobs",async()=>[packet]);
+  const request={literature_job:packet.jobId};
+  const result=await review(request);
+  assert.equal(result.literature.status,"reference");
+  assert.equal(result.literature.citations[0].page,2);
+  assert.equal(result.experiment.status,"unverified");
+  packet.evidencePages=[4];
+  assert.deepEqual((await review(request)).literature,{status:"unverified"});
+  packet.evidencePages=[2];
+  await fs.appendFile(path.join(root,pdf),"changed");
+  assert.deepEqual((await review(request)).literature,{status:"unverified"});
+  await fs.writeFile(path.join(root,pdf),bytes);
+  await register();
+  assert.equal((await review(request)).literature.status,"reference");
+  await service.projects.remove("smoke");
+  await register();
+  await configureHarness(service.dir,"smoke",{enabled:true,read:["test"]});
+  assert.deepEqual((await review(request)).literature,{status:"unverified"});
+  assert.equal((await service.store.jobs()).length,0);
+});
+
 test("isolated optimization rejects numerical errors before timing, binds claims, and enforces approved budgets",async t=>{
   const runner={id:"measure",label:"measurement",format:"marker",marker:"MEASURED",executable:process.execPath,
     args:["--permission","--allow-fs-read=.","test/measure.mjs"],inputs:["test/measure.mjs"],timeoutSeconds:5};
@@ -1454,7 +1512,7 @@ test("isolated optimization rejects numerical errors before timing, binds claims
   await write("test/data.json","[1,2]");
   await write("test/reference.json","[2,4]");
   const conditions={mode:"simulated",device:"fixture",driver:"mock",compiler:"fixture",flags:"-O2",
-    precision:"fp64",warmup:2,synchronization:"after each",repeats:3};
+    precision:"fp64",warmup:2,synchronization:"after each",repeats:3,path_set:"a".repeat(64)};
   const plan={id:"speed",name:"tile search",hypothesis:"change the tile to reduce runtime",axis:"tile",
     baseline:0,values:[1,2,3],algorithm:"src/double.mjs",input:"test/data.json",reference:"test/reference.json",
     conditions,tolerance:1e-5,minImprovement:0.05,maxVariation:0.08,
@@ -1471,6 +1529,29 @@ test("isolated optimization rejects numerical errors before timing, binds claims
   assert.deepEqual((await run({})).trials,report.trials);
   await assert.rejects(run({values:[3]}),/标识/);
   const id=report.trials[3].experiment_id,ref=report.trials[0].experiment_id;
+  const audit=(overrides={})=>call({op:"ray_review",keep:1,omit:0.02,samePaths:true,incoherent:true,
+    left_id:ref,right_id:id,...overrides});
+  const pending=await audit();
+  assert.equal(pending.experiment.status,"unverified");
+  assert.ok(pending.experiment.reasons.includes("unconfirmed"));
+  const confirm=async key=>{
+    const item=(await call({op:"memory"})).records.find(r=>r.id===key);
+    const {title,body,files,experiment,source,kind}=item;
+    await call({op:"save",id:key,expected:item.revision,item:{title,body,files,experiment,source,kind,confirmed:true}});
+  };
+  for(const k of [ref,id,report.trials[2].experiment_id]) await confirm(k);
+  const accepted=await audit();
+  assert.equal(accepted.experiment.status,"sample_only",JSON.stringify(accepted));
+  assert.equal(accepted.experiment.performance,"improved");
+  assert.equal(accepted.experiment.trials[1].median,75);
+  assert.equal(accepted.experiment.conditions.path_set,conditions.path_set);
+  assert.equal(accepted.math.boundDb.toFixed(3),"0.086");
+  assert.equal(accepted.literature.status,"none");
+  const wrong=await audit({right_id:report.trials[2].experiment_id});
+  assert.equal(wrong.experiment.accuracy,"failed");
+  assert.equal(wrong.experiment.performance,"not_applicable");
+  assert.equal(wrong.experiment.status,"not_passed");
+  assert.equal((await audit({left_id:id,right_id:ref})).experiment.status,"unverified");
   const papers=async()=> (await call({op:"memory",query:"paper"})).records;
   const cite=async(kind,experiment_id)=>call({op:"save",item:{kind:"decision",title:"paper "+kind,
     body:"result",source:"paper section",confirmed:true,claim:{type:kind,locator:"2.1",experiments:[experiment_id]}}});
@@ -1502,12 +1583,15 @@ test("isolated optimization rejects numerical errors before timing, binds claims
   assert.equal(changed.stop,"incomparable");
   assert.deepEqual(changed.differences,["driver"]);
   assert.equal(changed.spent.phases,3);
-  const stop=await run({id:"enough",values:[3,1],stopOnGain:true});
+  const stop=await run({id:"enough",values:[3,1],stopOnGain:true,conditions:{...conditions,path_set:undefined}});
   assert.equal(stop.stop,"target_met");
   assert.equal(stop.spent.phases,4);
+  const legacy=await audit({left_id:stop.trials[0].experiment_id,right_id:stop.trials[1].experiment_id});
+  assert.ok(legacy.experiment.reasons.includes("缺少路径集合摘要"));
   const raw=path.join(f.ctx.folder,"research",report.trials[3].evidence+".json");
   const original=await fs.readFile(raw);
   await fs.writeFile(raw,"{}");
+  assert.equal((await audit()).experiment.status,"unverified");
   assert.equal((await papers()).filter(r=>r.validity==="stale").length,2);
   const byVersion=await call({op:"memory",query:"tile search",version:left.experiment.code_version});
   assert.equal(byVersion.records.find(r=>r.id===id).validity,"stale");
@@ -1520,6 +1604,9 @@ test("isolated optimization rejects numerical errors before timing, binds claims
   assert.equal(notes.find(n=>!n.claim).validity,"current");
   assert.equal((await run({})).stale,true);
   await write("src/double.mjs","// edited");
+  const stale=await audit();
+  assert.equal(stale.experiment.status,"unverified");
+  assert.equal(stale.math.boundDb,accepted.math.boundDb);
   assert.equal((await run({})).spent.phases,7);
   assert.equal((await readLedger(f.ctx)).verifications,18);
 });

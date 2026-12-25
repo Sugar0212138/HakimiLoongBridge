@@ -44,7 +44,9 @@ const edits = z.discriminatedUnion("op",[
     expected:revision,text:short,targets:receivers}).strict(),
   z.object({op:z.literal("temporary"),...registration,...address,text:short,rounds:z.number().int().min(1).max(20)}).strict(),
   z.object({op:z.literal("recommend"),...question}).strict(),
-  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),selection:selection.optional(),
+  z.object({op:z.literal("rate_skill"),...question,expected:revision,stage:z.string().max(97),
+    rating:z.object({id:key,version:z.string().regex(/^[a-f0-9]{12}$/),prefer:z.boolean()}).strict().nullable()}).strict(),
+  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),incremental:z.boolean().optional(),selection:selection.optional(),
     order:orderDraft.optional()}).strict(),
 ]);
 const taskFile = ctx => path.join(ctx.folder,"task-context.json");
@@ -63,7 +65,7 @@ export const webSessionKey = (profile,url) => digest([profile,url]);
 const workers = new WeakMap();
 function runtime(ctx) {
   const store=ctx.service.store;
-  if (!workers.has(store)) workers.set(store,{temporary:new Map(),tickets:new Map()});
+  if (!workers.has(store)) workers.set(store,{temporary:new Map(),tickets:new Map(),outbox:new Map(),delivered:new Map()});
   return workers.get(store);
 }
 function expireTaskPreviews(ctx,id) {
@@ -278,12 +280,13 @@ export async function contextAction(service,id,input,workOrders) {
     return {remaining:a.text ? a.rounds : 0};
   }
   if (t.pending) throw Error("上次发送待核对，禁止重复发送");
+  if (a.op==="rate_skill") return rateSkill(ctx,a);
   if (a.op==="recommend") {
     const {source}=await receiver(ctx,t,a);
     const {skills,notes}=await recommendations(ctx,source,t,a);
     return {
-      skills:skills.map(({id,title,version,bytes,requires,reason,external,section,excerpt})=>
-        ({id,title,version,bytes,requires,reason,external,section,excerpt})),
+      skills:skills.map(({id,title,version,bytes,requires,reason,external,section,excerpt,rank})=>
+        ({id,title,version,bytes,requires,reason,external,section,excerpt,...(rank && {rank})})),
       notes:notes.map(({id,title,revision,reason,source,experiment})=>({id,title,revision,reason,source,evidence:experiment?.evidence})),
     };
   }
@@ -297,8 +300,8 @@ export async function contextAction(service,id,input,workOrders) {
   for(const [id,value] of state.tickets) if (value.until<Date.now()) state.tickets.delete(id);
   if (state.tickets.size>=32) state.tickets.delete(state.tickets.keys().next().value);
   state.tickets.set(ticket,{a,stamp:packet.stamp,until:Date.now()+300_000});
-  const {prompt,bytes,omitted,remaining}=packet;
-  return {prompt,bytes,omitted,remaining,ticket,...(a.order && {order:{...a.order,cwd:ctx.root}})};
+  const {prompt,bytes,omitted,remaining,delta}=packet;
+  return {prompt,bytes,omitted,remaining,ticket,...(delta && {delta}),...(a.order && {order:{...a.order,cwd:ctx.root}})};
 }
 
 const clean = (ctx,value) => redactText(value,{projectRoot:ctx.root,extraSecrets:ctx.service.getSecrets?.() || [],maxChars:4096});
@@ -340,12 +343,40 @@ async function receiver(ctx,t,a) {
   return {source,grant,replaces};
 }
 
+const ratingFile=ctx=>path.join(ctx.folder,"skill-ratings.json");
+const ratingScope=(ctx,t)=>digest([ctx.revision,t.id,t.purpose,t.workflowStage]);
+async function rateSkill(ctx,a) {
+  return withLock(taskFile(ctx),async()=>{
+    const task=(await readTasks(ctx)).tasks.find(t=>t.id===a.task);
+    if(!task || task.pending || !task.workflowStage || task.workflowStage!==a.stage || task.revision!==a.expected) missing();
+    const group=ratingScope(ctx,task);
+    const file=ratingFile(ctx);
+    return withLock(file,async()=>{
+      const ratings=(await readJSON(file,[])).filter(r=>r.scope===ctx.revision);
+      if(a.rating) {
+        const {source}=await receiver(ctx,task,a);
+        const {skills}=await recommendations(ctx,source,task,{...a,omitNotes:true});
+        if(!skills.some(s=>s.id===a.rating.id && s.version===a.rating.version)) missing();
+      }
+      const next=ratings.filter(r=>r.group!==group || (a.rating && r.id!==a.rating.id));
+      if(a.rating) next.push({group,scope:ctx.revision,...a.rating});
+      if(next.length>512) throw Error("排序记录已满，请先恢复不再使用的阶段排序");
+      await atomicJSON(file,next);
+      expireTaskPreviews(ctx,task.id);
+      return {updated:true};
+    });
+  });
+}
+
 async function recommendations(ctx,source,t,a) {
   const omitNotes=a.omitNotes || a.selection?.notes.length===0;
   const exclude=omitNotes ? [] : (await readTasks(ctx)).tasks.flatMap(task=>task.notes);
   const builtinScope=t.workflowStage
     ? (await import("./task-workflows.mjs")).stageSkillScope(t.workflowStage,a.prompt) : undefined;
-  return routeQuestion(source,a.prompt,{task:true,local:a.target!=="gemini",omitNotes,exclude,builtinScope});
+  const group=t.workflowStage && ratingScope(ctx,t);
+  const ratings=group?new Map((await readJSON(ratingFile(ctx),[]))
+    .filter(r=>r.group===group).map(r=>[r.id,r])):undefined;
+  return routeQuestion(source,a.prompt,{task:true,local:a.target!=="gemini",omitNotes,exclude,builtinScope,ratings});
 }
 
 // Never accept guide bodies or evidence from a renderer. Recompute candidates
@@ -360,6 +391,7 @@ async function selectedExtras(ctx,source,t,a) {
   if (chosen.some(s=>s.requires.some(id=>!chosen.some(g=>g.id===id))))
     throw Error("缺少必要的 Skill 依赖，请重新选择");
   const items=records.map(n=>({
+    note:n.id,
     label:"记录 "+n.id,
     line:"参考资料（仅作证据） "+n.id+" v"+n.revision+"　"+clean(ctx,n.title+" · "+n.body+
       "　出处 "+n.source+(n.experiment?"　实验结果 "+n.experiment.outcome+"　证据 "+n.experiment.evidence:""))
@@ -375,6 +407,41 @@ async function selectedExtras(ctx,source,t,a) {
     for (const g of group) included.add(g.id);
   }
   return items;
+}
+
+function remember(map,key,value) {
+  map.delete(key);
+  if(map.size>=64) map.delete(map.keys().next().value);
+  map.set(key,value);
+}
+
+export function agyContinuity(overseer,thread,prompt) {
+  const turn=thread.turns?.at(-1);
+  if(!turn?.startedAt || turn.prompt!==prompt) return;
+  const {id,sessionId}=thread;
+  let conversationId=thread.conversationId;
+  const proof=digest([turn.startedAt,prompt]);
+  return async()=>{
+    // Receipt reads must not trigger recovery or rebuild every thread view.
+    const live=overseer.readState?(await overseer.readState()).threads.find(t=>t.id===id):await overseer.get(id);
+    if(!live) return false;
+    const last=live.turns?.at(-1);
+    if(live.sessionId!==sessionId || !live.conversationId || live.status!=="completed" ||
+       last?.status!=="completed" || proof!==digest([last.startedAt,last.prompt])) return false;
+    // A new conversation may only get its native ID at completion.
+    conversationId ||= live.conversationId;
+    return conversationId===live.conversationId;
+  };
+}
+
+async function priorDelivery(ctx,t,a,grant) {
+  if(!a.incremental || !a.session || a.target==="codex") return;
+  const binding=t.bindings.find(b=>b.target===a.target && b.session===a.session);
+  const saved=runtime(ctx).delivered.get(recipientKey(ctx,a));
+  if(!saved || !binding || saved.request!==binding.request || binding.caller!==a.caller || binding.grant!==grant ||
+     binding.scope!==ctx.revision || binding.revision+(t.pending?.request===a.request?1:0)!==t.revision) return;
+  try {if(await saved.continuity(a.request)) return saved;}
+  catch { /* The receiver may have disconnected or lost its history. */ }
 }
 
 async function assemble(ctx,t,a) {
@@ -395,28 +462,41 @@ async function assemble(ctx,t,a) {
   }
   if (temporary) mandatory.push("仅本轮生效（仅随本次附带，不延续到未附带时）　"+clean(ctx,temporary.text));
   const optional=[],omitted=[];
-  if (!temporary && !a.omitPreferences && selected) optional.push("已授权偏好　"+clean(ctx,selected.text));
+  if (!temporary && !a.omitPreferences && selected) optional.push({line:"已授权偏好　"+clean(ctx,selected.text),label:"长期偏好"});
   for (const id of t.notes) {
     if (a.omitNotes || (a.target==="gemini" && !source.policy.shareMemory)) {omitted.push(id);continue;}
     const [n]=await searchMemory(source,{id,local:a.target!=="gemini",shareableOnly:true});
     if (!n?.usable) {omitted.push(id);continue;}
-    optional.push("记录 "+id+" v"+n.revision+"　"+clean(ctx,n.title+" · "+n.body+"　出处 "+n.source));
+    optional.push({note:id,label:"记录 "+id,line:"记录 "+id+" v"+n.revision+"　"+clean(ctx,n.title+" · "+n.body+"　出处 "+n.source)});
   }
   if (a.target==="gemini") mandatory.push("需要回查时用 get_project_context 查询 project_id="+ctx.project.id+" task_id="+t.id+" request_id="+a.request);
+  optional.push(...await selectedExtras(ctx,source,t,a));
+  const prior=await priorDelivery(ctx,t,a,grant);
+  const manifest=new Map(),reused=[];
+  // Only versioned optional records can be reused. Skills may contain
+  // turn-specific instructions and must travel with their dependencies.
+  const current=new Map(optional.filter(i=>i.note).map(i=>[i.note,digest(i.line)]));
+  if(prior && [...prior.manifest].some(([id,hash])=>current.get(id)!==hash))
+    mandatory.push("上轮参考记录有变更或本次未选用，请勿沿用旧内容。");
   const max=8192;
   let text=mandatory.join("\n");
   if (Buffer.byteLength(text)>max) throw Error("必要上下文超过 8 KiB，不能截断约束。请精简后重试");
-  for (const line of optional) {
-    if (Buffer.byteLength(text+"\n"+line)<=max) text+="\n"+line;
-    else omitted.push(line.slice(0,40));
-  }
-  for (const {line,label} of await selectedExtras(ctx,source,t,a)) {
-    if (Buffer.byteLength(text+"\n"+line)<=max) text+="\n"+line;
+  for (const {line,label,note} of optional) {
+    if(note && prior?.manifest.get(note)===current.get(note)) {
+      reused.push(note);
+      manifest.set(note,current.get(note));
+      continue;
+    }
+    if (Buffer.byteLength(text+"\n"+line)<=max) {
+      text+="\n"+line;
+      if(note) manifest.set(note,current.get(note));
+    }
     else omitted.push(label+"（超过 8 KiB）");
   }
   const prompt=text+"\n\n本轮要求\n"+a.prompt;
-  const stamp=digest([ctx.revision,t.revision,grant,replaces,temporary,selected,prompt,omitted]);
-  return {prompt,bytes:Buffer.byteLength(text),stamp,omitted,remaining:temporary?.left || 0,grant,replaces};
+  const delta=a.incremental?{verified:!!prior,reused}:undefined;
+  const stamp=digest([ctx.revision,t.revision,grant,replaces,temporary,selected,prompt,omitted,delta,[...manifest]]);
+  return {prompt,bytes:Buffer.byteLength(text),stamp,omitted,remaining:temporary?.left || 0,grant,replaces,delta,manifest};
 }
 
 // Reconstruct the exact preview before delivery. A stale preview never sends.
@@ -464,11 +544,13 @@ export async function claimContext(service,id,token,destination,session,webText,
     }
     const intent={request:key,target:a.target,session:a.session,caller:a.caller,registration:ctx.registration,
       task:t.id,stamp:entry.stamp,createdAt:now(),scope:ctx.revision,omitNotes:a.omitNotes,omitPreferences:a.omitPreferences,
-      promptLength:a.prompt.length,grant:packet.grant,replaces:packet.replaces,selection:a.selection};
+      promptLength:a.prompt.length,grant:packet.grant,replaces:packet.replaces,selection:a.selection,
+      ...(a.incremental && {incremental:true,manifestHash:digest([...packet.manifest])})};
     t.pending=intent;
     checkpoint(t,{kind:"intent",target:a.target});
     await atomicJSON(file,data);
     tickets.delete(key);
+    if(a.target!=="codex") remember(runtime(ctx).outbox,key,packet.manifest);
     return {intent,prompt:packet.prompt,cwd:ctx.root,title:clean(ctx,t.goal).slice(0,80)};
   });
 }
@@ -484,10 +566,11 @@ export async function recheckWebContext(service,id,intent,prompt) {
   // without storing another copy of the message in the task file.
   a.prompt=prompt.slice(-intent.promptLength);
   const packet=await assemble(ctx,t,a);
-  if (packet.prompt!==prompt || packet.grant!==intent.grant || packet.replaces!==intent.replaces) missing();
+  if (packet.prompt!==prompt || packet.grant!==intent.grant || packet.replaces!==intent.replaces ||
+      intent.incremental && digest([...packet.manifest])!==intent.manifestHash) missing();
 }
 
-export async function settleContext(service,id,intent,{session,job,unsent=false,reviewed=false}={}) {
+export async function settleContext(service,id,intent,{session,job,unsent=false,reviewed=false,continuity}={}) {
   const ctx=await scope(service,id);
   if (ctx.registration!==intent.registration) return false;
   const file=taskFile(ctx);
@@ -514,6 +597,11 @@ export async function settleContext(service,id,intent,{session,job,unsent=false,
       await service.store.updateSettings({projectRelay:null},settings=>settings.projectRelay?.ticket===pending.replaces);
     }
     await atomicJSON(file,data);
+    const {outbox,delivered}=runtime(ctx);
+    const manifest=outbox.get(pending.request);
+    outbox.delete(pending.request);
+    if(actual && !unsent && manifest && continuity)
+      remember(delivered,recipientKey(ctx,{...pending,session:actual}),{request:pending.request,manifest,continuity});
     if (!unsent || reviewed) {
       const temp=runtime(ctx).temporary;
       const initial=recipientKey(ctx,pending);

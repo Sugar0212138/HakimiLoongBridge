@@ -85,7 +85,17 @@ export async function selectedSkills(question,enabled=[],disabled=[],options={})
   }
 
   const chosen=new Map(),loads=new Map();
-  for (const {entry,reason,match} of [...candidates.values()].sort((a,b)=>b.priority-a.priority)) {
+  // Ratings never introduce a candidate or override eligibility. Resolve a
+  // version only for matching rules with an explicit local preference.
+  for(const candidate of candidates.values()) {
+    const {entry,match}=candidate;
+    const rating=options.ratings?.get(entry.id);
+    if(!rating) continue;
+    const guide=await (byId.has(entry.id)?loadGuide(entry,match):readMatch(ctx.service.dir,match));
+    loads.set(entry.id,guide);
+    if(guide?.available && guide.version===rating.version) candidate.rank=rating.prefer?1:-1;
+  }
+  for (const {entry,reason,match,rank} of [...candidates.values()].sort((a,b)=>(b.rank||0)-(a.rank||0)||b.priority-a.priority)) {
     if (chosen.has(entry.id)) continue;
     const group=[entry.id,...entry.requires].filter(id=>!chosen.has(id));
     if (chosen.size+group.length>3) continue;
@@ -97,7 +107,8 @@ export async function selectedSkills(question,enabled=[],disabled=[],options={})
     }));
     if (guides.some(g=>!g?.available)) continue;
     for (const g of guides) {
-      chosen.set(g.id,{requires:[],...g,reason:g.id===entry.id ? reason : guides[0].title+" 所需"});
+      chosen.set(g.id,{requires:[],...g,reason:g.id===entry.id ? reason : guides[0].title+" 所需",
+        ...(g.id===entry.id && rank && {rank})});
     }
     if (chosen.size===3) break;
   }

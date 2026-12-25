@@ -35,9 +35,9 @@ export function queryTerms(question) {
 // Task recommendations never consider private records, records pinned to
 // other tasks or another turn's text. Project-wide MCP queries retain their
 // existing per-caller access checks and do not include task-specific state.
-export async function routeQuestion(ctx,question,{task=false,local=false,exclude=[],omitNotes=false,builtinScope}={}) {
+export async function routeQuestion(ctx,question,{task=false,local=false,exclude=[],omitNotes=false,builtinScope,ratings}={}) {
   if (!question?.trim()) return {skills:[],notes:[]};
-  const skills=await selectedSkills(question,ctx.policy.skills,ctx.policy.disabledSkills,{ctx,external:task,builtinScope});
+  const skills=await selectedSkills(question,ctx.policy.skills,ctx.policy.disabledSkills,{ctx,external:task,builtinScope,ratings});
   if (omitNotes || (!local && !ctx.policy.shareMemory)) return {skills,notes:[]};
   const terms=queryTerms(question);
   if (!terms.length) return {skills,notes:[]};

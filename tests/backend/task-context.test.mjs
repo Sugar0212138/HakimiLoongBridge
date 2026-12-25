@@ -11,7 +11,9 @@ import { atomicJSON } from "../../src/backend/storage.mjs";
 import { localContext } from "../../src/backend/harness-admin.mjs";
 import { accessProject,configureHarness } from "../../src/backend/harness-profile.mjs";
 import { saveMemory,searchMemory,recordFailure } from "../../src/backend/project-memory.mjs";
-import { claimContext,contextAction,readWebTask,recheckWebContext,settleContext,webSessionKey } from "../../src/backend/task-context.mjs";
+import { agyContinuity,claimContext,contextAction,readWebTask,recheckWebContext,settleContext,webSessionKey } from "../../src/backend/task-context.mjs";
+import { GeminiChannel } from "../../src/desktop/gemini-channel.mjs";
+import { openGeminiDB } from "../../src/desktop/gemini-db.mjs";
 import { WebAuthStore } from "../../src/backend/web-auth.mjs";
 import { ProjectRelay } from "../../src/backend/project-relay.mjs";
 import { selectedSkills,skillRegistry } from "../../src/backend/harness-skills.mjs";
@@ -36,6 +38,139 @@ async function setup(t) {
 const pickRoute=({skills,notes})=>({
   skills:skills.map(({id,version})=>({id,version})),
   notes:notes.map(({id,revision})=>({id,revision})),
+});
+
+test("same confirmed AGY handoff skips only identical optional records and invalidates stale previews",async t=>{
+  const {ctx,service,dir,registration,act,create,take,preview}=await setup(t);
+  const item={kind:"decision",title:"fixture",source:"fixture",body:"repeat-data ".repeat(50),files:["input.txt"],confirmed:true};
+  const notes=[];
+  for(let i=0;i<3;i++) notes.push((await saveMemory(ctx,{...item,title:item.title+i})).id);
+  const {id}=await create({jobs:["compute"],notes});
+  const first=await preview(id,{incremental:true});
+  assert.equal(first.delta.verified,false);
+  const {intent,prompt}=await take(first);
+  const thread={id:"session",sessionId:"associated",status:"running",
+    turns:[{startedAt:"now",prompt,status:"running"}]};
+  const continuity=agyContinuity({readState:async()=>({threads:[thread]}),get:()=>assert.fail("full thread list")},thread,prompt);
+  const opts={session:thread.id,incremental:true};
+  await settleContext(service,"pilot",intent,{session:thread.id,continuity});
+  assert.equal((await preview(id,opts)).delta.verified,false);
+  thread.status=thread.turns[0].status="completed";
+  thread.conversationId="native";
+  const next=await preview(id,opts);
+  assert.deepEqual(next.delta.reused,notes);
+  assert.match(next.prompt,/不覆盖未枚举路径/);
+  assert.match(next.prompt,/job_id compute/);
+  assert.doesNotMatch(next.prompt,/repeat-data|writing/);
+  assert.ok(next.bytes<first.bytes);
+  const math=await saveMemory(ctx,{...item,title:"pathsum",body:"pathsum formula proof"});
+  const query={task:id,target:"agy",prompt:"pathsum",session:thread.id};
+  const extra=await act("recommend",query);
+  assert.ok(extra.notes.some(n=>n.id===math.id));
+  const changedQuestion=await preview(id,{...opts,prompt:query.prompt,selection:pickRoute(extra)});
+  assert.match(changedQuestion.prompt,/pathsum formula proof/);
+  assert.deepEqual(changedQuestion.delta.reused,notes);
+  assert.match((await preview(id,{session:thread.id})).prompt,/repeat-data/);
+  assert.match((await preview(id,{incremental:true})).prompt,/repeat-data/);
+  thread.conversationId="rebuilt";
+  await assert.rejects(take(next),/变化/);
+  assert.match((await preview(id,opts)).prompt,/repeat-data/);
+  thread.conversationId="native";
+  const restarted=new JobService(dir,{autoStart:false});
+  try {
+    const full=await contextAction(restarted,"pilot",{op:"preview",registration,task:id,target:"agy",prompt:"核对",...opts});
+    assert.equal(full.delta.verified,false);
+    assert.match(full.prompt,/repeat-data/);
+  } finally {await restarted.dispose();}
+  await saveMemory(ctx,{...item,body:"updated"},{id:notes[0],expected:1});
+  const changed=await preview(id,opts);
+  assert.deepEqual(changed.delta.reused,notes.slice(1));
+  assert.match(changed.prompt,/updated/);
+  await act("temporary",{task:id,target:"agy",session:thread.id,text:"only now",rounds:1});
+  assert.match((await preview(id,opts)).prompt,/only now/);
+  await writeFile(path.join(ctx.root,"input.txt"),"replaced");
+  const stale=await preview(id,opts);
+  assert.match(stale.prompt,/请勿沿用/);
+  assert.doesNotMatch(stale.prompt,/updated|repeat-data/);
+  assert.deepEqual(stale.omitted,notes);
+});
+
+test("Gemini incremental handoff needs the original completed answer and live connection through click",async t=>{
+  const {dir,service,create,preview}=await setup(t);
+  await service.store.updateSettings({activeController:"gemini"});
+  await configureHarness(dir,"pilot",{enabled:true,shareRelay:true,shareMemory:true,callers:["owner"]});
+  await new WebAuthStore(dir).issueToken({callerId:"owner",allowedProjects:["pilot"]});
+  const note=await saveMemory(await localContext(service,"pilot"),{kind:"decision",title:"source",body:"included",
+    files:["input.txt"],source:"fixture",confirmed:true});
+  const {id}=await create({notes:[note.id]});
+  const session=webSessionKey("profile","url");
+  const options={session,caller:"owner",target:"gemini",incremental:true};
+  const first=await preview(id,options);
+  const claim=p=>claimContext(service,"pilot",p.ticket,"gemini",session,p.prompt);
+  const {intent}=await claim(first);
+  const original={request_id:first.ticket,profile:"profile",conversation:"url",confirmedAt:1,status:"generating"};
+  const saved={profile:"profile",url:"url"};
+  const dbDir=await mkdtemp(path.join(tmpdir(),"context-receipt-"));
+  const db=await openGeminiDB(dbDir);
+  t.after(async()=>{db.close();await rm(dbDir,{recursive:true,force:true});});
+  db.save({...original,prompt:"private",preview:"preview"});
+  const channel={child:{},db,online:saved,saved};
+  const continuity=GeminiChannel.prototype.contextContinuity.call(channel,original);
+  await settleContext(service,"pilot",intent,{session,continuity});
+  assert.match((await preview(id,options)).prompt,/included/);
+  original.status="completed";
+  db.save({...original,reply:"large reply".repeat(10000)});
+  db.save({...original,request_id:"other",conversation:"another"});
+  assert.deepEqual(Object.keys(db.previousReceipt(saved)).sort(),["confirmedAt","request_id","status"]);
+  const next=await preview(id,options);
+  assert.deepEqual(next.delta.reused,[note.id]);
+  const sent=await claim(next);
+  db.save({...saved,conversation:saved.url,request_id:next.ticket,status:"pending"});
+  await recheckWebContext(service,"pilot",sent.intent,sent.prompt);
+  channel.contextEpoch=Symbol();
+  await assert.rejects(recheckWebContext(service,"pilot",sent.intent,sent.prompt),/变化/);
+});
+
+test("only explicit stage feedback reranks eligible skills and reset restores defaults",async t=>{
+  const {act,create,ctx,dir,preview,take}=await setup(t);
+  const stage="operator/baseline";
+  const a=await create({workflowStage:stage}),b=await create({workflowStage:stage});
+  const q={task:a.id,target:"agy",prompt:"调试 代码审查 验收 performance"};
+  const byId=r=>r.skills.map(s=>s.id);
+  const first=await act("recommend",q);
+  assert.equal(first.skills.length,3);
+  const {id,version}=first.skills.at(-1);
+  const rate=rating=>act("rate_skill",{...q,expected:a.revision,stage,rating});
+  await assert.rejects(rate({id,version:"000000000000",prefer:true}));
+  const old=await preview(a.id);
+  await rate({id,version,prefer:true});
+  await assert.rejects(take(old));
+  const next=await act("recommend",q);
+  assert.equal(next.skills[0].id,id);
+  assert.equal(next.skills[0].rank,1);
+  assert.deepEqual(byId(await act("recommend",{...q,task:b.id})),byId(first));
+  assert.ok(!byId(await act("recommend",{...q,prompt:"你好"})).includes(id));
+  const file=path.join(ctx.folder,"skill-ratings.json");
+  const saved=await readFile(file,"utf8");
+  assert.ok(!saved.includes(q.prompt));
+  await atomicJSON(file,JSON.parse(saved).map(r=>({...r,version:"000000000000"})));
+  assert.deepEqual(byId(await act("recommend",q)),byId(first));
+  await writeFile(file,saved);
+  await rate(null);
+  assert.deepEqual(byId(await act("recommend",q)),byId(first));
+  await rate({id,version,prefer:false});
+  assert.ok(!byId(await act("recommend",q)).includes(id));
+  const {goal,purpose,constraints,decisions,next:step,targets,jobs,notes}=a;
+  const move=(expected,workflowStage)=>act("save",{id:a.id,expected,
+    fields:{goal,purpose,constraints,decisions,next:step,targets,jobs,notes,workflowStage}});
+  const otherStage=await move(a.revision,"operator/score");
+  assert.deepEqual(byId(await act("recommend",q)),byId(first));
+  await assert.rejects(rate(null));
+  const restored=await move(otherStage.revision,stage);
+  assert.ok(!byId(await act("recommend",q)).includes(id));
+  await configureHarness(dir,"pilot",{disabledSkills:[id]});
+  assert.ok(!byId(await act("recommend",q)).includes(id));
+  await assert.rejects(act("rate_skill",{...q,expected:restored.revision,stage,rating:{id,version,prefer:true}}));
 });
 
 test("workflow stages belong to one task and survive restart without adding instructions to the preview",async t=>{

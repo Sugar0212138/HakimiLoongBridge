@@ -116,9 +116,10 @@ export function createWorkerRuntime(options = {}) {
       return appService.getDesktopSummary();
     }
     if (msg.kind === "active_local_turns") {
+      const parallel=appService.parallelIds();
       return {
-        count: engine.live.size + overseer.activeCount(),
-        jobIds: [...engine.live.keys()],
+        count: engine.live.size + overseer.activeCount()+parallel.length,
+        jobIds: [...engine.live.keys(),...parallel],
         overseerIds: [...overseer.live.keys()],
       };
     }
@@ -129,7 +130,7 @@ export function createWorkerRuntime(options = {}) {
       gemini?.close();
       if (options.desktop) {
         const {closeBoardListeners}=await import("../backend/collaboration.mjs");
-        await closeBoardListeners(store);
+        await Promise.all([closeBoardListeners(store),appService.closeParallel(msg.abortLocal)]);
       }
       if (msg.abortLocal) {
         await Promise.allSettled([engine.dispose?.(), overseer.dispose?.()]);

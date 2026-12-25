@@ -1,0 +1,40 @@
+{
+  "scenario": "6h accelerated fixed job and simulated outage. Temporary registrations, real coordinator functions, ledger and in-process node lookups. No real job, external server or provider.",
+  "scope": "One OS process for the fixture and coordinator. RSS in bytes sampled at tick boundaries. Plan bytes count successful action and response JSON, no network headers or lost responses. Runs overlapped other tests.",
+  "samples": [
+    {
+      "platform": "win32",
+      "simulatedSeconds": 21600,
+      "elapsedMs": 8725,
+      "simulatedStarts": 1,
+      "watchAttempts": 375,
+      "offlineAttempts": 7,
+      "modelCalls": 0,
+      "chargedMs": 21600000,
+      "planBytes": 307553,
+      "lostTerminalResponseBytes": 763,
+      "logRequestAndResponseBytes": 49458,
+      "resumeOffset": 16384,
+      "finalOffset": 35000,
+      "idleRss": 95072256,
+      "sampledPeakRss": 103694336
+    },
+    {
+      "platform": "linux",
+      "simulatedSeconds": 21600,
+      "elapsedMs": 4035,
+      "simulatedStarts": 1,
+      "watchAttempts": 375,
+      "offlineAttempts": 7,
+      "modelCalls": 0,
+      "chargedMs": 21600000,
+      "planBytes": 307553,
+      "lostTerminalResponseBytes": 763,
+      "logRequestAndResponseBytes": 49458,
+      "resumeOffset": 16384,
+      "finalOffset": 35000,
+      "idleRss": 98631680,
+      "sampledPeakRss": 121507840
+    }
+  ]
+}

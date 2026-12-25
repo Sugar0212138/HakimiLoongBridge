@@ -69,12 +69,28 @@ export function budgetView(ctx,data,time = Date.now()) {
     measuredTokens:data.tokens,unknownTokenJobs:data.unknownTokens,unknownDurations:data.unknownDurations || 0};
   return result;
 }
-export function assertBudget(ctx,data,kind,{rework = false} = {}) {
+export function assertBudget(ctx,data,kind,{rework = false,objective = false,heldTokens = 0,heldMs = 0} = {}) {
   const b = budgetView(ctx,data), l = b.limits;
-  const stop = name => { throw Error("自动操作预算已用尽或无法核实（"+name+"），请在本机核对。原任务继续接收回执。"); };
+  const stop = name => { throw Object.assign(Error("自动操作预算已用尽或无法核实（"+name+"），请在本机核对。原任务继续接收回执。"),{code:"BUDGET"}); };
   if (b.toolCalls >= l.maxToolCalls) stop("工具调用");
   if (l.maxTokens !== null && (b.unknownTokenJobs || b.measuredTokens >= l.maxTokens)) stop("Token");
   if (l.maxExecutionMinutes !== null && (b.unknownDurations || b.executionMs >= l.maxExecutionMinutes * 60000)) stop("执行时间");
+  if (objective) {
+    // Called by reserveOperation inside the ledger lock. Count the remaining
+    // time estimate only, since budgetView already includes elapsed time.
+    let pendingTokens=0,remainingMs=0,slots=0;
+    const time=Date.now();
+    for(const op of Object.values(data.operations)) {
+      if(!op.objective || op.finishedAt) continue;
+      slots++;
+      pendingTokens+=op.heldTokens??0;
+      const elapsed=op.startedAt?Math.max(0,time-Date.parse(op.startedAt)):0;
+      remainingMs+=Math.max(0,(op.heldMs??0)-elapsed);
+    }
+    if(l.maxTokens!==null && b.measuredTokens+pendingTokens+heldTokens>l.maxTokens) stop("Token 预留");
+    if(l.maxExecutionMinutes!==null && b.executionMs+remainingMs+heldMs>l.maxExecutionMinutes*60000) stop("执行时间预留");
+    if(slots>=(ctx.policy.team?.parallel??1)) stop("项目并发");
+  }
   if (kind === "job" && b.jobs >= l.maxJobs) stop("任务");
   if (kind === "job" && rework && b.reworks >= l.maxReworks) stop("返工");
   if (kind === "review" && b.reviews >= l.maxReviews) stop("自动复核");
@@ -105,6 +121,21 @@ export async function startOperation(ctx,kind,id,startedAt=now()) {
     const current = data.operations[digest([kind,id])];
     if (!current || current.finishedAt) throw Error("未找到待执行的预算记录");
     current.startedAt ??= startedAt;
+  });
+}
+// Only for a request durably closed without a job by its original node.
+export async function releaseUnstartedObjective(ctx,id,inputHash) {
+  return editLedger(ctx,data=>{
+    const op=data.operations[digest(["job",id])];
+    if(!op) return; // Coordinator may have crashed before reserving at all.
+    if(!op.objective || op.inputHash!==inputHash || op.id!==id || op.kind!=="job")
+      throw Error("原派单预算记录不符");
+    if(op.released) return;
+    if(op.finishedAt || data.jobs<1 || op.rework && data.reworks<1) throw Error("原派单预算已结算，需人工核对");
+    op.finishedAt=now();
+    op.released=true;
+    data.jobs--;
+    if(op.rework) data.reworks--;
   });
 }
 export async function settleOperation(ctx,kind,id,{finishedAt=now(),tokens,uncertainEnd=false}={}) {

@@ -57,6 +57,69 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-25　[W07、M06 两名模拟成员与三份设备登记接管同一 Linux 作业](records/2026-12-25-workspace-team.md)
+- 2026-12-25　[W06 私有草稿预演核对本机差异、文件变更和设备撤销](records/2026-12-25-private-trial.md)
+- 2026-12-25　[C6、M02 按页读取复用本次已核对的 PDF 索引](records/2026-12-25-pdf-index-read.md)
+- 2026-12-25　[M06 六小时加速演练覆盖启动、完成回执丢失和日志续读](records/2026-12-25-workspace-clock.md)
+- 2026-12-25　[W05、M04 按原派单键核对作业并恢复日志阅读位置](records/2026-12-25-workspace-watch.md)
+- 2026-12-25　[W05、M04 在日志超限后单独核对模型用量](records/2026-12-25-node-usage-tail.md)
+- 2026-12-25　[W05 交付预览与发布时向原节点复核检查结果](records/2026-12-25-board-node-receipt.md)
+- 2026-12-25　[M03 离线时只保留已核对的执行位置](records/2026-12-25-node-last-known.md)
+- 2026-12-25　[W02 按任务基线检查完整试合并结果](records/2026-12-25-board-trial.md)
+- 2026-12-25　[W02、W03 接收端核对交付历史并保留接手草稿](records/2026-12-25-board-receipt.md)
+- 2026-12-25　[W04 本机核对并关闭中断的工作区创建登记](records/2026-12-25-workspace-creation.md)
+- 2026-12-25　[M01 跨项目文件版本核对按块读取](records/2026-12-25-manifest-memory.md)
+- 2026-12-25　[M02 摘录批准前核对文件和 PDF 物理页版本](records/2026-12-25-objective-pdf-page.md)
+- 2026-12-25　[在 Ubuntu 为 C6 补齐按需 PDF 阅读环境](records/2026-12-25-pdf-runtime.md)
+
+- 2026-12-25　[C4 原会话按条目复用已确认记录](records/2026-12-25-context-delta.md)
+- 2026-12-25　[C5 按原独立检查复核历史失败条件](records/2026-12-25-failure-recheck.md)
+- 2026-12-25　[C6 分别复核功率上界、独立实验和文献依据](records/2026-12-25-ray-review.md)
+- 2026-12-25　[S1 按工作流阶段显式调整 Skill 推荐](records/2026-12-25-stage-feedback.md)
+- 2026-12-25　[限制回执查询和文献复核的内存开销](records/2026-12-25-context-resources.md)
+- 2026-12-25　[降低已有文献索引命中时的文件读取峰值](records/2026-12-25-paper-cache-memory.md)
+
+- 2026-12-25　[M05 从简历和论文结论复核原证据](records/2026-12-25-objective-trace.md)
+- 2026-12-25　[M06 两套工作流同输入复跑与读取采样](records/2026-12-25-objective-replay.md)
+
+- 2026-12-25　[M04 派发断点与取消恢复](records/2026-12-25-objective-reservations.md)
+- 2026-12-25　[M04 跨计划项目预算预留](records/2026-12-25-objective-budget.md)
+
+- 2026-12-25　[M06 同机跨系统联测与联合验收](records/2026-12-25-workspace-acceptance.md)
+- 2026-12-25　[M05 科研对照与论文采纳](records/2026-12-25-objective-paper.md)
+- 2026-12-25　[M05 求职证据与个人归属](records/2026-12-25-objective-workflows.md)
+
+- 2026-12-24　[M04 跨项目调度与恢复](records/2026-12-24-objective-plans.md)
+- 2026-12-24　[M03 节点身份和执行能力](records/2026-12-24-objective-nodes.md)
+
+- 2026-12-24　[M02 跨项目证据](records/2026-12-24-objective-evidence.md)
+- 2026-12-24　[M01 目标与多个来源项目](records/2026-12-24-objectives.md)
+
+- 2026-12-24　[W07 恢复、版本偏移与混合环境](records/2026-12-24-workspace-recovery.md)
+
+- 2026-12-24　[W06 本人设备私有接续](records/2026-12-24-board-private.md)
+
+- 2026-12-24　[W05 节点作业与设备接管](records/2026-12-24-workspace-jobs.md)
+- 2026-12-24　[W04 私有工作区节点](records/2026-12-24-workspace-node.md)
+
+- 2026-12-24　[W03 跨设备接手固定提交](records/2026-12-24-board-handoff.md)
+
+- 2026-12-24　[W02 独立交付与试合并](records/2026-12-24-board-delivery.md)
+
+- 2026-12-24　[W01 看板仓库与本机基线](records/2026-12-24-board-code.md)
+
+- 2026-12-24　[跨项目、跨系统 Agent 协作计划（提案）](records/2026-12-24-multi-project-roadmap.md) · [两份计划的统一 Goal](../bridge-multi-project-roadmap.md#统一-goal) · [先做 W01–W07](../bridge-workspace-roadmap.md) → [接续 M01–M06](../bridge-multi-project-roadmap.md#后续进度与直接依赖)
+
+- 2026-12-24　[Git 联动、服务器工作区与跨设备接续计划（提案）](records/2026-12-24-bridge-workspace-roadmap.md) · [七批计划与 Goal](../bridge-workspace-roadmap.md)
+
+- 2026-12-24　[桌面双路 Codex 调度与任务恢复](records/2026-12-24-parallel-execution.md)
+
+- 2026-12-24　[隔离副本、独立验收与人工采纳](records/2026-12-24-parallel-adoption.md)
+
+- 2026-12-24　[从协作看板拟分工、追踪和比较结果](records/2026-12-24-parallel-board.md)
+
+- 2026-12-24　[保留早到的会话标识与停止本机子进程组](records/2026-12-24-runner-lifecycle.md)
+
 - 2026-12-24　[Apple Silicon 和 Linux 桌面安装包与发布核对](records/2026-12-24-desktop-packages.md)
 
 - 2026-12-24　[macOS 和 Linux 的 Gemini 本机连接](records/2026-12-24-gemini-unix.md)
@@ -169,6 +232,23 @@ npm.cmd run records:check -- --staged
 - 2026-12-04　[初版协作协议、执行器和侧栏](records/2026-12-04-bridge-foundation.md)
 
 ## 架构决策
+
+- 2026-12-25　[按原节点实例核对作业，桌面保留阅读位置和最近核对信息](../adr/2026-12-25-node-observation.md)
+- 2026-12-25　[按原会话回执复用资料，按工作流阶段记录明确反馈](../adr/2026-12-25-task-reuse.md)
+
+- 2026-12-25　[先在原节点关闭请求再退还预算](../adr/2026-12-25-objective-reservations.md)
+
+- 2026-12-24　[协调端预算与节点独立执行](../adr/2026-12-24-objective-plans.md)
+
+- 2026-12-24　[按登记和修订管理获准证据](../adr/2026-12-24-objectives.md)
+
+- 2026-12-24　[本人设备加密资料传递](../adr/2026-12-24-board-private.md)
+
+- 2026-12-24　[节点权限、隔离与作业登记](../adr/2026-12-24-workspace-node.md)
+
+- 2026-12-24　[看板只交换代码交付引用，本机核对仓库](../adr/2026-12-24-board-code.md)
+
+- 2026-12-24　[并行开发的隔离和人工采纳边界](../adr/2026-12-24-parallel-development.md)
 
 - 2026-12-24　[Apple Silicon 构建与验证](../adr/2026-12-24-arm64-package-checks.md)
 

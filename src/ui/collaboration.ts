@@ -2,14 +2,16 @@ import {element,field,entry,row,editor,hint,notice,pane,select,statuses,tag,copy
   textRequired,labelOf,unanswered,when,group,postLabel,sources,participates,type Board,type Connection,type Index,type Issued,type Invoke,
   type Button,type TaskUI} from "./board-view.js";
 import {newTaskDraft,taskDetail,type TaskDraft} from "./collaboration-task.js";
+import {parallelPanel} from "./parallel.js";
+import {objectivesPanel} from "./objectives.js";
 
-type Page="board"|"members"|"connect";
+type Page="board"|"members"|"connect"|"parallel"|"objectives";
 type Result={board:Board;invitation?:Issued;connection:Connection};
 const recent=new Map<string,string>();
 
 // The dialog owns its drafts and polling lifetime. Nothing here is included
 // in the normal project relay, web MCP tools, snapshots or chat history.
-type Desktop={pick:()=>Promise<string|null>;registered:()=>void};
+type Desktop={pick:()=>Promise<string|null>;registered:()=>void;plan?:(controller:string,prompt:string)=>Promise<string>};
 export function showCollaboration(known:string[],initial:string,invoke:Invoke,desktop:Desktop) {
   const projects=[...known];
   if(document.getElementById("bridge-board")) return;
@@ -26,6 +28,8 @@ export function showCollaboration(known:string[],initial:string,invoke:Invoke,de
   let taskTitle="",criteria="";
   const pendingCards=new Map<string,{title:string;criteria:string;adding:boolean}>();
   const drafts=new Map<string,TaskDraft>();
+  const parallel=new Map<string,ReturnType<typeof parallelPanel>>();
+  const objectives=new Map<string,ReturnType<typeof objectivesPanel>>();
   const link=()=>data.connections.find(c=>c.binding===binding);
   const message=(text:string)=>{feedback.textContent=text;};
   const request=<T>(collaboration:Record<string,unknown>)=>
@@ -62,7 +66,7 @@ export function showCollaboration(known:string[],initial:string,invoke:Invoke,de
   close.type="button";
   const leave=()=>{
     const unsaved=taskTitle || criteria || [...pendingCards].some(([id,item])=>id!==binding && (item.title || item.criteria)) || [...drafts.values()].some(d=>d.text || d.answer || d.reason || d.delivery || d.scope || d.question);
-    if(!unsaved || window.confirm("关闭会丢弃本窗口中还没有发布的草稿，确认关闭吗？")) dialog.close();
+    if((!unsaved && ![...parallel.values()].some(p=>p.dirty())) || window.confirm("关闭会丢弃本窗口中还没有发布的草稿，确认关闭吗？")) dialog.close();
   };
   close.onclick=leave;
   dialog.oncancel=e=>{e.preventDefault();leave();};
@@ -81,7 +85,7 @@ export function showCollaboration(known:string[],initial:string,invoke:Invoke,de
   }
   async function refresh(auto=false) {
     const at=epoch;
-    if(!binding || page==="connect") return;
+    if(!binding || page==="connect" || page==="parallel" || page==="objectives") return;
     try {
       const result=await api<{board:Board&{unchanged?:boolean};connection:Connection}>("sync",auto && board?{since:board.revision}:{});
       if(at!==epoch || !dialog.open) return;
@@ -144,22 +148,38 @@ function draw(topOfPage=false) {
         (c.origin?"已加入 · ":"本机 · ")+c.goal])),binding);
       choice.onchange=()=>void run(async()=>{reset(choice.value);await refresh();});
       top.append(field("当前看板",choice));
-      const tabs:Record<Page,string>={board:"任务看板",members:"成员与设备",connect:"新建或加入"};
+    }
+    if(data.registration) {
+      const tabs:Partial<Record<Page,string>>=data.connections.length?
+        {board:"任务看板",parallel:"并行开发",objectives:"工作空间",members:"成员与设备",connect:"新建或加入"}:
+        {connect:"新建或加入",parallel:"并行开发",objectives:"工作空间"};
       for(const key of Object.keys(tabs) as Page[]) {
-        const b=action(tabs[key],async()=>{
+        const b=action(tabs[key]!,async()=>{
           page=key;card="";issuance=undefined;
-          if(key!=="connect") await refresh();else draw(true);
+          if(key==="parallel") {draw(true);await parallel.get(data.registration)!.load();}
+          else if(key==="objectives") {draw(true);await objectives.get(data.registration)!.load();}
+          else if(key!=="connect") await refresh();else draw(true);
         });
         b.setAttribute("aria-pressed",String(key===page));nav.append(b);
       }
-      if(page!=="connect") nav.append(action("刷新",()=>refresh()));
+      if(page!=="connect") nav.append(action("刷新",()=>page==="parallel"?parallel.get(data.registration)!.load():
+        page==="objectives"?objectives.get(data.registration)!.load():refresh()));
     }
     top.append(action("登记项目",()=>{registering=true;draw(true);}));
     if(!data.registration) {
       main.append(pane("无法读取本机项目",hint("请核对已登记的目录，或选择另一个项目。"),action("重试",openProject)));
       return;
     }
-    if(page==="connect") connectionPage();
+    if(page==="objectives") {
+      if(!objectives.has(data.registration)) objectives.set(data.registration,objectivesPanel(project,projects,data.registration,invoke,action,desktop.plan));
+      main.append(objectives.get(data.registration)!.root);
+    } else if(page==="parallel") {
+      const registration=data.registration;
+      if(!parallel.has(registration)) parallel.set(registration,parallelPanel({project,registration,action,invoke,message,
+        plan:desktop.plan,cards:()=>data.registration===registration?board?.cards||[]:[]}));
+      main.append(parallel.get(registration)!.root);
+    }
+    else if(page==="connect") connectionPage();
     else if(!board) {
       main.append(pane("看板暂时不可用",hint("请核对服务和设备权限。连接恢复后刷新即可继续。"),
         action("重新连接",()=>refresh(),true)));
@@ -388,10 +408,14 @@ function members(b:Board,connection:Connection) {
   }
 
   const timer=window.setInterval(async()=>{
-    if(polling || loading || !dialog.open || document.hidden || registering || !board || page==="connect") return;
+    if(polling || loading || !dialog.open || document.hidden || registering || page==="connect") return;
     polling=true;
-    try {await refresh(true);} finally {polling=false;}
+    try {
+      if(page==="parallel") await parallel.get(data.registration)?.tick();
+      else if(board) await refresh(true);
+    } catch(error) {if(page==="parallel") message(String(error));}
+    finally {polling=false;}
   },5000);
-  dialog.onclose=()=>{epoch++;window.clearInterval(timer);drafts.clear();dialog.remove();};
+  dialog.onclose=()=>{epoch++;window.clearInterval(timer);drafts.clear();parallel.clear();dialog.remove();};
   void run(openProject);
 }

@@ -108,6 +108,41 @@ export function assertValidDesktopToolCall(payload) {
 }
 
 export function requiresDangerConfirmation(name, args = {}) {
+  if(name==="app_project_relay" && args.collaboration?.op==="objective") {
+    const a=args.collaboration.action;
+    const names={bind:"确认来源范围",approve:"将获准证据交付至本机工作空间",revise:"调整目标并重新核对引用",unbind:"移除项目关联",
+      arm:"批准自动执行计划及重试预算",cancel:"停止计划并请求取消在途作业",resume:"恢复已批准的计划",decide:"确认人工步骤并继续",
+      adopt:"将已预览的单行差异写入所选论文",career:"按已确认归属生成个人草稿"};
+    if(Object.hasOwn(names,a?.kind)) return {title:names[a.kind],message:"发起项目 "+args.project_id+" · "+names[a.kind]+"。确认继续吗？"};
+  }
+  if(name==="app_project_relay" && args.collaboration?.op==="code" && args.collaboration.action?.op==="private") {
+    const p=args.collaboration.action.action;
+    const names={enable:"启用本机私有接续",send:"投递已预览的私件",receive:"在本机保存私件",trial:"在独立目录预演",revoke:"撤回未领取的私件"};
+    if(Object.hasOwn(names,p?.kind)) return {title:names[p.kind],
+      message:"项目 "+args.project_id+(p.kind==="send"?" · 目标设备 "+p.to+" · 指纹 "+p.fingerprint:"")+"。确认继续吗？"};
+  }
+  if(name==="app_project_relay" && args.collaboration?.op==="code" && args.collaboration.action?.op==="node") {
+    const op=args.collaboration.action.action;
+    const actions={create:"创建独立副本",run:"执行固定检查",take:"接管原作业",cancel:"停止原作业",
+      cancelPending:"关闭未登记的原派单",deliver:"交付到新分支",archive:"回收副本"};
+    if(Object.hasOwn(actions,op?.kind)) return {title:"服务器 · "+actions[op.kind],
+      message:"项目 "+args.project_id+" · "+actions[op.kind]+" "+String(op.job||op.commit||op.space||"").slice(0,64)+
+        (op.kind==="run"?" · "+op.check+" 最多 "+op.seconds+" 秒":"")+"。确认继续吗？"};
+  }
+  if(name==="app_project_relay" && args.collaboration?.op==="code" && args.collaboration.action?.op==="apply") {
+    const spec=args.collaboration.action.plan;
+    const operations={commit:"提交已选文件到新分支",push:"推送提交到远端分支",publish:"将交付摘要发布给看板成员",
+      fetch:"从远端取回指定提交",pinned:"从远端取回原交接提交",trial:"在隔离目录试合并",tree:"创建独立工作树",handoff:"发布交接内容",take:"在本机接手任务"};
+    const title=Object.hasOwn(operations,spec?.kind)?operations[spec.kind]:"确认代码操作";
+    return {title,message:"项目 "+args.project_id+" · "+title+"。请核对刚才的预览。"+
+      (spec?.kind==="push"?"将发送提交及其可达历史。":"")+"确认继续吗？"};
+  }
+  if(name==="app_project_relay" && args.parallel?.op==="start") {
+    return {title:"启动并行开发",message:"项目 "+args.project_id+" 将把所选文件和目标交给本机 Codex，在独立副本中开发并验收。最多启动 3 个新会话，消耗模型额度。原项目仍需另行确认才会写入。"};
+  }
+  if(name==="app_project_relay" && args.parallel?.op==="adopt") {
+    return {title:"将候选写入原项目",message:"确认将刚才核对的方案 "+args.parallel.choice+" 写入 "+args.project_id+" 的工作目录？现有文件会被替换，不会自动提交。"};
+  }
   if (name === "app_update_settings" && args.sandbox === "danger-full-access") {
     return {
       title: "确认提升到完全访问沙箱",

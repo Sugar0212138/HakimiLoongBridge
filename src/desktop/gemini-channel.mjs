@@ -293,6 +293,7 @@ export class GeminiChannel {
     }
   }
   async disconnected() {
+    this.contextEpoch=Symbol();
     this.finishResources(null);
     this.supportsResources=false;
     this.finishModels({error:"Chrome 已断开，请重新读取模型"});
@@ -566,11 +567,20 @@ export class GeminiChannel {
       ...(t.anchor?.id && t.preview && {previewDigest:hash(t.preview),displayDigest}),
       landing: t.landing, bookmark: t.bookmark, anchor: t.anchor, sawGenerating: !!t.sawGenerating });
   }
+  contextContinuity({profile,conversation:url,request_id:request}) {
+    const epoch=this.contextEpoch;
+    return next=>{
+      if(!this.child || this.stopped || this.contextEpoch!==epoch || !sameBinding(this.online,{profile,url}) ||
+         !sameBinding(this.saved,{profile,url})) return false;
+      const previous=this.db.previousReceipt(this.saved,next);
+      return previous?.request_id===request && !!previous.confirmedAt && previous.status==="completed";
+    };
+  }
   async confirmContext(t,unsent=false) {
     if (!t.contextIntent || (!t.confirmedAt && !unsent)) return;
     const {settleContext,webSessionKey}=await import("../backend/task-context.mjs");
     await settleContext(this.reviewService(),t.project,t.contextIntent,{
-      session:webSessionKey(t.profile,t.conversation),unsent
+      session:webSessionKey(t.profile,t.conversation),unsent,continuity:this.contextContinuity(t)
     }).catch(()=>{this.error="上下文回执未同步，请在任务上下文中核对原轮";});
   }
   async finishRelay(t) {

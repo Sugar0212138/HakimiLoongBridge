@@ -2,7 +2,7 @@ import { z } from "zod";
 import { digest, keySchema, configureHarness, readPolicy, projectScope } from "./harness-profile.mjs";
 import { budgetView, readLedger, resetBudget, planView, updateStep, settleOperation } from "./harness-budget.mjs";
 import { saveMemory, deleteMemory, compareExperiments, searchMemory, MemoryInputSchema } from "./project-memory.mjs";
-import { evidenceView, reconcileVerification, reconcilePlanDecision } from "./harness-evidence.mjs";
+import { evidenceView, reconcileVerification, reconcilePlanDecision,reviewFailure } from "./harness-evidence.mjs";
 import { WorkOrderStore } from "./work-orders.mjs";
 import { WebAuthStore } from "./web-auth.mjs";
 import { selectedSkills, skillNames, skillRegistry } from "./harness-skills.mjs";
@@ -42,6 +42,10 @@ export const AdminActionSchema=z.discriminatedUnion("op",[
   z.object({op:z.literal("save"),item:MemoryInputSchema,id:keySchema.optional(),expected:revision.optional()}),
   z.object({op:z.literal("delete"),id:keySchema,expected:revision}),
   z.object({op:z.literal("compare"),left_id:keySchema,right_id:keySchema}),
+  z.object({op:z.literal("failure_review"),id:keySchema,expected:revision}).strict(),
+  z.object({op:z.literal("ray_review"),keep:z.number().finite().positive(),omit:z.number().finite().nonnegative(),
+    samePaths:z.boolean(),incoherent:z.boolean(),left_id:keySchema.optional(),right_id:keySchema.optional(),
+    literature_job:keySchema.optional()}).strict(),
   z.object({op:z.literal("step"),caller,planId:keySchema,stepId:keySchema,note:z.string().trim().min(1).max(400)}),
   z.object({op:z.literal("reset_budget"),since:z.string()}),
   z.object({op:z.literal("stop"),job:keySchema,startedAt:z.string()}),
@@ -103,6 +107,8 @@ export async function adminAction(service,id,input) {
     }
     case "workspace":return workspaceAction(ctx,a.request,localContext);
     case "experience":
+    case "failure_review":
+    case "ray_review":
     case "spec":
     case "optimize":
     case "impact": {
@@ -110,6 +116,14 @@ export async function adminAction(service,id,input) {
         const fresh=await localContext(service,id);
         if(!fresh.policy.enabled || fresh.revision!==ctx.revision) throw Error("项目授权已变化，请重新查询");
       }};
+      if(a.op==="failure_review") {
+        await guarded.recheck();
+        return reviewFailure(guarded,a.id,a.expected);
+      }
+      if(a.op==="ray_review") {
+        const {reviewRayStudy}=await import("./ray-review.mjs");
+        return reviewRayStudy(guarded,a);
+      }
       if(a.op==="experience") return experience(guarded,a.request);
       if(a.op==="spec") return specification(guarded,a.request);
       return a.op==="impact"?projectImpact(guarded,a):optimize(guarded,a.plan);
