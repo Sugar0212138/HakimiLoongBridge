@@ -96,7 +96,7 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
 // Legacy credentials see three tools until a local project/caller grant exists.
 // Discovery is advisory. Each call checks the grant for its actual project.
 export function createWebMcpServer({ jobService, principal, rawToken, capabilities, verify }) {
-  const server = new McpServer({ name: "agy-codex-bridge-web", version: "0.4.0" });
+  const server = new McpServer({ name: "agy-codex-bridge-web", version: "0.5.0" });
   const extraSecrets = rawToken ? [rawToken] : [];
   const countTool = async (projectId,tool,reply) => {
     if (!capabilities?.size || !projectId) return;

@@ -34,6 +34,7 @@ payload="$work/payload"
 mkdir -p "$payload/app/dist" "$payload/bin"
 git archive HEAD src/desktop src/backend src/shared skills rules chrome/gemini \
   scripts/bridge-service.mjs scripts/watch-terminal.mjs scripts/wait-job.mjs scripts/setup-pdf.mjs \
+  scripts/check-bridge-content.mjs packages/official packages/examples/paper.checklist.json \
   package.json package-lock.json plugin.json | tar -x -C "$payload/app"
 cp dist/monitor.html "$payload/app/dist/"
 npm ci --prefix "$payload/app" --no-audit --no-fund --omit=dev --ignore-scripts \

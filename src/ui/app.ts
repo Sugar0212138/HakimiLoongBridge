@@ -200,7 +200,7 @@ interface ToolCallEnvelope<T = unknown> {
   content?: Array<{ type: string; text?: string }>;
 }
 
-const app = new App({ name: "agy-codex-bridge-monitor", version: "0.4.0" }, {});
+const app = new App({ name: "agy-codex-bridge-monitor", version: "0.5.0" }, {});
 
 let desktopBridge: DesktopBridgeApi | null = null;
 let projectCenter:ReturnType<typeof mountProjectCenter>|undefined;

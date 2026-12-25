@@ -55,10 +55,13 @@ try {
     return evaluate('document.documentElement.dataset.desktop==="true" && !!document.querySelector("[data-collaboration-open]")');
   });
   assert.ok(await evaluate("window.codexBridgeDesktop.getDesktopSummary().then(s=>!!s)"));
+  const extensions=await evaluate('window.codexBridgeDesktop.extensions({op:"list"}).then(s=>s.items.map(i=>i.id))');
+  for(const id of ["bridge.checklists","bridge.pdf","bridge.evidence","bridge.materials","bridge.placement"])
+    assert.ok(extensions.includes(id),"Missing packaged extension "+id);
   const status=await evaluate('window.codexBridgeDesktop.geminiWeb("status").then(s=>s.nativeStatus)');
   assert.equal(status,"waiting");
   await access(path.join(home,".gemini/antigravity/plugin_data/agy-codex-bridge/gemini-web.sqlite"));
-  console.log("Packaged desktop ready. Renderer, preload, worker, SQLite and local Gemini socket verified.");
+  console.log("Packaged desktop ready. Renderer, preload, worker, extensions, SQLite and local Gemini socket verified.");
   await evaluate('setTimeout(()=>window.codexBridgeDesktop.quitApp(),100);true');
   const [code]=await Promise.race([exited,pause(12000,null,{ref:false}).then(()=>{throw Error("Quit timeout");})]);
   assert.equal(code,0);

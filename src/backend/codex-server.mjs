@@ -62,7 +62,7 @@ export function createCodexServer(options = {}) {
   };
   const openTerminal = options.openTerminal || ((opts) => launchJobTerminal({ ...opts, env: options.env, probeImpl: options.probe }));
   const engine = options.engine || new EngineManager(store, { ...options, workOrders, openTerminal, friction });
-  const server = new McpServer({ name: "codex-bridge", version: "0.4.0" });
+  const server = new McpServer({ name: "codex-bridge", version: "0.5.0" });
   const add = (name, fields, desc, fn, meta) => register(server, name, fields, desc, fn, meta);
   const { snapshot, health, listScopedFriction, exportFrictionReport, registerAppTools } = createAppService({
     ...options, store, boards, workOrders, friction, engine, openTerminal,

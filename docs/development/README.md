@@ -151,6 +151,7 @@ npm.cmd run records:check -- --staged
 
 - 2026-12-24　[保留早到的会话标识与停止本机子进程组](records/2026-12-24-runner-lifecycle.md)
 
+- 2026-12-26　[桌面 0.5.0 安装包与扩展资源](records/2026-12-26-desktop-050.md)
 - 2026-12-24　[Apple Silicon 和 Linux 桌面安装包与发布核对](records/2026-12-24-desktop-packages.md)
 
 - 2026-12-24　[macOS 和 Linux 的 Gemini 本机连接](records/2026-12-24-gemini-unix.md)
