@@ -13,6 +13,7 @@ import { Storage, isMain, findJob } from "./storage.mjs";
 import { register, registerBoard } from "./board-mcp.mjs";
 import { BoardStore, resolveSession } from "./board-store.mjs";
 import { EngineManager } from "./engine-manager.mjs";
+import { adapter } from "./adapter-access.mjs";
 import { createAppService } from "./app-service.mjs";
 import { cleanupWorktree } from "./worktree.mjs";
 import { listLocalSessions, readLocalSession } from "./local-sessions.mjs";
@@ -108,6 +109,7 @@ export function createCodexServer(options = {}) {
       const needsApproval = Boolean(a.draft_only) ||
         settings.workOrderMode === "always-confirm" ||
         (settings.workOrderMode === "write-confirm" && isWritable);
+      if(!needsApproval)await adapter(store.dir,"codex");
       const effectiveGrant = enforceSandbox(a.sandbox, settings.sandbox);
       const wo = await workOrders.create({
         sessionId: a.session_id ? resolveSession(a.session_id) : undefined,
@@ -238,6 +240,7 @@ export function createCodexServer(options = {}) {
         );
       }
       await assertActiveController(store,"agy");
+      await adapter(store.dir,"codex");
       const daemon = await resolveDaemon();
       if (daemon) {
         const settings = await store.settings();

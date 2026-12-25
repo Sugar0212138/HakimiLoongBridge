@@ -139,6 +139,15 @@ test("OverseerManager enforces hop=0, streams agy NDJSON, resumes with -r, and a
   assert.equal(afterR1.tokenUsage.totalTokens, 1080);
   assert.equal(afterR1.tokenUsage.cachedInputTokens, 300);
   assert.equal(afterR1.tokenUsage.reasoningOutputTokens, 20);
+  assert.equal(afterR1.turns[0].adapterVersion,"1.0.0");
+  const {createDesktopPlugins}=await import("../../src/desktop/desktop-plugins.mjs");
+  const plugins=createDesktopPlugins(dir);
+  const disabled=await plugins.manage({op:"set",id:"bridge.agy",enabled:false,expected:0});
+  await assert.rejects(mgr.send({thread_id:"OV-001",prompt:"blocked"}),{code:"PLUGIN_OFF"});
+  assert.equal((await mgr.get("OV-001")).turns.length,1);
+  assert.equal(spawns.length,1);
+  await plugins.manage({op:"set",id:"bridge.agy",enabled:true,expected:disabled.revision});
+  await plugins.close();
 
   // Round 1: follow-up resumes with -r agy-conv-123 without repeating preamble
   await mgr.send({ thread_id: "OV-001", prompt: "再核查一下边界测试" });

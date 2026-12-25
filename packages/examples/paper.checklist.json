@@ -1,0 +1,12 @@
+{
+  "format": "bridge.checklist/1",
+  "id": "local.paper-evidence",
+  "version": 1,
+  "permissions": [],
+  "title": "核对论文证据",
+  "steps": [
+    "主张是否指向明确的文献版本和页码？",
+    "公式、图表与原页是否一致？",
+    "哪些结论还需要独立实验？"
+  ]
+}

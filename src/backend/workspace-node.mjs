@@ -8,20 +8,24 @@ import {git,value,inspectGit,hasCommit} from "./board-git.mjs";
 import {atomicJSON,readJSON,withLock} from "./storage.mjs";
 import {digest} from "./harness-profile.mjs";
 import {jobOperation,runningJob,jobView} from "./workspace-jobs.mjs";
+import {observeRequest} from "./workspace-observation.mjs";
+import {capacity,needs} from "./placement.mjs";
 
 const hash=z.string().regex(/^[0-9a-f]{64}$/);
 const serial=z.number().int().nonnegative().safe();
 const absolute=z.string().min(1).refine(v=>path.isAbsolute(v));
 const scope={room:roomId,member:roomId,card:roomId,repository:roomId,baseline:oid};
-const right=z.enum(["view","create","run","deliver","archive","models"]);
-const grant=z.object({device:roomId,keyHash:hash,rights:z.array(right),expires:serial}).strict();
+const right=z.enum(["view","create","run","deliver","archive","models","metrics","logs","control"]);
+const grant=z.object({device:roomId,keyHash:hash,rights:z.array(right),expires:serial,directory:z.boolean().optional()}).strict();
+const directory=z.object({host:roomId,registration:roomId,project:z.string().regex(/^[\p{L}\p{N} _.-]{1,64}$/u)}).strict();
 const adapter=z.object({entry:absolute,sha256:hash,commits:z.array(oid).max(100)}).strict().optional();
 const config=z.object({...scope,node:roomId,alias:z.string().regex(/^[\p{L}\p{N} _.-]{1,48}$/u),
+  handoff:z.object({decision:z.string().max(300),next:z.string().max(300)}).strict().optional(),
   mirror:absolute,maxSpaces:serial.min(1).max(32),maxBytes:serial.min(1),
   grants:z.array(grant).max(100),allowedTests:z.array(oid).default([]),maxSeconds:serial.min(1).max(86400),
   maxRuns:serial.max(1000),tools:z.array(z.string().max(60)).max(16).default([]),
   adapters:z.object({build:adapter,codex:adapter,agy:adapter}).strict().default({}),
-  gpu:z.string().regex(/^[a-zA-Z0-9_.-]{1,60}$/).optional()}).strict();
+  gpu:z.string().regex(/^[a-zA-Z0-9_.-]{1,60}$/).optional(),directory:directory.optional()}).strict();
 const op=(kind,fields={})=>z.object({kind:z.literal(kind),...fields}).strict();
 const target={space:roomId};
 const generation={job:roomId,epoch:serial};
@@ -29,12 +33,15 @@ export const nodeAction=z.discriminatedUnion("kind",[
   op("status"),op("create",{request:roomId,branch,commit:oid}),op("inspect",target),
   op("archive",{...target,confirm:hash}),op("deliver",{...target,confirm:hash,branch}),
   op("run",{...target,commit:oid,request:roomId,check:z.enum(["diff","test","build","codex","agy"]),seconds:serial.min(1),
-    task:z.string().trim().min(1).max(600).optional(),maxTokens:serial.max(10000000).optional(),instance:roomId.optional()}),
+    task:z.string().trim().min(1).max(600).optional(),maxTokens:serial.max(10000000).optional(),instance:roomId.optional(),needs:needs.optional()}),
   op("cancelPending",{...target,request:roomId,inputHash:hash,instance:roomId}),
   op("watch",{request:roomId,instance:roomId}),
   op("read",{job:roomId,offset:serial,instance:roomId.optional()}),op("take",generation),op("cancel",generation),
 ]);
-const wire=z.object({...scope,node:roomId,device:roomId,action:nodeAction}).strict();
+const wire=z.object({...scope,node:roomId,device:roomId,pin:hash.optional(),action:nodeAction}).strict();
+const discovery=z.object({node:roomId,device:roomId,action:op("directory",{expected:hash.optional(),
+  withdraw:z.literal(true).optional(),summary:z.literal(true).optional(),observe:observeRequest.optional(),
+  control:z.union([op("take",generation),op("cancel",generation)]).optional(),handoff:z.literal(true).optional()})}).strict();
 const deny=()=>{throw Error("设备、任务或操作未获授权");};
 const needed={create:"create",archive:"archive",deliver:"deliver",run:"run",cancel:"run",cancelPending:"run",take:"run"};
 const idShape=Object.keys(scope);
@@ -195,16 +202,23 @@ async function act(ctx,p) {
 
 export async function nodeOperation(root,key,input) {
   const dir=await fs.realpath(root);
-  const a=wire.parse(input), p=a.action;
+  const catalog=input?.action?.kind==="directory";
+  const request=(catalog?discovery:wire).parse(input), p=request.action;
   const keyHash=digest(credential.parse(key));
   const file=stateFile(dir);
   return withLock(file,async()=>{
     const c=await settings(dir);
+    // Directory lookup discloses just this preconfigured scope and only
+    // with a per-device opt-in. Legacy grants do not acquire discovery.
+    const a=catalog?{...request,...Object.fromEntries(idShape.map(k=>[k,c[k]]))}:request;
     const permission=Object.hasOwn(needed,p.kind)?needed[p.kind]:null;
-    const rights=authorize(c,a,keyHash,permission).rights;
+    const permissionSet=authorize(c,a,keyHash,permission),rights=permissionSet.rights;
+    if(catalog&&(!c.directory||!permissionSet.directory))deny();
     const state=await readJSON(file,{owner:workspaceOwner(c),spaces:[],jobs:[],audit:[]});
     if(state.owner!==workspaceOwner(c)) deny();
     state.instance??=randomUUID();
+    if(a.pin&&(!permissionSet.directory||!c.directory||state.withdrawn?.[a.pin]||
+      a.pin!==digest([state.instance,state.owner,c.directory,permissionSet])))deny();
     if(p.instance && p.instance!==state.instance) throw Error("节点登记已变化，请核对原作业");
     const save=()=>atomicJSON(file,state);
     const check=async()=>{
@@ -212,6 +226,77 @@ export async function nodeOperation(root,key,input) {
       authorize(fresh,a,keyHash,permission);
       if(digest(c)!==digest(fresh)) deny();
     };
+    if(catalog) {
+      const pin=digest([state.instance,state.owner,c.directory,permissionSet]);
+      if(p.expected&&p.expected!==pin)deny();
+      const requests=[p.summary,p.withdraw,p.observe,p.control,p.handoff].filter(Boolean).length;
+      if(requests>1||requests&&!p.expected)deny();
+      await check();
+      if(p.withdraw) {
+        if(!p.expected)deny();
+        state.withdrawn??={};
+        if(!state.withdrawn[pin]) {
+          if(Object.keys(state.withdrawn).length>=4096)throw Error("撤销记录已满，请核对节点登记");
+          state.withdrawn[pin]=Date.now();
+          await save();
+        }
+        return {withdrawn:pin};
+      }
+      if(state.withdrawn?.[pin])deny();
+      if(p.control) {
+        const action=p.control;
+        const job=state.jobs.find(j=>j.id===action.job);
+        if(!job||!rights.includes("run")||!rights.includes("control")||
+          action.kind==="take"&&job.device===a.device||action.kind==="cancel"&&job.keyHash!==keyHash)deny();
+        const event={at:Date.now(),device:a.device,member:a.member,card:a.card,kind:action.kind,
+          job:job.id,space:job.space,epoch:action.epoch,result:"pending"};
+        state.audit.push(event);
+        state.audit=state.audit.slice(-2000);
+        try {
+          await check();
+          await jobOperation({dir,c,state,a,keyHash,save,check,event},action);
+          event.result="ok";
+          return {pin,job:job.id,epoch:job.epoch,here:job.device===a.device,cancelling:!!job.cancel};
+        } finally {
+          if(event.result==="pending")event.result="failed";
+          await save();
+        }
+      }
+      if(p.handoff) {
+        const j=state.jobs.at(-1);
+        return {pin,baseline:c.baseline,decision:c.handoff?.decision||"",next:c.handoff?.next||"",
+          job:j&&{id:j.id,epoch:j.epoch,commit:j.commit,status:jobView(j,a.device).status}};
+      }
+      if(p.observe) {
+        if(!p.expected||p.summary||!rights.includes(p.observe.kind))deny();
+        const job=p.observe.kind==="logs"&&state.jobs.find(j=>j.id===p.observe.job);
+        if(p.observe.kind==="logs"&&!job)deny();
+        const {query}=await import("./query-plugins.mjs");
+        const report=await query(dir,"nodes.observe",p.observe,{dir,job,gpu:c.gpu,recheck:check});
+        await check();
+        return {pin,report};
+      }
+      if(!state.catalogued) {
+        state.catalogued=true;
+        await save();
+      }
+      const identity={node:c.node,instance:state.instance,host:c.directory.host,registration:c.directory.registration,
+        project:c.directory.project,os:process.platform,architecture:process.arch,pin,rights,expires:permissionSet.expires};
+      if(!p.summary)return identity;
+      // One configured card per node. Do not copy task text, paths, logs,
+      // other principals or remote credentials into an inventory response.
+      const details={
+        source:digest([c.room,c.card,c.repository]),owner:digest([c.room,c.member]),repository:c.repository,baseline:c.baseline,
+        at:Date.now(),runs:state.jobs.length,spaces:state.spaces.filter(s=>s.status==="ready").slice(-32)
+          .map(s=>({id:s.id,branch:s.branch,commit:s.commit})),
+        jobs:state.jobs.slice(-20).map(job=>{
+          const j=jobView(job,a.device);
+          return {id:j.id,request:j.request,epoch:j.epoch,space:j.space,status:j.status,here:j.here,check:j.check,cancelling:!!j.cancel,
+            at:j.at,heartbeat:j.heartbeat,ended:j.ended,commit:j.commit};
+        })
+      };
+      return {...identity,details};
+    }
     const event={at:Date.now(),device:a.device,member:a.member,card:a.card,kind:p.kind,
       request:p.request,
       space:p.space||state.jobs.find(j=>j.id===p.job)?.space||p.request,job:p.job,result:"pending"};
@@ -227,6 +312,9 @@ export async function nodeOperation(root,key,input) {
       const actions=rights.includes("run")?["diff",...(c.allowedTests.length?["test"]:[]),
         ...Object.keys(c.adapters).filter(k=>k==="build" || rights.includes("models"))]:[];
       return {...identity,alias:c.alias,os:process.platform,tools:c.tools,
+        ...(rights.includes("metrics")&&rights.includes("run")&&["inspect","status"].includes(p.kind)&&{
+          capacity:{...capacity(),actions:actions.filter(k=>k==="diff"||(k==="test"?c.allowedTests:c.adapters[k]?.commits)?.includes(result.detail?.head))}
+        }),
         architecture:process.arch,runtime:process.version,free:busy?0:1,actions,project:c.repository,
         gpu:c.gpu?{id:c.gpu,reserved:busy,utilization:null}:null,
         at:Date.now(),rights,maxBytes:c.maxBytes,maxSeconds:c.maxSeconds,runsLeft:Math.max(0,c.maxRuns-state.jobs.length),

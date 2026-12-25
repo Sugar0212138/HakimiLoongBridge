@@ -10,6 +10,7 @@ import {settings,stateFile,workspaceView,workspaceOwner,folder} from "./workspac
 import {launch} from "./capabilities.mjs";
 import {killProcessTreeVerified} from "./codex-runner.mjs";
 import {isPathInside} from "./project-registry.mjs";
+import {capacity,fits} from "./placement.mjs";
 
 export const runningJob=j=>["reserved","running","unknown"].includes(j.status);
 export function jobView(j,device) {
@@ -71,9 +72,15 @@ export async function jobOperation(ctx,p,s) {
       if(state.jobs.some(runningJob)) throw Error("节点有在途或待核对作业");
       if(["codex","agy"].includes(p.check) && !c.grants.some(g=>g.keyHash===ctx.keyHash && g.device===device &&
         g.rights.includes("models"))) throw Error("设备缺少模型许可");
+      if(["codex","agy"].includes(p.check)) {
+        const {adapter:admit}=await import("./adapter-access.mjs");
+        await admit(dir,p.check);
+      }
       requireInput(await workspaceView(dir,c,s),p,c);
       const adapter=await registered(c,p,dir);
       await check();
+      if(p.needs&&(!p.instance||!c.grants.some(g=>g.keyHash===ctx.keyHash&&g.device===device&&g.rights.includes("metrics"))||
+        !fits(capacity(),p.needs,c.gpu,c.tools)))throw Error("节点容量或调度授权已变化");
       job={...p,hash,device,keyHash:ctx.keyHash,node:c.node,os:process.platform,runtime:process.version,
         ownership:ctx.ownership,adapter:adapter?.stamp,tools:c.tools,tokens:["codex","agy"].includes(p.check)?null:0,
         id:randomUUID(),epoch:1,status:"reserved",at:Date.now(),heartbeat:Date.now(),bytes:0};

@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { JobService, readWebDispatchReceipts } from "../backend/job-service.mjs";
 import { reserveReview, beginReview, finishReview } from "../backend/web-results.mjs";
-import { geminiHandoffPrompt, isGeminiToolPrompt } from "../shared/gemini-prompt.mjs";
+import { isGeminiToolPrompt } from "../shared/gemini-prompt.mjs";
+import {adapter} from "../backend/adapter-access.mjs";
 import { ProjectRelay } from "../backend/project-relay.mjs";
 import { openGeminiDB } from "./gemini-db.mjs";
 import { frame, onFrames } from "./gemini-wire.mjs";
@@ -141,6 +142,7 @@ export class GeminiChannel {
     this.pendingAttend = null;
   }
   last() { return this.turns.at(-1); }
+  activeCount() { return this.turns.filter(active).length; }
   openTurn(binding = this.saved) {
     return this.turns.findLast(t => active(t) && t.profile === binding?.profile && t.conversation === binding?.url);
   }
@@ -423,6 +425,7 @@ export class GeminiChannel {
         !turn.reply || !turn.endEvidence || isGeminiToolPrompt(turn.reply) || !turn.anchor?.id ||
         !turn.anchor.displayDigest || this.db.scoped(this.saved).at(-1)?.request_id!==ref.requestId ||
         this.db.dispatches(this.saved).some(d=>d.dispatchKey===turn.dispatchKey && (d.shared || d.request_id!==ref.requestId))) return;
+    if(!await adapter(this.store.dir,"gemini").catch(()=>false))return;
     const review=await reserveReview(this.reviewService(),ref);
     if (!review || !this.canReview(turn)) return;
     const request_id=review.requestId, challenge=randomUUID();
@@ -1073,6 +1076,8 @@ export class GeminiChannel {
         return {text:receipt.summary};
       }
       if (this.pendingModels && ["send","select","refresh_page","new","model_menu"].includes(action)) throw Error("正在核对网页模型，请稍候");
+      if(["model_menu","quota","discover","new","continue_draft"].includes(action))
+        await adapter(this.store.dir,"gemini");
       if (action==="model_menu") {
         if (!this.supportsModels) throw Error("请先重新加载 ACBridge Gemini 4.2.16 或更新版本");
         if (!sameBinding(this.online,data) || !sameBinding(this.saved,data) || this.peer!==data.profile ||
@@ -1289,13 +1294,14 @@ export class GeminiChannel {
       if (active(previous)) throw Error("请先核对上一轮 Gemini 回复或发送状态");
       if (!this.saved) throw Error("请先选择 Gemini 对话");
       if (data.selection !== this.saved.url || (data.profile && data.profile !== this.saved.profile)) throw Error("选中的 Gemini 对话已变化，草稿已保留");
+      const adapterVersion=await adapter(this.store.dir,"gemini");
       if (data.taskContext) {
         if (!this.online || !this.child || !sameBinding(this.online,this.saved)) throw Error("请先连接并核对原对话");
         const {claimContext,webSessionKey}=await import("../backend/task-context.mjs");
         const {intent,prompt}=await claimContext(this.reviewService(),data.project,data.request_id,"gemini",
           webSessionKey(this.saved.profile,this.saved.url),data.text);
         this.save({request_id:data.request_id,profile:this.saved.profile,conversation:this.saved.url,landing:this.saved.landing,
-          prompt,draft:prompt,project:data.project,contextIntent:intent,relayQuery:true,relayTicket:intent.request,
+          prompt,draft:prompt,adapterVersion,project:data.project,contextIntent:intent,relayQuery:true,relayTicket:intent.request,
           status:"pending",createdAt:Date.now(),fingerprint});
         const challenge=randomUUID();
         this.challenges.set(data.request_id,challenge);
@@ -1307,15 +1313,14 @@ export class GeminiChannel {
         throw Error("这个项目的接力卡正在另一轮处理中，请等待原轮完成。");
       if (data.relay_ticket && transfer?.ticket !== data.relay_ticket) throw Error("接力卡已处理，请刷新项目");
       const draft = typeof data.draft === "string" && data.draft.length <= 32000 ? data.draft : data.text;
-      const prompt = geminiHandoffPrompt(data.text, draft, data.request_id, transfer);
-      if (prompt.length > 32000) throw Error("接力卡和消息超过网页消息长度，请缩短正文");
+      const {plan:prompt}=await adapter(this.store.dir,"gemini",{text:data.text,draft,requestId:data.request_id,transfer});
       const dispatch = !transfer?.hasJobs && typeof data.dispatchKey === "string" && /^exec-[a-f0-9-]{36}$/i.test(data.dispatchKey) &&
         typeof data.project === "string" && data.project.length <= 64 ? { dispatchKey: data.dispatchKey, project: data.project,
           ...(data.optionalDispatch === true && {optionalDispatch: true}) } : {};
       const connected = !!this.online && !!this.child;
       const project = typeof data.project === "string" && data.project.length <= 64 ? data.project : "";
       this.save({ request_id: data.request_id, profile: this.saved.profile, conversation: this.saved.url, landing: this.saved.landing, prompt, draft, ...(project && {project}), ...(transfer && {relayTicket: transfer.ticket, relayQuery: transfer.hasJobs}),
-        status: connected ? "pending" : "rejected", createdAt: Date.now(), fingerprint, ...dispatch,
+        status: connected ? "pending" : "rejected", createdAt: Date.now(), fingerprint, adapterVersion, ...dispatch,
         ...(!connected && { detail: "原配置或对话未连接，草稿已保存，未授权点击" }) });
       if (!connected) return this.state();
       const challenge = randomUUID();

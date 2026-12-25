@@ -1,0 +1,22 @@
+{
+  "format": "bridge.official/1",
+  "id": "bridge.materials",
+  "title": "申请材料 · 面试核对",
+  "version": "1.1.0",
+  "coreApi": 1,
+  "dataVersion": 1,
+  "platforms": [
+    "win32-x64",
+    "darwin-arm64",
+    "linux-x64",
+    "linux-arm64"
+  ],
+  "permissions": [
+    "profile.approved"
+  ],
+  "requires": {},
+  "rules": {
+    "question": "请用这项依据说明个人贡献和团队分工",
+    "result": "项目取得的结果为 "
+  }
+}

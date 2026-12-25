@@ -1,6 +1,7 @@
 import { harnessControls } from "./harness.js";
 import { stageGuide,workflowPicker,type Workflow } from "./task-workflows.js";
 import { exploreRequirements } from "./requirement-exploration.js";
+import { writingPanel } from "./writing-memory.js";
 
 type Target="agy"|"gemini"|"codex";
 type Purpose="writing"|"research";
@@ -9,12 +10,15 @@ type Preview={ticket:string;bytes:number;prompt:string;remaining:number;omitted:
   delta?:{verified:boolean;reused:string[]};
   order?:{cwd:string;files:string[];verification:string[]}};
 type Suggestions={
+  capabilities?:{descriptorBytes:number;entries:{name:string;title:string;source?:string;version?:string;
+    reason:string;gap?:string}[]};
   skills:{id:string;title:string;reason:string;requires:string[];bytes:number;version:string;
     external?:boolean;section?:string;excerpt?:boolean;rank?:number}[];
   notes:{id:string;title:string;reason:string;source:string;revision:number;evidence?:string}[];
 };
 export type ContextDelivery=(project:string,target:Target,packet:Preview,binding?:Session|null)=>Promise<void>;
 type Task={id:string;revision:number;goal:string;constraints:string;decisions:string;next:string;workflowStage?:string;
+  writingAccepted?:string;writingRoot?:boolean;
   previousGoal?:string;openOrder?:{id:string;job?:string;status:string;running:boolean;round:number};
   purpose:Purpose;targets:Target[];jobs:string[];notes:string[];
   bindings:{session:string;target:Target}[];pending?:{request:string;target:Target};
@@ -40,8 +44,15 @@ function permissions(initial:Target[]=[]){
   return {row,read:()=>controls.filter(c=>c.toggle.input.checked).map(c=>c.id)};
 }
 
-function showSuggestions(host:HTMLElement,{skills,notes}:Suggestions,adjust?:(skill:Suggestions["skills"][number])=>HTMLElement) {
+function showSuggestions(host:HTMLElement,{skills,notes,capabilities}:Suggestions,adjust?:(skill:Suggestions["skills"][number])=>HTMLElement) {
   host.replaceChildren();
+  if(capabilities) {
+    host.append(hint("本轮能力 · 仅供本机核对，实际操作另验权限。目录摘要 "+capabilities.descriptorBytes+" 字节，不附入提示词。"));
+    for(const item of capabilities.entries) {
+      const source=item.source==="builtin"?"官方内置":item.source;
+      host.append(hint([item.title,item.reason,source&&source+" "+item.version,item.gap||"已启用"].filter(Boolean).join(" · ")));
+    }
+  }
   const skillRows=skills.map(item=>({...item,toggle:box(item.external?"外部 · "+item.title+"（"+item.id+"）":item.title,!item.external)}));
   const noteRows=notes.map(item=>({...item,toggle:box(item.title,false)}));
   if (!skills.length && !notes.length) host.append(hint("未找到相关的已启用 Skill 或有效项目资料，可直接预览。"));
@@ -71,10 +82,12 @@ function showSuggestions(host:HTMLElement,{skills,notes}:Suggestions,adjust?:(sk
 }
 
 export async function showTaskContext(project:string,gemini:boolean,binding:Session|null|undefined,
-  invoke:Invoke,deliver:ContextDelivery) {
+  invoke:Invoke,deliver:ContextDelivery,initial?:{registration:string;task?:string}) {
   if (document.getElementById("bridge-harness")) return;
   const api=<T>(context:Record<string,unknown>)=>invoke<T>("app_project_relay",{project_id:project,context});
   let state=await api<State>({op:"list"});
+  if(initial&&(initial.registration!==state.registration||initial.task&&!state.tasks.some(t=>t.id===initial.task)))
+    throw Error("项目或任务已变化，请从项目中心重新选择");
   if (document.getElementById("bridge-harness")) return;
   const dialog=element("dialog","","delwo-dialog harness");
   dialog.id="bridge-harness";dialog.setAttribute("aria-label","任务上下文");
@@ -201,7 +214,9 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     body.append(editor);
     if (explore) openExplorer();
     if (!task) return;
-    body.append(hint("修订 "+task.revision+" · 已关联 "+task.bindings.length+" 段对话"),
+    const revisionLabel=()=>"修订 "+task.revision+" · 已关联 "+task.bindings.length+" 段对话";
+    const revisionHint=hint(revisionLabel());
+    body.append(revisionHint,
       button("刷新原任务",feedback,()=>{if (discard()) return reload(id);}));
     const openOrder=task.openOrder;
     if (openOrder) {
@@ -254,6 +269,12 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
       }));
     }
     body.append(prefs);
+    if(task.purpose==="writing") body.append(writingPanel(task,workflows,()=>{
+      if(dirty||current!==version||!dialog.open) throw Error("请先保存任务或重新打开");
+      clearSelection();
+    },!!(state.preferences.user.writing?.text||state.preferences.project.writing?.text),()=>{
+      revisionHint.textContent=revisionLabel();
+    }));
     const send=group("本轮上下文",true);
     const dest=pick([[gemini?"gemini":"agy",gemini?"协作 · Gemini 当前对话":"协作 · AGY 只读接手"],
       ["codex","执行 · Codex 新建只读任务"],["order","准备执行 · Codex 工单草稿"]]);
@@ -271,6 +292,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
     prompt.oninput=()=>{drafts.set(draftKey,prompt.value);};
     const omit=box("本次排除可选记忆"),noPref=box("本次排除长期偏好");
     const incremental=box("原对话未压缩或重建，本轮复用已送达的相同记录");
+    const aside=box("仅这次讨论 · 保留任务要点，不附偏好、可选资料或 Skill，不扣临时轮数");
     const view=element("div"),choices=element("div");
     let readChoices:ReturnType<typeof showSuggestions>|undefined;
     let generation=0;
@@ -282,13 +304,21 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
       if (!choices.contains(event.target as Node)) clearSelection();
       else {generation++;view.replaceChildren();}
     };
+    const recommendButton=button("推荐 Skill 与资料",feedback,()=>recommend());
+    const syncAside=()=>{
+      for(const control of [omit.input,noPref.input,incremental.input,recommendButton]) control.disabled=aside.input.checked;
+      ephemeral.hidden=aside.input.checked||dest.value==="order";
+    };
+    aside.input.onchange=syncAside;
     const sync=()=>{
       clearSelection();
       incremental.input.checked=false;
       incremental.row.hidden=dest.value!=="gemini" && (dest.value!=="agy" || !threads.value);
       webRow.hidden=dest.value!=="gemini";agyRow.hidden=dest.value!=="agy";
       orderFields.hidden=dest.value!=="order";
-      ephemeral.hidden=dest.value==="order";
+      aside.row.hidden=dest.value==="order"||dest.value==="codex";
+      aside.input.checked=false;
+      syncAside();
       rounds.disabled=dest.value==="codex" || dest.value==="order";
       const orderPrompt="请按已确认目标和工单范围实施，逐项验证并报告变更、未通过项和剩余风险。";
       if (dest.value==="order" && prompt.value===defaultPrompt) prompt.value=orderPrompt;
@@ -334,7 +364,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
         readChoices=undefined;choices.replaceChildren();view.replaceChildren();
         const recipient=await receiver();
         const query={...recipient,caller:caller.value||undefined,prompt:prompt.value,omitNotes:omit.input.checked};
-        const result=await api<Suggestions>({op:"recommend",...query});
+        const result=await api<Suggestions>({op:"recommend",...query,includeCapabilities:true});
         if(version!==current||seq!==generation||!dialog.open)return;
         const rate=async(rating:{id:string;version:string;prefer:boolean}|null)=>{
           if(dirty || version!==current || !dialog.open) throw Error("请刷新任务后重新推荐");
@@ -351,9 +381,9 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
         if(task.workflowStage) choices.append(hint("排序只影响本任务当前阶段。调整后请重新勾选本轮资料。"),
           button("恢复本阶段默认排序",feedback,()=>rate(null)));
     };
-    send.append(field("本轮要求",prompt),omit.row,noPref.row,incremental.row,
+    send.append(field("本轮要求",prompt),aside.row,omit.row,noPref.row,incremental.row,
       hint("可按本轮要求在本机筛选，不调用模型。启用专项请到「任务与授权 → 网页授权与独立检查 → 项目 Skill 注册表」。"),
-      button("推荐 Skill 与资料",feedback,recommend),choices,
+      recommendButton,choices,
       button("预览本轮内容",feedback,async()=>{
         if(dirty)throw Error("请先保存任务修改");
         const seq=++generation;
@@ -363,7 +393,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
         if (order && (!order.files.length || !order.verification.length)) throw Error("请先填写执行范围和验收条件。");
         const packet=await api<Preview>({op:"preview",...recipient,caller:caller.value||undefined,prompt:prompt.value,
           omitNotes:omit.input.checked,omitPreferences:noPref.input.checked,selection:readChoices?.(),order,
-          ...(incremental.input.checked && {incremental:true})});
+          ...(aside.input.checked?{aside:true}:incremental.input.checked?{incremental:true}:{})});
         if(version!==current||seq!==generation||!dialog.open)return;
         if (!!order!==!!packet.order) throw Error("请更新 Bridge 后重新预览。");
         if(packet.delta) view.append(hint(packet.delta.verified?
@@ -371,8 +401,9 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
           "未确认连续的原回执，已恢复完整组装。"));
         if (packet.order) view.append(element("strong","工单草稿 · "+packet.order.cwd),
           element("pre","范围\n"+packet.order.files.join("\n")+"\n验收条件\n"+packet.order.verification.join("\n")));
-        view.append(hint(names[recipient.target]+" · 附加 "+packet.bytes+" 字节 · 临时要求剩余 "+packet.remaining+
-          " 轮"+(packet.omitted.length?" · 未纳入 "+packet.omitted.join("、"):"")+
+        view.append(hint(names[recipient.target]+" · 附加 "+packet.bytes+" 字节"+
+          (aside.input.checked?" · 仅这次讨论，未使用临时要求":" · 临时要求剩余 "+packet.remaining+" 轮")+
+          (packet.omitted.length?" · 未纳入 "+packet.omitted.join("、"):"")+
           (packet.order?" · 确认后以下资料会保存到本机工单，不附加临时要求":
             recipient.target==="codex"?" · 派发时另附标准只读工单编号和目标":"")),element("pre",packet.prompt),
           button(packet.order?"确认创建工单草稿":recipient.target==="codex"?"确认新建只读执行":"确认发送并接手",feedback,async()=>{
@@ -392,7 +423,7 @@ export async function showTaskContext(project:string,gemini:boolean,binding:Sess
       }),view);
     body.append(send);
   }
-  void render();
+  void render(initial?.task);
   document.body.append(dialog);
   dialog.showModal();
 }

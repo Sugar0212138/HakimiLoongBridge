@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "durationMs": 21600000,
+  "conditions": "one location, remote job, no busy local job",
+  "delayMs": 200,
+  "concurrentReaders": 10,
+  "probes": 1,
+  "localMs": 0.5263999999999669,
+  "completeMs": 204.41649999999993,
+  "results": [
+    {
+      "resourceMode": "eco",
+      "scenario": "active",
+      "tickMs": 20000,
+      "requests": 1080,
+      "simulatedBodyBytes": 133920
+    },
+    {
+      "resourceMode": "eco",
+      "scenario": "offline",
+      "tickMs": 20000,
+      "requests": 363,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "eco",
+      "scenario": "hidden",
+      "tickMs": 60000,
+      "requests": 0,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "eco",
+      "scenario": "hiddenOptIn",
+      "tickMs": 60000,
+      "requests": 360,
+      "simulatedBodyBytes": 44640
+    },
+    {
+      "resourceMode": "balanced",
+      "scenario": "active",
+      "tickMs": 10000,
+      "requests": 2160,
+      "simulatedBodyBytes": 267840
+    },
+    {
+      "resourceMode": "balanced",
+      "scenario": "offline",
+      "tickMs": 10000,
+      "requests": 364,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "balanced",
+      "scenario": "hidden",
+      "tickMs": 30000,
+      "requests": 0,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "balanced",
+      "scenario": "hiddenOptIn",
+      "tickMs": 30000,
+      "requests": 720,
+      "simulatedBodyBytes": 89280
+    },
+    {
+      "resourceMode": "fast",
+      "scenario": "active",
+      "tickMs": 2500,
+      "requests": 8640,
+      "simulatedBodyBytes": 1071360
+    },
+    {
+      "resourceMode": "fast",
+      "scenario": "offline",
+      "tickMs": 2500,
+      "requests": 364,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "fast",
+      "scenario": "hidden",
+      "tickMs": 5000,
+      "requests": 0,
+      "simulatedBodyBytes": 0
+    },
+    {
+      "resourceMode": "fast",
+      "scenario": "hiddenOptIn",
+      "tickMs": 5000,
+      "requests": 720,
+      "simulatedBodyBytes": 89280
+    }
+  ]
+}

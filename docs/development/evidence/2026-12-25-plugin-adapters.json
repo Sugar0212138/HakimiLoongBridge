@@ -1,0 +1,340 @@
+{
+  "node": "v24.14.1",
+  "platform": "win32",
+  "arch": "x64",
+  "monitorBytes": 1254758,
+  "runs": [
+    {
+      "off": {
+        "mode": "eco",
+        "projects": 0,
+        "bootMs": 392.81,
+        "coldMs": 11.24,
+        "p95": 0.45,
+        "baselineMiB": 92.49,
+        "peakMiB": 93.49,
+        "idleMiB": 93.66,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "eco",
+        "projects": 0,
+        "bootMs": 393.38,
+        "coldMs": 12.31,
+        "p95": 0.49,
+        "baselineMiB": 92.63,
+        "firstListMs": 24.05,
+        "dbBytes": 12288,
+        "nextListMs": 1.43,
+        "peakMiB": 94.24,
+        "idleMiB": 94.98,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 1.32
+    },
+    {
+      "off": {
+        "mode": "balanced",
+        "projects": 0,
+        "bootMs": 415.85,
+        "coldMs": 11.91,
+        "p95": 0.48,
+        "baselineMiB": 92.91,
+        "peakMiB": 93.7,
+        "idleMiB": 93.91,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "balanced",
+        "projects": 0,
+        "bootMs": 396.01,
+        "coldMs": 12.36,
+        "p95": 0.59,
+        "baselineMiB": 92.75,
+        "firstListMs": 22.78,
+        "dbBytes": 12288,
+        "nextListMs": 1.29,
+        "peakMiB": 94.54,
+        "idleMiB": 94.67,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.76
+    },
+    {
+      "off": {
+        "mode": "fast",
+        "projects": 0,
+        "bootMs": 416.82,
+        "coldMs": 11.87,
+        "p95": 0.44,
+        "baselineMiB": 92.32,
+        "peakMiB": 93.23,
+        "idleMiB": 93.39,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "fast",
+        "projects": 0,
+        "bootMs": 439.83,
+        "coldMs": 13.07,
+        "p95": 0.46,
+        "baselineMiB": 92.61,
+        "firstListMs": 22.56,
+        "dbBytes": 12288,
+        "nextListMs": 1.27,
+        "peakMiB": 94.3,
+        "idleMiB": 95.25,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 1.86
+    },
+    {
+      "off": {
+        "mode": "balanced",
+        "projects": 100,
+        "bootMs": 413.23,
+        "coldMs": 77.38,
+        "p95": 2.52,
+        "baselineMiB": 92.5,
+        "peakMiB": 110.17,
+        "idleMiB": 109.1,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "balanced",
+        "projects": 100,
+        "bootMs": 389.03,
+        "coldMs": 82.85,
+        "p95": 2.18,
+        "baselineMiB": 92.73,
+        "firstListMs": 23.45,
+        "dbBytes": 12288,
+        "nextListMs": 1.22,
+        "peakMiB": 110.29,
+        "idleMiB": 109.93,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.83
+    },
+    {
+      "off": {
+        "mode": "fast",
+        "projects": 100,
+        "bootMs": 407.28,
+        "coldMs": 77.8,
+        "p95": 2.44,
+        "baselineMiB": 92.82,
+        "peakMiB": 110.51,
+        "idleMiB": 109.68,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "fast",
+        "projects": 100,
+        "bootMs": 378.49,
+        "coldMs": 80.14,
+        "p95": 2.36,
+        "baselineMiB": 92.3,
+        "firstListMs": 24.38,
+        "dbBytes": 12288,
+        "nextListMs": 1.44,
+        "peakMiB": 110.04,
+        "idleMiB": 109.79,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.11
+    },
+    {
+      "off": {
+        "mode": "eco",
+        "projects": 100,
+        "bootMs": 385.93,
+        "coldMs": 80.95,
+        "p95": 2.38,
+        "baselineMiB": 92.59,
+        "peakMiB": 110.15,
+        "idleMiB": 109.35,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "eco",
+        "projects": 100,
+        "bootMs": 389.09,
+        "coldMs": 83.03,
+        "p95": 7.92,
+        "baselineMiB": 92.65,
+        "firstListMs": 23.27,
+        "dbBytes": 12288,
+        "nextListMs": 1.96,
+        "peakMiB": 110.09,
+        "idleMiB": 109.59,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.24
+    },
+    {
+      "off": {
+        "mode": "fast",
+        "projects": 1000,
+        "bootMs": 425.64,
+        "coldMs": 466.08,
+        "p95": 15.45,
+        "baselineMiB": 92.87,
+        "peakMiB": 162.17,
+        "idleMiB": 161.27,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "fast",
+        "projects": 1000,
+        "bootMs": 402.14,
+        "coldMs": 469.8,
+        "p95": 14.74,
+        "baselineMiB": 92.72,
+        "firstListMs": 23.88,
+        "dbBytes": 12288,
+        "nextListMs": 1.36,
+        "peakMiB": 162.8,
+        "idleMiB": 161.74,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.47
+    },
+    {
+      "off": {
+        "mode": "eco",
+        "projects": 1000,
+        "bootMs": 417.03,
+        "coldMs": 505.27,
+        "p95": 16.2,
+        "baselineMiB": 92.42,
+        "peakMiB": 161.88,
+        "idleMiB": 161.03,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "eco",
+        "projects": 1000,
+        "bootMs": 509.85,
+        "coldMs": 460.18,
+        "p95": 26.71,
+        "baselineMiB": 92.82,
+        "firstListMs": 22.21,
+        "dbBytes": 12288,
+        "nextListMs": 1.39,
+        "peakMiB": 159.5,
+        "idleMiB": 159.53,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": -1.5
+    },
+    {
+      "off": {
+        "mode": "balanced",
+        "projects": 1000,
+        "bootMs": 434.67,
+        "coldMs": 565.85,
+        "p95": 16.21,
+        "baselineMiB": 92.14,
+        "peakMiB": 161.75,
+        "idleMiB": 160.94,
+        "feedbackModules": 0,
+        "traffic": 0
+      },
+      "on": {
+        "mode": "balanced",
+        "projects": 1000,
+        "bootMs": 384.92,
+        "coldMs": 460.08,
+        "p95": 15.51,
+        "baselineMiB": 92.71,
+        "firstListMs": 21.84,
+        "dbBytes": 12288,
+        "nextListMs": 1.55,
+        "peakMiB": 162.48,
+        "idleMiB": 161.63,
+        "feedbackModules": 2,
+        "traffic": 0
+      },
+      "idleDeltaMiB": 0.69
+    }
+  ],
+  "firstInteraction": [
+    {
+      "mode": "classic",
+      "count": 0,
+      "samples": [
+        294.5,
+        288.9,
+        299.2
+      ],
+      "medianMs": 294.5
+    },
+    {
+      "mode": "classic",
+      "count": 100,
+      "samples": [
+        335.7,
+        327.7,
+        334.4
+      ],
+      "medianMs": 334.4
+    },
+    {
+      "mode": "classic",
+      "count": 1000,
+      "samples": [
+        790.1,
+        799.2,
+        826.9
+      ],
+      "medianMs": 799.2
+    },
+    {
+      "mode": "studio",
+      "count": 0,
+      "samples": [
+        249.4,
+        288.3,
+        273.1
+      ],
+      "medianMs": 273.1
+    },
+    {
+      "mode": "studio",
+      "count": 100,
+      "samples": [
+        293.3,
+        317.5,
+        383.5
+      ],
+      "medianMs": 317.5
+    },
+    {
+      "mode": "studio",
+      "count": 1000,
+      "samples": [
+        774.1,
+        692.2,
+        751.8
+      ],
+      "medianMs": 751.8
+    }
+  ]
+}

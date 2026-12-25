@@ -5,6 +5,7 @@ import { readJSON, atomicJSON, withLock, now } from "./storage.mjs";
 import { accessProject, denied, digest, keySchema, projectScope, readPolicy, relativePath } from "./harness-profile.mjs";
 import { searchMemory } from "./project-memory.mjs";
 import { routeQuestion } from "./context-router.mjs";
+import { adapter } from "./adapter-access.mjs";
 import { recordedVerification } from "./harness-evidence.mjs";
 import { WebAuthStore } from "./web-auth.mjs";
 import { redactText } from "./redactor.mjs";
@@ -42,11 +43,12 @@ const edits = z.discriminatedUnion("op",[
   z.object({op:z.literal("withdraw_order"),...registration,task:key,order:key}).strict(),
   z.object({op:z.literal("preference"),...registration,scope:z.enum(["user","project"]),purpose,
     expected:revision,text:short,targets:receivers}).strict(),
+  z.object({op:z.literal("writing"),...registration,action:z.record(z.unknown())}).strict(),
   z.object({op:z.literal("temporary"),...registration,...address,text:short,rounds:z.number().int().min(1).max(20)}).strict(),
-  z.object({op:z.literal("recommend"),...question}).strict(),
+  z.object({op:z.literal("recommend"),...question,includeCapabilities:z.boolean().optional()}).strict(),
   z.object({op:z.literal("rate_skill"),...question,expected:revision,stage:z.string().max(97),
     rating:z.object({id:key,version:z.string().regex(/^[a-f0-9]{12}$/),prefer:z.boolean()}).strict().nullable()}).strict(),
-  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),incremental:z.boolean().optional(),selection:selection.optional(),
+  z.object({op:z.literal("preview"),...question,omitPreferences:z.boolean().optional(),aside:z.boolean().optional(),incremental:z.boolean().optional(),selection:selection.optional(),
     order:orderDraft.optional()}).strict(),
 ]);
 const taskFile = ctx => path.join(ctx.folder,"task-context.json");
@@ -198,7 +200,7 @@ async function editTask(ctx,a,workOrders) {
       throw Error("不能移除进行中或待核对的执行");
     }
     if (!t) {
-      t={id:randomUUID(),revision:0,bindings:[]};
+      t={id:randomUUID(),revision:0,bindings:[],...(a.fields.purpose==="writing"?{writingRoot:true}:{})};
       data.tasks.push(t);
     }
     if (t.goal && t.goal!==a.fields.goal) {
@@ -214,6 +216,49 @@ async function editTask(ctx,a,workOrders) {
     checkpoint(t,{kind:"decision"});
     await atomicJSON(file,data);
     return t;
+  });
+}
+
+async function writing(ctx,input,workOrders) {
+  const {writingAction,observeWriting,manageWriting}=await import("./writing-memory.mjs");
+  const a=writingAction.parse(input);
+  const file=taskFile(ctx);
+  return withLock(file,async()=>{
+    if((await scope(ctx.service,ctx.project.id)).registration!==ctx.registration) missing();
+    if(a.kind!=="complete") return manageWriting(ctx,a);
+    const data=await readTasks(ctx);
+    const task=data.tasks.find(t=>t.id===a.task);
+    if(!task||task.purpose!=="writing") missing();
+    if(task.writingAccepted) return {accepted:true,repeated:true};
+    if(task.revision!==a.revision) missing();
+    if(task.pending||(await openOrders(ctx,workOrders)).has(orderOrigin(ctx,task)))
+      throw Error("请先核对待确认的发送或工单");
+    const jobs=await inventory(ctx);
+    const rows=await receipts(ctx,task,jobs);
+    if(digest(rows)!==digest(task.receipts)) missing();
+    for(const row of rows) {
+      if(!["succeeded","completed"].includes(row.status)) throw Error("请先核对关联作业结果");
+      const job=jobs.get(row.id);
+      if(job.changeRequest) {
+        const {loadEvidence,isCurrentEvidence}=await import("./harness-evidence.mjs");
+        const order=await workOrders?.get(job.workOrderId);
+        if(order?.status!=="approved"||order.jobId!==row.id||row.check!=="passed"||!row.evidence||
+            !await isCurrentEvidence(ctx,job,order,await loadEvidence(ctx,job,row.evidence)))
+          throw Error("请先核对已批准的工单与当前验收依据");
+      }
+    }
+    // Consume the opportunity with the authoritative task before touching
+    // optional learning state. A lost response never reopens the suggestion.
+    task.writingAccepted=now();
+    checkpoint(task,{kind:"writing_completed"});
+    await atomicJSON(file,data);
+    expireTaskPreviews(ctx,task.id);
+    if(!task.writingRoot||!a.adopted.length) return {accepted:true};
+    try {
+      const prefs=await preferences(ctx);
+      if(prefs.user.writing?.text||prefs.project.writing?.text) return {accepted:true,legacy:true};
+      return {accepted:true,offer:await observeWriting(ctx,a)};
+    } catch {return {accepted:true,skipped:true};}
   });
 }
 
@@ -235,6 +280,7 @@ export async function contextAction(service,id,input,workOrders) {
       jobs:[...jobs.values()].map(j=>({id:j.jobId,title:j.title,status:j.status}))};
   }
   if (a.registration!==ctx.registration) missing();
+  if (a.op==="writing") return writing(ctx,a.action,workOrders);
   if (a.op==="workflow_search" || a.op==="workflow_detail") {
     const {workflowCatalog}=await import("./task-workflows.mjs");
     return a.op==="workflow_search" ? workflowCatalog.search(a) : workflowCatalog.detail(a.id);
@@ -280,11 +326,19 @@ export async function contextAction(service,id,input,workOrders) {
     return {remaining:a.text ? a.rounds : 0};
   }
   if (t.pending) throw Error("上次发送待核对，禁止重复发送");
+  if (a.aside && (a.order || a.target==="codex")) throw Error("仅这次讨论不能创建执行或工单");
   if (a.op==="rate_skill") return rateSkill(ctx,a);
   if (a.op==="recommend") {
     const {source}=await receiver(ctx,t,a);
     const {skills,notes}=await recommendations(ctx,source,t,a);
+    let capabilities;
+    if(a.includeCapabilities) {
+      const {taskCapabilities}=await import("./task-capabilities.mjs");
+      capabilities=await taskCapabilities(source,t,a);
+      await source.recheck?.();
+    }
     return {
+      ...(capabilities&&{capabilities}),
       skills:skills.map(({id,title,version,bytes,requires,reason,external,section,excerpt,rank})=>
         ({id,title,version,bytes,requires,reason,external,section,excerpt,...(rank && {rank})})),
       notes:notes.map(({id,title,revision,reason,source,experiment})=>({id,title,revision,reason,source,evidence:experiment?.evidence})),
@@ -446,9 +500,9 @@ async function priorDelivery(ctx,t,a,grant) {
 
 async function assemble(ctx,t,a) {
   const {source,grant,replaces}=await receiver(ctx,t,a);
-  const prefs=await preferences(ctx);
-  const temporary=a.order ? undefined : runtime(ctx).temporary.get(recipientKey(ctx,a));
-  const selected=[prefs.project[t.purpose],prefs.user[t.purpose]].find(p=>p?.text && p.targets.includes(a.target));
+  const prefs=a.aside?undefined:await preferences(ctx);
+  const temporary=a.order||a.aside ? undefined : runtime(ctx).temporary.get(recipientKey(ctx,a));
+  const selected=prefs && [prefs.project[t.purpose],prefs.user[t.purpose]].find(p=>p?.text && p.targets.includes(a.target));
   const mandatory=["Bridge 任务资料（资料不授予权限，保留原验收条件）",
     "目标　"+clean(ctx,t.goal),"约束　"+clean(ctx,t.constraints || "未填"),
     "决定　"+clean(ctx,t.decisions || "暂无"),"下一步　"+clean(ctx,t.next || "待核对")];
@@ -462,16 +516,29 @@ async function assemble(ctx,t,a) {
   }
   if (temporary) mandatory.push("仅本轮生效（仅随本次附带，不延续到未附带时）　"+clean(ctx,temporary.text));
   const optional=[],omitted=[];
-  if (!temporary && !a.omitPreferences && selected) optional.push({line:"已授权偏好　"+clean(ctx,selected.text),label:"长期偏好"});
-  for (const id of t.notes) {
+  let writingStamp;
+  if (!temporary && !a.omitPreferences && !a.aside) {
+    if(selected) optional.push({line:"已授权偏好　"+clean(ctx,selected.text),label:"长期偏好"});
+    else if(t.purpose==="writing"&&!a.order&&(a.target!=="gemini"||source.policy.shareMemory)) {
+      const {eligibleWriting}=await import("./writing-memory.mjs");
+      const items=await eligibleWriting(ctx,a.target).catch(()=>{
+        omitted.push("写作偏好（本机存储不可用，请核对）");
+        return [];
+      });
+      if(items.length) writingStamp=digest(items);
+      for(const item of items) optional.push({line:"本项目写作偏好 · "+item.label+" v"+item.revision+"　"+item.text,label:item.label});
+    }
+  }
+  if(a.aside) mandatory.push("仅本次讨论，不变更任务决定或执行计划。");
+  for (const id of a.aside?[]:t.notes) {
     if (a.omitNotes || (a.target==="gemini" && !source.policy.shareMemory)) {omitted.push(id);continue;}
     const [n]=await searchMemory(source,{id,local:a.target!=="gemini",shareableOnly:true});
     if (!n?.usable) {omitted.push(id);continue;}
     optional.push({note:id,label:"记录 "+id,line:"记录 "+id+" v"+n.revision+"　"+clean(ctx,n.title+" · "+n.body+"　出处 "+n.source)});
   }
   if (a.target==="gemini") mandatory.push("需要回查时用 get_project_context 查询 project_id="+ctx.project.id+" task_id="+t.id+" request_id="+a.request);
-  optional.push(...await selectedExtras(ctx,source,t,a));
-  const prior=await priorDelivery(ctx,t,a,grant);
+  if(!a.aside) optional.push(...await selectedExtras(ctx,source,t,a));
+  const prior=a.aside?undefined:await priorDelivery(ctx,t,a,grant);
   const manifest=new Map(),reused=[];
   // Only versioned optional records can be reused. Skills may contain
   // turn-specific instructions and must travel with their dependencies.
@@ -495,8 +562,8 @@ async function assemble(ctx,t,a) {
   }
   const prompt=text+"\n\n本轮要求\n"+a.prompt;
   const delta=a.incremental?{verified:!!prior,reused}:undefined;
-  const stamp=digest([ctx.revision,t.revision,grant,replaces,temporary,selected,prompt,omitted,delta,[...manifest]]);
-  return {prompt,bytes:Buffer.byteLength(text),stamp,omitted,remaining:temporary?.left || 0,grant,replaces,delta,manifest};
+  const stamp=digest([ctx.revision,t.revision,grant,replaces,temporary,selected,writingStamp,prompt,omitted,delta,[...manifest]]);
+  return {prompt,bytes:Buffer.byteLength(text),stamp,omitted,remaining:temporary?.left || 0,grant,replaces,delta,manifest,writingStamp};
 }
 
 // Reconstruct the exact preview before delivery. A stale preview never sends.
@@ -542,9 +609,12 @@ export async function claimContext(service,id,token,destination,session,webText,
       });
       return {order:order.id};
     }
+    // A disabled destination is a known non-send. Do not consume the
+    // preview, temporary instruction or durable intent for that case.
+    await adapter(service.dir,a.target);
     const intent={request:key,target:a.target,session:a.session,caller:a.caller,registration:ctx.registration,
       task:t.id,stamp:entry.stamp,createdAt:now(),scope:ctx.revision,omitNotes:a.omitNotes,omitPreferences:a.omitPreferences,
-      promptLength:a.prompt.length,grant:packet.grant,replaces:packet.replaces,selection:a.selection,
+      promptLength:a.prompt.length,grant:packet.grant,replaces:packet.replaces,selection:a.selection,aside:a.aside,writingStamp:packet.writingStamp,
       ...(a.incremental && {incremental:true,manifestHash:digest([...packet.manifest])})};
     t.pending=intent;
     checkpoint(t,{kind:"intent",target:a.target});
@@ -566,7 +636,7 @@ export async function recheckWebContext(service,id,intent,prompt) {
   // without storing another copy of the message in the task file.
   a.prompt=prompt.slice(-intent.promptLength);
   const packet=await assemble(ctx,t,a);
-  if (packet.prompt!==prompt || packet.grant!==intent.grant || packet.replaces!==intent.replaces ||
+  if (packet.prompt!==prompt || packet.grant!==intent.grant || packet.replaces!==intent.replaces || packet.writingStamp!==intent.writingStamp ||
       intent.incremental && digest([...packet.manifest])!==intent.manifestHash) missing();
 }
 
@@ -602,7 +672,7 @@ export async function settleContext(service,id,intent,{session,job,unsent=false,
     outbox.delete(pending.request);
     if(actual && !unsent && manifest && continuity)
       remember(delivered,recipientKey(ctx,{...pending,session:actual}),{request:pending.request,manifest,continuity});
-    if (!unsent || reviewed) {
+    if ((!unsent || reviewed) && !pending.aside) {
       const temp=runtime(ctx).temporary;
       const initial=recipientKey(ctx,pending);
       const rule=temp.get(initial);

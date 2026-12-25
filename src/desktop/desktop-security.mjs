@@ -108,6 +108,12 @@ export function assertValidDesktopToolCall(payload) {
 }
 
 export function requiresDangerConfirmation(name, args = {}) {
+  if(name==="app_project_relay" && args.context?.op==="writing") {
+    const change=args.context.action;
+    if(change?.kind==="save" && Array.isArray(change.targets) && change.targets.length)
+      return {title:"确认写作偏好范围",message:"允许在项目 "+args.project_id+" 的写作任务中向 "+
+        change.targets.join("、")+" 附带这条偏好？发送前仍需预览。"};
+  }
   if(name==="app_project_relay" && args.collaboration?.op==="objective") {
     const a=args.collaboration.action;
     const names={bind:"确认来源范围",approve:"将获准证据交付至本机工作空间",revise:"调整目标并重新核对引用",unbind:"移除项目关联",

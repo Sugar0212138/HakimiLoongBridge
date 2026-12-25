@@ -131,7 +131,7 @@ export async function collaborationAction(service,id,input,workOrders) {
     return objectiveAction(ctx,a.action,async(source,ref,action)=>{
       const current=await scope(service,source);
       return collaborationAction(service,source,{op:"code",registration:current.registration,
-        binding:ref.binding,card:ref.card,action},workOrders);
+        binding:ref.binding,card:ref.card,action:ref.position&&action.op==="node"?{...action,position:ref.position}:action},workOrders);
     });
   }
   const privacy={projectRoot:ctx.cwd,extraSecrets:service.getSecrets?.() || []};

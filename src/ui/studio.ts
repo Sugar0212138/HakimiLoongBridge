@@ -549,6 +549,9 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
           <button id="st-btn-new" class="st-new-btn" type="button" title="新建主控或 Codex 对话">${ICO.plus}<span>新建</span></button>
         </div>
         <nav class="st-nav" aria-label="Studio Navigation">
+          <button type="button" class="st-nav-item" data-project-center-open>
+            <span class="st-nav-left"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 4h7v6H3zM14 4h7v6h-7zM3 14h7v6H3zM14 14h7v6h-7z"/></svg><span>项目中心</span></span>
+          </button>
           <button class="st-nav-item" data-st-nav="overseer" type="button">
             <span class="st-nav-left">${ICO.chat}<span>主控</span></span>
             <span id="st-cnt-ov" class="st-nav-meta"></span>
@@ -4803,13 +4806,16 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     newInp?.focus();
   }
 
-  function openNewWithDraft(target: NewTarget, cwd: string | undefined, draft: string): void {
+  function openNewWithDraft(target: NewTarget, cwd: string | undefined, draft: string, fromCenter=false): void {
+    const gemini=fromCenter&&ctx.getSnapshot()?.settings.activeController==="gemini";
+    if(fromCenter&&!gemini&&draftTexts.get("__new__"))throw Error("请先处理工作台已有的新对话草稿");
+    if(fromCenter)newCwd="";
     creatingNew = true;
     newTarget = target;
     newResumeAgyConv = null;
     nav = target === "overseer" ? "overseer" : "orders";
     if (cwd) newCwd = cwd;
-    draftTexts.set("__new__", draft);
+    if(!gemini)draftTexts.set("__new__", draft);
     mountedStageKey = "";
     lastStageContentKey = "";
     const snap = ctx.getSnapshot();
@@ -4829,5 +4835,5 @@ export function createStudioFrontend(root: HTMLElement, ctx: StudioHostBridge) {
     lastRailListSig="";
     if (ids.length && historyLoaded) void loadHistory();
   }
-  return { render, syncDesktopState, openNewWithDraft, openOverseerThread, openResumeOverseer, refreshRemovedConversations };
+  return { render, syncDesktopState, openNewWithDraft, openOverseerThread, openResumeOverseer, refreshRemovedConversations, jumpToOrder };
 }

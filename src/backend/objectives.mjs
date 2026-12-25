@@ -4,8 +4,7 @@ import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import {atomicJSON,readJSON,withLock} from "./storage.mjs";
 import {digest,relativePath,workspaceLedger} from "./harness-profile.mjs";
-import {localContext} from "./harness-admin.mjs";
-import {workspacePermission} from "./workspace.mjs";
+import {permitted} from "./workspace-access.mjs";
 import {inspectPath} from "./project-reader.mjs";
 import {digestBlocks} from "./file-digest.mjs";
 import {inspectGit} from "./board-git.mjs";
@@ -18,7 +17,7 @@ const title=z.string().trim().min(1).max(200);
 const options={goal:title,requirements:z.array(title).min(1).max(32),
   purpose:z.enum(["career","research","other"])};
 const project=z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/);
-const ref=z.object({binding:roomId,card:roomId}).strict();
+const ref=z.object({binding:roomId,card:roomId,position:roomId.optional()}).strict();
 const source={project,alias:z.string().trim().min(1).max(60),input:z.enum(["files","git"]),
   paths:z.array(z.string().max(400)).max(40),board:ref.optional(),location:z.enum(["local","server"])};
 const stamp=z.string().regex(/^[0-9a-f]{64}$/);
@@ -34,14 +33,7 @@ const schema=z.discriminatedUnion("kind",[
 ]);
 
 const current=g=>g.history.at(-1);
-export async function permitted(service,id) {
-  const ctx=await localContext(service,id);
-  const grant=await workspacePermission(ctx);
-  ctx.recheck=async()=>{
-    if(await workspacePermission(await localContext(service,id))!==grant) throw Error("项目登记或授权已变化");
-  };
-  return {ctx,grant};
-}
+export {permitted};
 async function fileDigest(ctx,info) {
   if(info.bytes>64*1024*1024) throw Error("单份资料限 64 MiB");
   const fd=await fs.open(info.file,"r");
@@ -62,7 +54,7 @@ async function lookup(env,p,prior) {
   const files=[];
   if(!p.paths.length && p.input==="files") throw Error("需要选择至少一份资料");
   if(p.board && p.input!=="git" || p.location==="server" && !p.board) throw Error("服务器需绑定已关联的看板 Git 任务");
-  let git,repository,device,environment;
+  let git,repository,device,environment,server,canDeliver;
   if(p.input==="git") {
     git=await inspectGit(ctx.root);
     if(git.dirty) throw Error("Git 版本有未提交内容，请先核对版本或只选授权资料");
@@ -71,6 +63,7 @@ async function lookup(env,p,prior) {
     const v=await access(p.project,p.board,{op:"inspect"});
     if(!v.linked || !v.git.available || v.git.head!==git.head) throw Error("请先确认看板关联和指定基线");
     repository=v.code.repository;
+    canDeliver=v.canDeliver;
     device=v.device;
     if(p.location==="server") {
       if(![v.code.baseline,...v.code.deliveries.map(d=>d.commit)].includes(git.head)) throw Error("请先交付指定服务器输入");
@@ -91,7 +84,6 @@ async function lookup(env,p,prior) {
   const data={registration,grant,files,version,repository,device,node:undefined,commit:git?.head,identity:git?.identity};
   if(prior && ["version","identity","device","repository"].some(k=>data[k]!==prior[k])) throw Error("输入版本或执行设备已变化");
   if(p.location==="server") {
-    let server;
     try {server=await access(p.project,p.board,{op:"node",expected:prior?.node,action:{kind:"status"}});}
     finally {await ctx.recheck();}
     if(prior && prior.node!==server.node) throw Error("输入版本或执行设备已变化");
@@ -99,7 +91,7 @@ async function lookup(env,p,prior) {
     const {os,architecture,runtime,actions,tools,free,gpu}=server;
     environment={os,architecture,runtime,actions,tools,free,gpu,checked:Date.now()};
   }
-  return {data,ctx,bytes,environment};
+  return {data,ctx,bytes,environment,server,canDeliver};
 }
 
 const lastVerified=(environment,node)=>({checked:environment.checked,os:environment.os,node});
@@ -175,7 +167,7 @@ export async function objectiveAction(scope,input,access) {
         return resolved.get(id);
       }};
     if(a.kind==="view") return describe(env);
-    if(["propose","arm","progress","tick","cancel","pause","resume","decide"].includes(a.kind)) return planAction(env,a);
+    if(["recommend","propose","arm","progress","tick","cancel","pause","resume","decide"].includes(a.kind)) return planAction(env,a);
     if(a.kind==="unbind") {
       if(inProgress(g) && g.plan.tasks.some(t=>t.source===a.source)) throw Error("计划仍在使用该项目，请先核对原作业");
       const s=g.sources.find(s=>s.id===a.source);

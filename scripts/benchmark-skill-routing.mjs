@@ -126,7 +126,7 @@ async function run() {
       rssDeltaAfterBuild:process.memoryUsage.rss()-rss,modes:{}};
     for (const mode of ["metadata","body","hybrid","project"]) {
       const times=[],missed=[],byKind={};
-      let top1=0,top3=0,top20=0,maxGuideBytes=0;
+      let top1=0,top3=0,top20=0,maxGuideBytes=0,wrongFirst=0,noSuggestion=0;
       for (let pass=0;pass<3;pass++) for (const {q,id,kind} of cases) {
         start=performance.now();
         const hits=mode==="project" ? await selectedSkills(q,[],[],{ctx,external:true}) :
@@ -137,16 +137,71 @@ async function run() {
         const group=byKind[kind]??={total:0,top1:0,top3:0};
         group.total++;
         if (rank===1) {top1++;group.top1++;}
+        else if(hits.length)wrongFirst++;
+        else noSuggestion++;
         if (rank && rank<=3) {top3++;group.top3++;}
         else missed.push(id);
         if (rank) top20++;
         maxGuideBytes=Math.max(maxGuideBytes,hits.reduce((s,d)=>s+(d.bytes||0),0));
       }
-      result.modes[mode]={top1,top3,...(mode==="project"?{maxGuideBytes}:{top20}),byKind,missed,
+      result.modes[mode]={top1,top3,wrongFirst,noSuggestion,...(mode==="project"?{maxGuideBytes}:{top20}),byKind,missed,
         queries:times.length,p50:percentile(times,.5),p95:percentile(times,.95)};
     }
+    if(process.argv.includes("--workflow"))result.workflow=await workflowTrial(dir,file,cases);
     console.log(JSON.stringify(result,null,2));
   } finally {await rm(dir,{recursive:true,force:true,maxRetries:5});}
+}
+
+async function workflowTrial(dir,file,cases) {
+  const {default:assert}=await import("node:assert/strict");
+  const {sampleProject}=await import("./benchmark-context.mjs");
+  const {configureHarness}=await import("../src/backend/harness-profile.mjs");
+  const {contextAction}=await import("../src/backend/task-context.mjs");
+  const {selectCapabilities}=await import("../src/backend/task-capabilities.mjs");
+  const {createDesktopPlugins}=await import("../src/desktop/desktop-plugins.mjs");
+  const {ctx,service}=await sampleProject(dir);
+  const plugins=createDesktopPlugins(dir);
+  try {
+    await configureHarness(dir,"pilot",{enabled:true,read:["."],callers:["reader"]});
+    const {scope}=await externalCatalog(ctx,skillNames);
+    const db=new DatabaseSync(file);
+    try {
+      db.prepare("INSERT INTO grants SELECT ?,id,hash FROM guides WHERE external=1").run(scope);
+    } finally {db.close();}
+    const {registration}=await contextAction(service,"pilot",{op:"list"});
+    const act=(op,data)=>contextAction(service,"pilot",{op,registration,...data});
+    const fields={goal:"测试选择",constraints:"",decisions:"",next:"",purpose:"writing",targets:["agy"],jobs:[],notes:[]};
+    const task=await act("save",{expected:0,fields:{...fields,workflowStage:"thesis/evidence"}});
+    const prompt="继续核对";
+    const args={task:task.id,target:"agy",prompt,omitNotes:true};
+    const first=await act("recommend",{...args,includeCapabilities:true});
+    const {entries,descriptorBytes}=first.capabilities;
+    assert.equal(entries.length,4);
+    const {items}=await plugins.manage({op:"list"});
+    const catalog=[];
+    for(const size of [10,100,500]) {
+      const expanded=items.concat(Array.from({length:size-items.length},(_,i)=>({provides:{["other."+i]:1}})));
+      const selected=selectCapabilities(expanded,{stage:{key:"thesis/evidence",title:"核对原文"},target:"agy",prompt,canRead:true});
+      assert.deepEqual(selected,entries);
+      catalog.push({size,descriptors:selected.length,descriptorBytes});
+    }
+    const next=await act("save",{id:task.id,expected:task.revision,fields:{...fields,workflowStage:"thesis/draft"}});
+    const second=await act("recommend",{...args,includeCapabilities:true});
+    assert.equal(second.capabilities.entries.length,1);
+    const {q,id}=cases[0];
+    const manual=await act("recommend",{...args,prompt:q});
+    const match=manual.skills.find(s=>s.id===id);
+    assert.ok(match?.external&&manual.skills.length<=3);
+    const selection={skills:[{id,version:match.version}],notes:[]};
+    const packet=await act("preview",{...args,prompt:q,selection});
+    assert.ok(packet.bytes<=8192&&packet.prompt.includes(id));
+    const aside=await act("preview",{...args,prompt:q,selection,aside:true});
+    assert.ok(!aside.prompt.includes(id));
+    assert.doesNotMatch(packet.prompt+aside.prompt,/adapter\.agy|pdf\.read|evidence\.prepare/);
+    assert.equal((await contextAction(service,"pilot",{op:"list"})).tasks[0].revision,next.revision);
+    return {catalog,draftDescriptors:second.capabilities.entries.length,selectedGuide:id,previewBytes:packet.bytes,
+      asideBytes:aside.bytes,descriptorsSentBytes:0,modelTokens:null};
+  } finally {await plugins.close();await service.dispose({abortActive:true});}
 }
 
 if (isMain(import.meta.url)) await run();

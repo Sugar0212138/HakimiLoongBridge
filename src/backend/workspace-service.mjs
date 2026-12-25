@@ -42,19 +42,32 @@ export async function startWorkspaceNode(dir,port=0) {
   return {port:server.address().port,close:()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();})};
 }
 
-export async function contactWorkspace(dir,view,input,expected) {
+export async function contactWorkspace(dir,view,input,expected,position) {
   const {me:member,device,room,card,code}=view;
-  const registered=await readJSON(path.join(dir,"workspace-nodes",roomId.parse(device)+".json"),null);
+  const registered=position?await (await import("./center-devices.mjs")).resolveDevicePosition(dir,device,position):
+    await readJSON(path.join(dir,"workspace-nodes",roomId.parse(device)+".json"),null);
   if(!registered) throw Error("此设备尚未单独登记服务器，可继续本机开发和 Git 交付");
-  const {port,node,key}=address.parse(registered);
+  const {port,node,key,pin}=(position?address.extend({pin:z.string()}):address).parse(registered);
   if(expected && expected!==node) throw Error("执行节点已变化，请核对原设备");
   const action=nodeAction.parse(input);
-  const body=Buffer.from(JSON.stringify({node,member,device,room,card,repository:code.repository,baseline:code.baseline,action}));
+  const data=await sendWorkspace(port,key,{node,member,device,room,card,repository:code.repository,baseline:code.baseline,action,pin},
+    action.kind==="status"&&expected===node);
+  if(data?.node!==node || data.baseline!==code.baseline) throw Error("节点身份或基线不符");
+  return data;
+}
+
+export function discoverWorkspace(connection,device,expected,withdraw,summary,details={}) {
+  const {port,key,node}=address.parse(connection);
+  return sendWorkspace(port,key,{node,device:roomId.parse(device),action:{kind:"directory",expected,withdraw,summary,...details}},true,5000);
+}
+
+async function sendWorkspace(port,key,payload,recognizeOffline,timeout=60000) {
+  const body=Buffer.from(JSON.stringify(payload));
   let data,res;
   try {
     res=await new Promise((resolve,reject)=>{
       const req=http.request({host:"127.0.0.1",port,path:endpoint,method:"POST",agent:false,
-        signal:AbortSignal.timeout(60000),headers:{"content-type":"application/json","content-length":body.length,
+        signal:AbortSignal.timeout(timeout),headers:{"content-type":"application/json","content-length":body.length,
           authorization:"Bearer "+key}},resolve);
       req.once("error",reject);
       req.end(body);
@@ -62,12 +75,11 @@ export async function contactWorkspace(dir,view,input,expected) {
     data=await packet(res,2097152);
   } catch(cause) {
     const error=Error("节点不可达或回执丢失，请先查原工作区与作业编号");
-    if(!res && action.kind==="status" && expected===node &&
-       ["ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","ECONNRESET","ETIMEDOUT","ABORT_ERR"].includes(cause.code))
+    if(recognizeOffline && (res&&payload.action.kind==="directory" || !res&&
+       ["ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","ECONNRESET","ETIMEDOUT","ABORT_ERR"].includes(cause.code)))
       error.code="NODE_OFFLINE";
     throw error;
   }
   if(res.statusCode!==200) throw Error(String(data.error||"节点拒绝请求").slice(0,160));
-  if(data?.node!==node || data.baseline!==code.baseline) throw Error("节点身份或基线不符");
   return data;
 }

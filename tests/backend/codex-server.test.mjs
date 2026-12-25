@@ -7,9 +7,33 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createCodexServer } from "../../src/backend/codex-server.mjs";
 import { createAgyServer } from "../../src/backend/agy-server.mjs";
+import {createDesktopPlugins} from "../../src/desktop/desktop-plugins.mjs";
 import { Storage } from "../../src/backend/storage.mjs";
 import { APP_URI, APP_MIME_TYPE, APP_ONLY_META, SnapshotSchema, HealthReportSchema, LocalSessionDetailSchema,
   ReverseCallRecordSchema } from "../../src/shared/schemas.mjs";
+
+test("adapter switches cover both stdio directions without blocking drafts or reading old receipts",async t=>{
+  const forward=await connection(t);
+  const control=createDesktopPlugins(forward.dir);
+  await control.manage({op:"set",id:"bridge.codex",enabled:false,expected:0});
+  await forward.store.updateSettings({workOrderMode:"auto"});
+  const args={session_id:"test",prompt:"test",sandbox:"read-only"};
+  await assert.rejects(forward.call("codex_dispatch",args),/Codex 执行器已关闭/);
+  assert.equal((await forward.call("codex_list_work_orders")).count,0);
+  assert.equal((await forward.call("codex_dispatch",{...args,draft_only:true})).status,"awaiting_user_approval");
+  assert.equal((await forward.call("codex_list_work_orders")).count,1);
+  await control.close();
+  let probes=0;
+  const reverse=await connection(t,options=>createAgyServer({...options,probe:async()=>{probes++;return {found:false};}}));
+  const settings=createDesktopPlugins(reverse.dir);
+  await settings.manage({op:"set",id:"bridge.agy",enabled:false,expected:0});
+  const response=await reverse.call("agy_consult",{prompt:"test"});
+  assert.equal(response.status,"error");
+  assert.match(response.error,/AGY 主控已关闭/);
+  await assert.rejects(reverse.call("agy_list_conversations"),/AGY 主控已关闭/);
+  assert.equal(probes,0);
+  await settings.close();
+});
 
 const agents = ["open_bridge_monitor","codex_dispatch","codex_list_work_orders","codex_update_work_order","codex_export_work_orders",
   "codex_whip","codex_status","codex_trace","codex_abort","codex_worktree_cleanup",

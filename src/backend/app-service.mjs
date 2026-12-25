@@ -6,6 +6,7 @@ import { APP_ONLY_META, APP_TOOL_NAMES, BOARD_PIN_FIELDS, BOARD_POST_FIELDS, Des
 import { register } from "./board-mcp.mjs";
 import { resolveSession } from "./board-store.mjs";
 import { applyProxyEnv, healthReport } from "./capabilities.mjs";
+import { adapter } from "./adapter-access.mjs";
 import { formatFrictionMarkdown } from "./friction-store.mjs";
 import { listLocalSessions, createModelReader, readCodexQuota, readLocalSession, readRolloutTokenUsage } from "./local-sessions.mjs";
 import { findJob, now } from "./storage.mjs";
@@ -621,6 +622,7 @@ export function createAppService(options) {
     claim_thread_owner: z.boolean().optional(),
   }, "Dispatch a new or resumed Codex task directly from the HUD/sidebar", a=>dispatchTask(a));
   async function dispatchTask(a,returnJob=false) {
+    if(!a.create_draft_only)await adapter(store.dir,"codex");
     const view = a.scope || (a.session_id ? "session" : "all");
     const sid = a.session_id ? resolveSession(a.session_id) : undefined;
     const settings = await store.settings();
@@ -827,6 +829,7 @@ export function createAppService(options) {
       if (liveSettings.activeController === "gemini") {
         throw new Error("当前主控为 Gemini 网页（activeController=gemini），悬浮窗不会将输入发送给 AGY；请在 Bridge 的 Gemini 对话中发送，或先切回 AGY。");
       }
+      await adapter(store.dir,"agy");
       const proxyUrl = a.proxy_url !== undefined ? a.proxy_url : liveSettings.proxyUrl;
       if (a.proxy_url !== undefined && a.proxy_url !== liveSettings.proxyUrl) {
         await store.updateSettings({ proxyUrl: a.proxy_url });
@@ -992,6 +995,7 @@ export function createAppService(options) {
       const { session_id, scope: view, selected_job_id, work_order_id, raiseCeilingIfNeeded, claim_thread_owner, detach_shared_thread, ...edits } = a;
       const sid = view === "session" ? resolveSession(session_id) : (session_id ? resolveSession(session_id) : undefined);
       const previewDraft = await workOrders.get(work_order_id, sid);
+      if(!previewDraft.jobId)await adapter(store.dir,"codex");
       if (previewDraft.changeRequest) {
         if (!options.desktop) throw Error("修改申请必须由用户在本机桌面批准");
         const job = await approveChange({service:localService(),workOrders,engine,order:previewDraft,

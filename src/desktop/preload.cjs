@@ -27,6 +27,11 @@ contextBridge.exposeInMainWorld(
     startNgrok() { return ipcRenderer.invoke("bridge:ngrok-start"); },
     stopNgrok() { return ipcRenderer.invoke("bridge:ngrok-stop"); },
     openNgrokInspector() { return ipcRenderer.invoke("bridge:ngrok-open-inspector"); },
+    projectCenter(payload) { return ipcRenderer.invoke("bridge:project-center",payload); },
+    capabilityProfile(payload) { return ipcRenderer.invoke("bridge:capability-profile",payload); },
+    productFeedback(payload) { return ipcRenderer.invoke("bridge:product-feedback",payload); },
+    extensions(payload) { return ipcRenderer.invoke("bridge:extensions",payload); },
+    feedbackHistory(payload) { return ipcRenderer.invoke("bridge:feedback-history",payload); },
     geminiWeb(action, data) {
       return ipcRenderer.invoke("bridge:gemini-web", { action, data });
     },

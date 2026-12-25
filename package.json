@@ -17,6 +17,7 @@
     "evaluate:harness": "node scripts/evaluate-harness.mjs",
     "benchmark:skills": "node scripts/benchmark-skill-routing.mjs",
     "records": "node scripts/dev-record.mjs",
+    "feedback:summary": "node scripts/summarize-feedback.mjs",
     "records:check": "node scripts/dev-record.mjs check",
     "records:replay": "node scripts/replay-history.mjs",
     "verify:long-task": "node scripts/verify-long-task.mjs",

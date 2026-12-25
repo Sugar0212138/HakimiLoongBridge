@@ -8,6 +8,7 @@ import { walk } from "./project-reader.mjs";
 import { loadEvidence } from "./harness-evidence.mjs";
 import { skillRegistry } from "./harness-skills.mjs";
 import { templates } from "./workflow-library.mjs";
+import {workspaceEnabled as enabled,workspacePermission as permission,unavailable} from "./workspace-access.mjs";
 
 const line=z.string().trim().min(1).max(180).regex(/^[^\r\n]+$/);
 const purpose=z.enum(["research","writing"]);
@@ -28,16 +29,7 @@ export const WorkspaceCommand=z.discriminatedUnion("action",[
 ]);
 const notice="撤销或过期会阻止后续引用。已经送达的外部历史无法撤回。";
 const registration=ctx=>path.basename(ctx.folder);
-const enabled=ctx=>!!(ctx.policy.enabled && ctx.policy.workspace);
 const match=(a,b)=>a.task===b.task && a.purpose===b.purpose;
-const unavailable=()=>denied("共享不可用或来源已变化，请重新核对授权、任务和有效期");
-
-async function permission(ctx) {
-  if (!enabled(ctx)) throw unavailable();
-  const epoch=await readJSON(path.join(ctx.folder,"workspace-epoch.json"),null);
-  if (!epoch) throw unavailable();
-  return digest([registration(ctx),ctx.revision,epoch]);
-}
 export {permission as workspacePermission};
 
 // Never pass the local memory entry, source text, paths, raw samples or review

@@ -33,7 +33,8 @@ import { redactError, redactTestCommands, redactText } from "./redactor.mjs";
 import { Storage, atomicJSON, now, ownerExited, readJSON, safeId, signalFile, withLock } from "./storage.mjs";
 import { ThreadLeaseStore } from "./thread-leases.mjs";
 import { WorkspaceLockStore } from "./workspace-lock.mjs";
-import { prepareEvidence, parseEvidencePacket, readEvidencePage } from "./literature-evidence.mjs";
+import { evidenceAdmission, prepareEvidence, parseEvidencePacket, readEvidencePage } from "./literature-evidence.mjs";
+import {adapter} from "./adapter-access.mjs";
 
 const MAX_SERVICE_JOBS = 200;
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
@@ -665,6 +666,9 @@ export class JobService {
         }
       }
 
+      // Identical retries above must still find their receipt after disable.
+      const {version:adapterVersion}=await adapter(this.dir,"codex",{mode:"exec"});
+      const evidenceProviders=literature&&await evidenceAdmission(this.dir,registered?.registrationId);
       if (source === "gemini-web") await ProjectRelay.allowNewWebJob(this.dir, projectId, cleanRequestId,dispatchKey);
       // Only independent, desktop-bound read-only chats can run in parallel.
       // The web client never supplies the local conversation key. Keep older
@@ -721,6 +725,7 @@ export class JobService {
       const jobId = input.jobId ? safeId(input.jobId) : `job_${crypto.randomUUID().replaceAll("-", "")}`;
       const job = ServiceJobSchema.parse({
         jobId,
+        adapterVersion,
         ...(policy && { longTask: {policy} }),
         status: input.awaitingApproval ? "awaiting_approval" : "queued",
         source,
@@ -730,7 +735,7 @@ export class JobService {
         ...(registered?.registrationId && {registrationId:registered.registrationId}),
         ...(cleanRequestId ? { requestId: cleanRequestId } : {}),
         ...(dispatchKey && { dispatchKey }),
-        ...(literature && { literature }),
+        ...(literature && { literature,evidenceProviders }),
         ...(dedupKey ? { dedupKey } : {}),
         requestFingerprint: fingerprint,
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -828,6 +833,16 @@ export class JobService {
       const queuedList = jobs.filter((j) => j.status === "queued").reverse();
       for (const job of queuedList) {
         if (this.active.has(job.jobId)) continue;
+        if (job.adapterVersion) {
+          const {hasAdapterVersion}=await import("./adapter-plugins.mjs");
+          if (!hasAdapterVersion("codex",job.adapterVersion)) {
+            job.status="interrupted";
+            job.updatedAt=job.finishedAt=now();
+            job.needsHumanAction=true;
+            job.sanitizedSummary=job.humanActionReason=job.error="原 Codex 适配器版本不可用，未启动执行。请核对原工单。";
+            continue;
+          }
+        }
 
         if (job.sandbox !== "read-only") {
           const conflict = await this.workspaceLocks.findConflict(job.executionCwd || job.cwd, {
@@ -992,7 +1007,14 @@ export class JobService {
         if (expected) await verifyRollout(expected, cwd, rawEnv);
       }
       const cap = await (this.options.probe || probe)("codex", { env: rawEnv });
-      const evidence = job.literature && await prepareEvidence(this.dir, job, rawEnv);
+      const evidence = job.literature && await prepareEvidence(this.dir, job, rawEnv,{
+        signal:entry.controller.signal,
+        recheck:async()=>{
+          const {cwd,project}=await this.projects.resolve(job.projectId,{callerId:job.source==="gemini-web"?job.callerId:"*",requiredSandbox:"read-only"});
+          if(project.registrationId!==job.registrationId||!sameRoot(cwd,job.cwd))throw Error("文献任务的项目登记已变化");
+          await budget?.recheck();
+        },
+      });
       if (budget) await budget.recheck();
       const timeoutMs = executionTimeoutMs(job.longTask?.policy, this.options.jobTimeoutMs);
       if (job.longTask) {
@@ -1490,8 +1512,13 @@ export class JobService {
     if (rec.kind !== "service" || j.callerId !== principal.id || !j.evidencePacket || !j.paperVersion) {
       throw new Error("No completed evidence packet accessible for this job");
     }
-    await this.projects.resolve(j.projectId, { callerId: principal.id });
-    const page = await readEvidencePage(this.dir, j.paperVersion, read, this.options.env || process.env);
+    const recheck=async()=>{
+      const {project}=await this.projects.resolve(j.projectId,{callerId:principal.id});
+      if(j.registrationId&&project.registrationId!==j.registrationId)throw Error("原文献项目登记已变化");
+    };
+    await recheck();
+    const page = await readEvidencePage(this.dir, j.paperVersion, read, this.options.env || process.env,
+      {registration:j.registrationId,recheck});
     if (page.content.type === "text") {
       page.content.text = redactText(page.content.text, { projectRoot: j.cwd, extraSecrets: this.getSecrets(), maxChars: 24000 });
     }

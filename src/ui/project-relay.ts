@@ -1,6 +1,7 @@
 import type { Snapshot } from "./types.js";
 import { getCodexModels, getCodexEfforts } from "./model-presets.js";
 import { showHarness, webOnce, describeTask } from "./harness.js";
+import { openProfile } from "./capability-profile.js";
 import { longTaskLabel } from "../shared/long-task.mjs";
 import { showTaskContext, type ContextDelivery } from "./task-context.js";
 
@@ -33,6 +34,11 @@ export const selectedCodexExecution = (project:string) => executions.get(project
 
 function refreshPanels() {
   document.querySelectorAll("bridge-project-relay").forEach(panel => panel.dispatchEvent(new Event("project-change")));
+}
+
+export function chooseRelayProject(project:string) {
+  localStorage.setItem(storageKey,project);
+  refreshPanels();
 }
 
 export function selectedProject(snap?: Snapshot | null) {
@@ -188,14 +194,20 @@ export function installProjectRelay(snapshot: () => Snapshot | null,
       for (const id of projects) select.add(new Option(id, id));
       select.value = project;
       select.onchange = () => {
-        localStorage.setItem(storageKey, select.value);
-        refreshPanels();
+        chooseRelayProject(select.value);
       };
       if (gemini) {
         this.append(select,document.createElement("bridge-gemini-models"));
         if (project) this.renderCodex(project);
       }
       if (!gemini || project) this.append(details);
+      const profile=window.codexBridgeDesktop?.capabilityProfile;
+      if(profile) {
+        const open=document.createElement("button");
+        open.type="button";open.className="st-gemini-btn harness-open";open.textContent="个人能力档案";
+        open.onclick=()=>openProfile(profile,project);
+        this.append(open);
+      }
       if (project && getCheck?.()) {
         const manage=document.createElement("button");
         const timing=snap?.projectLongTasks?.find(p=>p.projectId===project);

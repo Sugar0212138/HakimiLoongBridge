@@ -40,6 +40,146 @@ const pickRoute=({skills,notes})=>({
   notes:notes.map(({id,revision})=>({id,revision})),
 });
 
+test("writing acceptance observes distinct tasks once, never learns a chat, and cannot block completion",async t=>{
+  const {act,create,preview,take,confirm,service}=await setup(t);
+  const beforeJobs=await service.store.jobs();
+  const writing=action=>act("writing",{action});
+  const list=()=>writing({kind:"list"});
+  let state=await list();
+  const make=goal=>create({purpose:"writing",goal});
+  const done=(task,adopted=["terms","measure","measure"])=>writing({kind:"complete",task:task.id,revision:task.revision,adopted,expected:state.version});
+  assert.equal(state.enabled,false);
+  const before=await make("before");
+  assert.equal((await done(before,[])).offer,undefined);
+  state=await writing({kind:"learn",enabled:true,expected:state.version});
+  assert.equal((await done(before)).repeated,true);
+  const a=await make("first"),b=await make("second"),c=await make("third");
+  for(const task of [a,b]) {
+    assert.equal((await done(task)).offer,undefined);
+    assert.equal((await done(task)).repeated,true);
+  }
+  const results=await Promise.all([done(c),done(c)]);
+  const offers=results.filter(r=>r.offer);
+  assert.equal(offers.length,1);
+  assert.equal(offers[0].offer.count,3);
+  assert.equal(offers[0].offer.rule,"measure");
+  assert.deepEqual((await list()).entries,{});
+  assert.doesNotMatch((await preview(c.id)).prompt,/改善幅度/);
+  state=await list();
+  assert.equal((await done(await make("cooldown"),["measure"])).offer,undefined);
+  state=await writing({kind:"mute",rule:"terms",expected:state.version,muted:true});
+  assert.equal((await done(await make("muted"))).offer,undefined);
+  const stale=await make("stale");
+  const disabled=await writing({kind:"learn",enabled:false,expected:state.version});
+  assert.deepEqual(await done(stale),{accepted:true,skipped:true});
+  state=await writing({kind:"learn",enabled:true,expected:disabled.version});
+  assert.equal((await done(stale)).repeated,true);
+  assert.equal((await done(await make("reset"),["limits"])).offer,undefined);
+  const blocked=await create({purpose:"writing",jobs:["compute"]});
+  await assert.rejects(done(blocked),/作业/);
+  const pending=await make("pending");
+  const {intent}=await take(await preview(pending.id));
+  await assert.rejects(done(pending));
+  await confirm(intent,"test");
+  assert.deepEqual(await service.store.jobs(),beforeJobs);
+});
+
+test("writing observation ages out and a damaged preference store cannot consume a task twice or leak an old preview",async t=>{
+  const {act,create,preview,take,service}=await setup(t);
+  const ctx=await localContext(service,"pilot");
+  const {observeWriting}=await import("../../src/backend/writing-memory.mjs");
+  const writing=action=>act("writing",{action});
+  const state=await writing({kind:"learn",expected:"initial",enabled:true});
+  const day=86400000;
+  const observe=(task,days)=>observeWriting(ctx,{task,expected:state.version,adopted:["measure"]},days*day);
+  for(const [task,when] of [["old",1],["recent",30],["recent",30],["new",31]]) assert.equal(await observe(task,when),undefined);
+  const offer=await observe("newer",32);
+  assert.equal(offer.count,3);
+  const {version}=await writing({kind:"save",expected:offer.version,rule:"measure",text:"仅在正常状态使用",targets:["agy"]});
+  const task=await create({purpose:"writing"});
+  const packet=await preview(task.id);
+  assert.match(packet.prompt,/仅在正常状态使用/);
+  await writeFile(path.join(ctx.folder,"writing-memory-v1.sqlite"),"invalid sqlite file");
+  await assert.rejects(take(packet),/变化/);
+  const fallback=await preview(task.id);
+  assert.match(fallback.omitted.join(),/不可用/);
+  assert.doesNotMatch(fallback.prompt,/仅在正常状态使用/);
+  const done=()=>writing({kind:"complete",expected:version,task:task.id,revision:task.revision,adopted:["terms"]});
+  assert.deepEqual(await done(),{accepted:true,skipped:true});
+  assert.deepEqual(await done(),{accepted:true,repeated:true});
+});
+
+test("pre-existing writing preferences take priority and manual saves do not reopen same-task suggestions",async t=>{
+  const {act,create,preview}=await setup(t);
+  const task=await create({purpose:"writing"});
+  const writing=action=>act("writing",{action});
+  const state=await writing({kind:"learn",expected:"initial",enabled:true});
+  await act("preference",{scope:"project",purpose:"writing",expected:0,text:"旧写法",targets:["agy"]});
+  const completion={kind:"complete",expected:state.version,task:task.id,revision:task.revision,adopted:["terms"]};
+  assert.deepEqual(await writing(completion),{accepted:true,legacy:true});
+  const {version}=await writing({kind:"save",expected:state.version,rule:"measure",text:"新写法",targets:["agy"]});
+  const packet=await preview(task.id);
+  assert.match(packet.prompt,/旧写法/);
+  assert.doesNotMatch(packet.prompt,/新写法/);
+  assert.deepEqual(await writing({...completion,expected:version}),{accepted:true,repeated:true});
+});
+
+test("personal writing revisions are target scoped, reversible, and removed from existing tickets and history",async t=>{
+  const {act,preview,take,create,service,registration,dir}=await setup(t);
+  const writing=action=>act("writing",{action});
+  const task=await create({purpose:"writing"}),other=await create();
+  const save={kind:"save",rule:"terms",text:"保留原始术语",targets:[],expected:"initial"};
+  const local=await writing(save);
+  assert.doesNotMatch((await preview(task.id)).prompt,/保留原始术语/);
+  await assert.rejects(writing({...save,targets:["agy"]}),/变化/);
+  await assert.rejects(writing({...save,expected:local.version,text:"Bearer abcdefghijklmn"}),/凭据/);
+  const allowed=await writing({...save,expected:local.version,targets:["agy"]});
+  const packet=await preview(task.id);
+  assert.match(packet.prompt,/保留原始术语/);
+  assert.doesNotMatch((await preview(task.id,{target:"codex"})).prompt,/保留原始术语/);
+  assert.doesNotMatch((await preview(task.id,{omitPreferences:true})).prompt,/保留原始术语/);
+  assert.doesNotMatch((await preview(other.id)).prompt,/保留原始术语/);
+  const stop=await writing({kind:"stop",rule:"terms",expected:allowed.version});
+  await assert.rejects(take(packet),/变化/);
+  const restored=await writing({kind:"restore",rule:"terms",expected:stop.version,revision:2});
+  assert.deepEqual(restored.entries.terms.targets,[]);
+  assert.equal(restored.entries.terms.revision,4);
+  const reboot=new JobService(dir,{autoStart:false});
+  try {
+    const read=()=>contextAction(reboot,"pilot",{op:"writing",registration,action:{kind:"list"}});
+    assert.equal((await read()).entries.terms.text,save.text);
+    await writing({kind:"delete",rule:"terms",expected:restored.version});
+    assert.doesNotMatch(JSON.stringify(await read()),/保留原始术语/);
+  } finally {await reboot.dispose({abortActive:true});}
+  const app=createAppService({store:service.store,jobService:service,engine:{},overseer:{},desktop:false});
+  await assert.rejects(app.invokeAppTool("app_project_relay",{project_id:"pilot",context:{op:"writing",registration,action:{kind:"list"}}}),/本机桌面/);
+});
+
+test("aside excludes preferences and notes without consuming a temporary round, web click rechecks revocation",async t=>{
+  const {act,preview,take,confirm,create,dir,service}=await setup(t);
+  const {id}=await saveMemory(await localContext(service,"pilot"),{title:"可选证据",body:"不在插问中附加",kind:"decision",source:"fixture",files:["input.txt"],confirmed:true});
+  const task=await create({purpose:"writing",notes:[id]});
+  const save=await act("writing",{action:{kind:"save",rule:"measure",text:"本项目独有写法",targets:["agy","gemini"],expected:"initial"}});
+  await act("temporary",{task:task.id,target:"agy",rounds:1,text:"仅这次英文"});
+  const aside=await preview(task.id,{aside:true});
+  assert.doesNotMatch(aside.prompt,/本项目独有写法|仅这次英文|可选证据/);
+  await assert.rejects(preview(task.id,{aside:true,target:"codex"}),/仅这次讨论/);
+  await confirm((await take(aside)).intent,"side-session");
+  assert.equal((await preview(task.id)).remaining,1);
+  await service.store.updateSettings({activeController:"gemini"});
+  await configureHarness(dir,"pilot",{enabled:true,shareRelay:true,shareMemory:false,callers:["owner"]});
+  await new WebAuthStore(dir).issueToken({callerId:"owner",allowedProjects:["pilot"]});
+  const opts={session:webSessionKey("profile","url"),caller:"owner",target:"gemini"};
+  assert.doesNotMatch((await preview(task.id,opts)).prompt,/本项目独有写法/);
+  await configureHarness(dir,"pilot",{shareMemory:true});
+  const p=await preview(task.id,opts);
+  assert.match(p.prompt,/本项目独有写法/);
+  const {intent}=await claimContext(service,"pilot",p.ticket,"gemini",opts.session,p.prompt);
+  await recheckWebContext(service,"pilot",intent,p.prompt);
+  await act("writing",{action:{kind:"delete",rule:"measure",expected:save.version}});
+  await assert.rejects(recheckWebContext(service,"pilot",intent,p.prompt),/变化/);
+});
+
 test("same confirmed AGY handoff skips only identical optional records and invalidates stale previews",async t=>{
   const {ctx,service,dir,registration,act,create,take,preview}=await setup(t);
   const item={kind:"decision",title:"fixture",source:"fixture",body:"repeat-data ".repeat(50),files:["input.txt"],confirmed:true};
@@ -129,6 +269,39 @@ test("Gemini incremental handoff needs the original completed answer and live co
   await recheckWebContext(service,"pilot",sent.intent,sent.prompt);
   channel.contextEpoch=Symbol();
   await assert.rejects(recheckWebContext(service,"pilot",sent.intent,sent.prompt),/变化/);
+});
+
+test("local task capabilities follow the chosen stage, project restrictions and receiver without expanding prompts",async t=>{
+  const {dir,act,create,preview,ctx,service}=await setup(t);
+  const {createDesktopPlugins}=await import("../../src/desktop/desktop-plugins.mjs");
+  const plugins=createDesktopPlugins(dir);
+  t.after(()=>plugins.close());
+  const base={goal:"核对引文",constraints:"",decisions:"",next:"",targets:["agy","codex"],purpose:"writing",jobs:[],notes:[]};
+  const task=await create({...base,workflowStage:"thesis/evidence"});
+  const ask={task:task.id,target:"agy",prompt:"请继续",includeCapabilities:true};
+  const route=async()=> (await act("recommend",ask)).capabilities;
+  assert.equal((await route()).entries[1].name,"read");
+  await configureHarness(dir,"pilot",{enabled:true,read:["."],callers:["pilot-reader"]});
+  const previous=await service.store.jobs();
+  const {entries,descriptorBytes}=await route();
+  assert.deepEqual(entries.map(e=>e.name),["adapter.agy","pdf.read","adapter.codex","evidence.prepare"]);
+  assert.ok(entries.every(e=>!e.gap&&e.source==="builtin"));
+  assert.ok(descriptorBytes===Buffer.byteLength(JSON.stringify(entries))&&descriptorBytes<1024);
+  const project={id:"pilot",registration:ctx.project.registrationId};
+  await plugins.manage({op:"set",id:"bridge.pdf",expected:0,enabled:false,project});
+  const limited=await route();
+  assert.match(limited.entries[1].gap,/项目已限制/);
+  assert.match(limited.entries[3].gap,/PDF/);
+  const packet=await preview(task.id,{aside:true,prompt:"还有一点",selection:{skills:[],notes:[]}});
+  assert.doesNotMatch(packet.prompt,/pdf\.read|官方内置|项目已限制|本轮能力|核对原文/);
+  await act("save",{id:task.id,expected:task.revision,fields:{...base,workflowStage:"thesis/draft"}});
+  assert.deepEqual((await route()).entries.map(e=>e.name),["adapter.agy"]);
+  const explicit=await act("recommend",{...ask,target:"codex",prompt:"查原文页码"});
+  assert.deepEqual(explicit.capabilities.entries.map(e=>e.name),["adapter.codex","pdf.read","evidence.prepare"]);
+  await writeFile(path.join(dir,"bridge-plugins-v1.json"),"invalid");
+  assert.match((await route()).entries[0].gap,/配置损坏/);
+  assert.match((await preview(task.id)).prompt,/核对引文/);
+  assert.deepEqual(await service.store.jobs(),previous);
 });
 
 test("only explicit stage feedback reranks eligible skills and reset restores defaults",async t=>{
@@ -466,6 +639,33 @@ test("recheck the original job, scientific evidence, registration and file versi
   const next=await act("list");
   assert.deepEqual(next.tasks,[]);
   assert.deepEqual(next.jobs,[]);
+});
+
+test("disabled adapters reject before claiming the preview, changing its pending state or writing an order",async t=>{
+  const {dir,service,create,act,preview,root}=await setup(t);
+  const {createDesktopPlugins}=await import("../../src/desktop/desktop-plugins.mjs");
+  const plugins=createDesktopPlugins(dir);
+  t.after(()=>plugins.close());
+  const workOrders=new WorkOrderStore(dir);
+  let sent=0;
+  const app=createAppService({desktop:true,store:service.store,jobService:service,workOrders,
+    overseer:{send:async()=>({id:"thread-"+(++sent)})},engine:{dispatch:async()=>({jobId:"job-"+(++sent)})}});
+  const task=await create();
+  const packet=await preview(task.id);
+  const deliver=()=>app.invokeAppTool("app_project_relay",{project_id:"pilot",context:{op:"deliver",ticket:packet.ticket}});
+  const toggle=(id,enabled,expected)=>plugins.manage({op:"set",id:"bridge."+id,enabled,expected});
+  await toggle("agy",false,0);
+  await assert.rejects(deliver(),/AGY 主控已关闭/);
+  const pending=(await act("list")).tasks[0];
+  assert.equal(pending.pending,undefined);
+  assert.equal(pending.revision,task.revision);
+  await toggle("codex",false,1);
+  await assert.rejects(app.invokeAppTool("app_dispatch_task",{prompt:"fixture",cwd:root}),/Codex 执行器已关闭/);
+  assert.equal((await workOrders.list({scope:"all"})).length,0);
+  assert.equal(sent,0);
+  await toggle("agy",true,2);
+  assert.equal((await deliver()).thread,"thread-1");
+  assert.equal(sent,1);
 });
 
 test("desktop-only AGY handoff and explicit read-only Codex dispatch retain the execution chain, unknown delivery never retries",async t=>{

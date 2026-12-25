@@ -57,6 +57,37 @@ npm.cmd run records:check -- --staged
 
 ## 功能与修复
 
+- 2026-12-25　[四层定位与可选能力迁移计划](records/2026-12-25-plugin-plan.md) · [插件化路线图 P01–P08](../bridge-plugin-roadmap.md)
+- 2026-12-25　[P01 模块依赖和迁移前资源基线](records/2026-12-25-plugin-baseline.md) · [模块清单](plugin-inventory.md)
+- 2026-12-25　[P02 扩展目录、权限和生命周期](records/2026-12-25-plugin-runtime.md)
+- 2026-12-25　[P03 反馈箱试点和两套桌面界面的扩展管理](records/2026-12-25-plugin-feedback.md)
+- 2026-12-25　[P04 PDF、证据包和个人档案材料](records/2026-12-25-plugin-specialists.md)
+- 2026-12-25　[P05 节点推荐与两端观测](records/2026-12-25-plugin-queries.md)
+- 2026-12-25　[P05 主控、执行器与在途保护](records/2026-12-25-plugin-adapters.md)
+- 2026-12-25　[P06 本轮能力、Skill 与阶段切换](records/2026-12-25-plugin-routing.md)
+- 2026-12-25　[P07 官方离线规则包与组合配置](records/2026-12-25-official-packs.md)
+- 2026-12-26　[P08 声明式清单与第三方代码准入](records/2026-12-26-content-sdk.md)
+- 2026-12-26　[停用前置检查、原草稿保护与 P01–P08 全量复测](records/2026-12-26-plugin-dispatch.md)
+
+- 2026-12-25　[个人能力档案与四类申请材料的方案](records/2026-12-25-personal-capability-profile.md) · [执行计划和验收清单](../personal-capability-profile-roadmap.md)
+- 2026-12-25　[个人能力档案、日常线索和来源复核](records/2026-12-25-profile-ledger.md)
+- 2026-12-25　[跨项目提炼与四种材料的审查和导出](records/2026-12-25-profile-materials.md)
+- 2026-12-25　[档案资源对照与工作空间授权模块拆分](records/2026-12-25-profile-resources.md)
+- 2026-12-25　[项目中心与多设备协作的执行顺序](records/2026-12-25-project-center-plan.md) · [N01–N07 提案](../bridge-project-center-roadmap.md)
+- 2026-12-25　[N03a 本机项目中心、跨会话待办和工作区](records/2026-12-25-project-center.md)
+- 2026-12-25　[N03a 首页摘要缓存和关闭后的资源对照](records/2026-12-25-project-center-perf.md)
+- 2026-12-25　[N01 本机设备、远程连接和目录撤权](records/2026-12-25-center-devices.md)
+- 2026-12-25　[N02、N03b 多位置项目、远程独有任务和汇总](records/2026-12-25-center-locations.md)
+- 2026-12-25　[N04 资源、按需日志和故障提醒](records/2026-12-25-center-observation.md)
+- 2026-12-25　[N05 交接草稿与原作业接管](records/2026-12-25-center-control.md)
+- 2026-12-25　[N06 协调服务和团队项目](records/2026-12-25-center-team.md)
+- 2026-12-25　[N07 跨节点选择、预算和原回执](records/2026-12-25-objective-placement.md)
+- 2026-12-25　[项目中心空闲轮询内存与缓存失效](records/2026-12-25-center-memory.md)
+- 2026-12-25　[个人写作偏好、旁支讨论与一次验收建议](records/2026-12-25-writing-memory.md) · [两套学习体系的实施计划](../bridge-learning-plan.md)
+- 2026-12-25　[桌面产品反馈箱与自主分享](records/2026-12-25-product-feedback.md)
+- 2026-12-25　[维护者离线汇总反馈并核对共性问题](records/2026-12-25-feedback-summary.md)
+- 2026-12-25　[从真实用户协作反馈逐项验收多机能力](records/2026-12-25-workspace-feedback.md)
+- 2026-12-25　[记忆生命周期产品评审与离线原型](records/2026-12-25-memory-lifecycle.md) · [第四稿](../memory-lifecycle.md) · [交付条件](../memory-lifecycle-delivery.md)
 - 2026-12-25　[W07、M06 两名模拟成员与三份设备登记接管同一 Linux 作业](records/2026-12-25-workspace-team.md)
 - 2026-12-25　[W06 私有草稿预演核对本机差异、文件变更和设备撤销](records/2026-12-25-private-trial.md)
 - 2026-12-25　[C6、M02 按页读取复用本次已核对的 PDF 索引](records/2026-12-25-pdf-index-read.md)
@@ -233,6 +264,19 @@ npm.cmd run records:check -- --staged
 
 ## 架构决策
 
+- 2026-12-25　[基础能力由内核维护，领域扩展按需启用](../adr/2026-12-25-plugin-boundaries.md)
+- 2026-12-25　[受信扩展通过固定能力入口按需激活](../adr/2026-12-25-plugin-runtime.md)
+- 2026-12-25　[文献工单绑定阅读器和证据包版本](../adr/2026-12-25-plugin-evidence.md)
+- 2026-12-25　[官方离线包的信任来源与回滚边界](../adr/2026-12-25-official-packs.md)
+- 2026-12-25　[声明式内容 SDK 与第三方代码准入](../adr/2026-12-25-content-sdk.md)
+
+- 2026-12-25　[个人贡献长期维护，每份申请单独复核用途](../adr/2026-12-25-personal-capability-profile.md)
+- 2026-12-25　[项目中心汇总状态，原执行端确认操作](../adr/2026-12-25-project-center.md)
+- 2026-12-25　[团队目录按成员、设备和项目授权](../adr/2026-12-25-team-directory.md)
+- 2026-12-25　[跨节点建议与原计划共用派单和预算](../adr/2026-12-25-objective-placement.md)
+- 2026-12-25　[设备展示独立于工作区权限，按位置单独登记](../adr/2026-12-25-device-directory.md)
+- 2026-12-25　[个人写作记忆和产品反馈分别授权、分别存储](../adr/2026-12-25-learning-boundaries.md)
+- 2026-12-25　[验收建议、记忆资格与发送资格分开核对（拟议）](../adr/2026-12-25-memory-lifecycle.md)
 - 2026-12-25　[按原节点实例核对作业，桌面保留阅读位置和最近核对信息](../adr/2026-12-25-node-observation.md)
 - 2026-12-25　[按原会话回执复用资料，按工作流阶段记录明确反馈](../adr/2026-12-25-task-reuse.md)
 

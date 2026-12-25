@@ -70,6 +70,7 @@ test("desktop context preview, stage feedback and local evidence controls work w
   await wait('btn("推荐 Skill 与资料")');
   await evaluate('setValue(field("本轮要求"),"调试 代码审查 验收 performance");field("原对话未压缩").click();btn("推荐 Skill 与资料").click()');
   await wait('btn("本阶段优先")');
+  assert.match(await evaluate("h().textContent"),/本轮能力.*本轮接收方.*官方内置/);
   await evaluate('btn("本阶段优先").click()');
   await wait('h().textContent.includes(" · 本阶段优先")');
   await evaluate('btn("预览本轮内容").click()');

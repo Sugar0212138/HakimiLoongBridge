@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "browser": [
+    {"mode":"classic","count":0,"value":0,"ms":406.80000001192093,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2},
+    {"mode":"classic","count":100,"value":100,"ms":548.1000000238419,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2},
+    {"mode":"classic","count":1000,"value":1000,"ms":1622.5999999642372,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2},
+    {"mode":"studio","count":0,"value":0,"ms":455.10000002384186,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2},
+    {"mode":"studio","count":100,"value":100,"ms":487.5,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2},
+    {"mode":"studio","count":1000,"value":1000,"ms":1350.0999999642372,"snapshotCalls":0,"resources":0,"overflow":false,"requests":2}
+  ],
+  "platform": "Windows",
+  "node": "24.14.1",
+  "data": "synthetic",
+  "benchmark": "node scripts/benchmark-project-center.mjs",
+  "runs": [
+    [
+      {
+        "projects": 0,
+        "off": {
+          "mode": "summary",
+          "count": 0,
+          "bytes": 235,
+          "coldMs": 7.274999999999977,
+          "p50": 0.7259999999999991,
+          "p95": 1.1900000000000546,
+          "baseline": 96006144,
+          "peak": 102813696,
+          "idle": 102502400
+        },
+        "on": {
+          "mode": "home",
+          "count": 0,
+          "bytes": 155,
+          "coldMs": 15.812800000000038,
+          "p50": 0.6200999999999794,
+          "p95": 1.156400000000076,
+          "baseline": 96792576,
+          "peak": 98119680,
+          "idle": 97841152
+        },
+        "idleDelta": -4661248,
+        "peakDelta": -4694016
+      },
+      {
+        "projects": 100,
+        "off": {
+          "mode": "summary",
+          "count": 1000,
+          "bytes": 238,
+          "coldMs": 14.263500000000022,
+          "p50": 3.0237999999999374,
+          "p95": 4.836999999999989,
+          "baseline": 97009664,
+          "peak": 121688064,
+          "idle": 112832512
+        },
+        "on": {
+          "mode": "home",
+          "count": 1000,
+          "bytes": 10961,
+          "coldMs": 107.55859999999996,
+          "p50": 3.7182999999999993,
+          "p95": 5.147299999999973,
+          "baseline": 96837632,
+          "peak": 116908032,
+          "idle": 115027968
+        },
+        "idleDelta": 2195456,
+        "peakDelta": -4780032
+      },
+      {
+        "projects": 1000,
+        "off": {
+          "mode": "summary",
+          "count": 10000,
+          "bytes": 239,
+          "coldMs": 46.09609999999998,
+          "p50": 29.042999999999665,
+          "p95": 38.50679999999966,
+          "baseline": 96432128,
+          "peak": 262963200,
+          "idle": 212054016
+        },
+        "on": {
+          "mode": "home",
+          "count": 10000,
+          "bytes": 11023,
+          "coldMs": 598.2117,
+          "p50": 31.817000000000007,
+          "p95": 38.45970000000034,
+          "baseline": 96964608,
+          "peak": 221212672,
+          "idle": 216297472
+        },
+        "idleDelta": 4243456,
+        "peakDelta": -41750528
+      }
+    ],
+    [
+      {
+        "projects": 0,
+        "off": {
+          "mode": "summary",
+          "count": 0,
+          "bytes": 235,
+          "coldMs": 8.549900000000036,
+          "p50": 0.5819999999999936,
+          "p95": 0.8332999999998947,
+          "baseline": 96337920,
+          "peak": 102744064,
+          "idle": 102547456
+        },
+        "on": {
+          "mode": "home",
+          "count": 0,
+          "bytes": 155,
+          "coldMs": 11.838799999999992,
+          "p50": 0.45810000000005857,
+          "p95": 0.6602000000000317,
+          "baseline": 96481280,
+          "peak": 98205696,
+          "idle": 97824768
+        },
+        "idleDelta": -4722688,
+        "peakDelta": -4538368
+      },
+      {
+        "projects": 100,
+        "off": {
+          "mode": "summary",
+          "count": 1000,
+          "bytes": 238,
+          "coldMs": 12.340700000000027,
+          "p50": 2.5570000000000164,
+          "p95": 3.960900000000038,
+          "baseline": 96178176,
+          "peak": 120938496,
+          "idle": 112431104
+        },
+        "on": {
+          "mode": "home",
+          "count": 1000,
+          "bytes": 10955,
+          "coldMs": 85.06869999999992,
+          "p50": 3.1937000000000353,
+          "p95": 4.508799999999951,
+          "baseline": 96354304,
+          "peak": 117678080,
+          "idle": 115785728
+        },
+        "idleDelta": 3354624,
+        "peakDelta": -3260416
+      },
+      {
+        "projects": 1000,
+        "off": {
+          "mode": "summary",
+          "count": 10000,
+          "bytes": 239,
+          "coldMs": 33.84769999999992,
+          "p50": 21.523599999999988,
+          "p95": 38.72289999999998,
+          "baseline": 96550912,
+          "peak": 275505152,
+          "idle": 216666112
+        },
+        "on": {
+          "mode": "home",
+          "count": 10000,
+          "bytes": 11019,
+          "coldMs": 507.3501,
+          "p50": 25.104399999999714,
+          "p95": 28.85290000000009,
+          "baseline": 96784384,
+          "peak": 223191040,
+          "idle": 218296320
+        },
+        "idleDelta": 1630208,
+        "peakDelta": -52314112
+      }
+    ]
+  ]
+}

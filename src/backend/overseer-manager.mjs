@@ -12,6 +12,7 @@ import {
 } from "../shared/schemas.mjs";
 import { applyProxyEnv, killTree, probe, resolveExecutable } from "./capabilities.mjs";
 import { atomicJSON, now, ownerExited, readJSON, withLock } from "./storage.mjs";
+import {adapter} from "./adapter-access.mjs";
 
 const MAX_OVERSEER_THREADS = 60;
 const MAX_STEPS_PER_TURN = 30;
@@ -150,23 +151,6 @@ function formatStepLabel(u) {
   return label.slice(0, 140);
 }
 
-function buildOverseerPrompt(thread, rawPrompt, isFirstConversationTurn) {
-  if (!isFirstConversationTurn) return rawPrompt;
-  return [
-    "[Bridge 主控会话上下文]",
-    "用户正在 Bridge 桌面浮窗中直接向你（Antigravity 主控）下达指令。",
-    `- 当前工作目录：${thread.cwd}`,
-    `- 如需派发或协同 Codex（评审/改代码/跑测试），请使用 agy-codex-bridge 的 codex_dispatch / codex_whip / codex_status / codex_trace / board_* 工具，并务必传入 session_id="${thread.sessionId}"，这样生成的工单（WO-xxx）会自动关联在当前主控对话中。`,
-    "- 请勿调用 open_bridge_monitor（用户已在 Bridge 桌面浮窗中）。",
-    "- 长任务可设 wait_seconds=0。收到 job_id 后可用返回的 waitCommand 在本地等待一次。等待超时由 Bridge 接收原任务回执，不要轮询模型、查询额度或重复派单。",
-    "- 若可写工单在审批模式下生成草稿，请明确写出工单号（WO-xxx），提示用户在下方一键审核放行。",
-    "- 若新提问明显跑题或对话过长宜另开，在回复末另起一行附 `[SUGGEST_NEW_THREAD: 标题 | 原因]`（其余情况勿输出）。",
-    "",
-    "用户指令：",
-    rawPrompt,
-  ].join("\n");
-}
-
 function defaultSpawnAgy(binary, argv, { cwd, env }) {
   return resolveExecutable(binary).then(({ command, prefixArgs }) => {
     const child = spawn(command, [...prefixArgs, ...argv], {
@@ -221,9 +205,10 @@ export class OverseerManager {
       cache.fetchedAt = Date.now();
       cache.retryAfter = 0;
       return list;
-    }).catch(() => {
+    }).catch(err => {
       cache.retryAfter = Date.now() + 30_000;
       cache.fetchedAt = 0;
+      if(err?.code==="PLUGIN_OFF")throw err;
       throw Error("无法刷新 AGY 模型，已保留原列表。请检查登录和代理，或在终端运行 agy models。");
     }).finally(() => {
       cache.child = null;
@@ -235,6 +220,7 @@ export class OverseerManager {
   }
 
   async readModels(cleanProxy) {
+    await adapter(this.dir,"agy");
     if (typeof this.options.listModels === "function") return this.options.listModels({ proxyUrl: cleanProxy });
     const env = this.options.env || process.env;
     const hop = parseHopDepth(env[HOP_ENV_VAR]);
@@ -301,6 +287,7 @@ export class OverseerManager {
     const task = Promise.resolve().then(async () => {
       const previous=this.quotaCache.fetchedAt;
       try {
+        await adapter(this.dir,"agy");
         if (typeof this.options.fetchUsage === "function") {
           const raw = await this.options.fetchUsage({ proxyUrl: cleanProxy });
           const parsed = typeof raw === "string" ? parseAgyUsageOutput(raw) : Array.isArray(raw) ? raw : [];
@@ -383,6 +370,7 @@ export class OverseerManager {
     }
     const task = (async () => {
       try {
+        await adapter(this.dir,"agy");
         if (typeof this.options.listConversations === "function") {
           const raw = await this.options.listConversations();
           const parsed = typeof raw === "string" ? parseAgyConversationsOutput(raw) : Array.isArray(raw) ? raw : [];
@@ -636,6 +624,7 @@ export class OverseerManager {
 
     const promptText = String(args.prompt || "").trim();
     if (!promptText) throw new Error("请输入要发给 Antigravity 主控的指令");
+    await adapter(this.dir,"agy");
 
     const cap = await (this.options.probe || probe)("agy", { env, caller: "antigravity" });
     if (!cap.found || !cap.flags["--print"] || !cap.flags["--output-format"]) {
@@ -646,9 +635,9 @@ export class OverseerManager {
     let thread;
     let turnRound;
     let isFirstConversationTurn = false;
-    let baseThreadUsage;
+    let baseThreadUsage,fullPrompt;
 
-    await this.mutate((state) => {
+    await this.mutate(async (state) => {
       const stamp = now();
       if (args.thread_id) {
         const existing = state.threads.find((t) => t.id === args.thread_id);
@@ -711,6 +700,12 @@ export class OverseerManager {
         }
         thread = created;
       }
+      const planned=await adapter(this.dir,"agy",{cwd:thread.cwd,sessionId:thread.sessionId,prompt:promptText,
+        first:isFirstConversationTurn,relay:!!args.relayReadOnly});
+      fullPrompt=planned.plan;
+      const saved=state.threads.find(t=>t.id===thread.id);
+      saved.turns.at(-1).adapterVersion=planned.version;
+      thread.turns.at(-1).adapterVersion=planned.version;
     });
 
     const argv = ["--mode", thread.mode, "--output-format", "stream-json"];
@@ -719,7 +714,6 @@ export class OverseerManager {
     }
     if (thread.model) argv.push("--model", thread.model);
     if (thread.effort) argv.push("--effort", thread.effort);
-    const fullPrompt = args.relayReadOnly ? promptText : buildOverseerPrompt(thread, promptText, isFirstConversationTurn);
     argv.push("--print", fullPrompt);
 
     // Explicitly pin hop=0 for the human-launched Overseer so it can dispatch Codex (hop=1),
@@ -985,6 +979,7 @@ export class OverseerManager {
     }
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) throw new Error("请输入 /btw 侧栏问题");
+    await adapter(this.dir,"agy");
 
     const cap = await (this.options.probe || probe)("agy", { env, caller: "antigravity" });
     if (!cap.found || !cap.flags["--print"] || !cap.flags["--output-format"]) {

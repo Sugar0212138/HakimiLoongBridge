@@ -1,0 +1,191 @@
+{
+  "node": "v24.14.1",
+  "external": 1000,
+  "builtin": 14,
+  "questions": 36,
+  "sourceBytes": 277580,
+  "coldMs": 516.71,
+  "refreshMs": 247.46,
+  "updateMs": 254.15,
+  "reindexed": 1,
+  "indexBytes": 1511424,
+  "rssDeltaAfterBuild": 12042240,
+  "modes": {
+    "metadata": {
+      "top1": 8,
+      "top3": 9,
+      "wrongFirst": 15,
+      "noSuggestion": 13,
+      "top20": 9,
+      "byKind": {
+        "shared": {
+          "total": 24,
+          "top1": 0,
+          "top3": 1
+        },
+        "description": {
+          "total": 8,
+          "top1": 8,
+          "top3": 8
+        },
+        "indirect": {
+          "total": 4,
+          "top1": 0,
+          "top3": 0
+        }
+      },
+      "missed": [
+        "guide-0000",
+        "guide-0001",
+        "guide-0002",
+        "guide-0003",
+        "guide-0004",
+        "guide-0005",
+        "guide-0007",
+        "guide-0008",
+        "guide-0009",
+        "guide-0010",
+        "guide-0011",
+        "guide-0012",
+        "guide-0013",
+        "guide-0014",
+        "guide-0015",
+        "guide-0016",
+        "guide-0017",
+        "guide-0018",
+        "guide-0019",
+        "guide-0020",
+        "guide-0021",
+        "guide-0022",
+        "guide-0023",
+        "guide-0000",
+        "guide-0008",
+        "guide-0011",
+        "guide-0019"
+      ],
+      "queries": 108,
+      "p50": 3.07,
+      "p95": 4.84
+    },
+    "body": {
+      "top1": 29,
+      "top3": 34,
+      "wrongFirst": 6,
+      "noSuggestion": 1,
+      "top20": 34,
+      "byKind": {
+        "shared": {
+          "total": 24,
+          "top1": 24,
+          "top3": 24
+        },
+        "description": {
+          "total": 8,
+          "top1": 4,
+          "top3": 8
+        },
+        "indirect": {
+          "total": 4,
+          "top1": 1,
+          "top3": 2
+        }
+      },
+      "missed": [
+        "guide-0008",
+        "guide-0011"
+      ],
+      "queries": 108,
+      "p50": 3.77,
+      "p95": 5.31
+    },
+    "hybrid": {
+      "top1": 33,
+      "top3": 34,
+      "wrongFirst": 3,
+      "noSuggestion": 0,
+      "top20": 34,
+      "byKind": {
+        "shared": {
+          "total": 24,
+          "top1": 24,
+          "top3": 24
+        },
+        "description": {
+          "total": 8,
+          "top1": 8,
+          "top3": 8
+        },
+        "indirect": {
+          "total": 4,
+          "top1": 1,
+          "top3": 2
+        }
+      },
+      "missed": [
+        "guide-0008",
+        "guide-0011"
+      ],
+      "queries": 108,
+      "p50": 3.72,
+      "p95": 6.48
+    },
+    "project": {
+      "top1": 32,
+      "top3": 32,
+      "wrongFirst": 0,
+      "noSuggestion": 4,
+      "maxGuideBytes": 784,
+      "byKind": {
+        "shared": {
+          "total": 24,
+          "top1": 24,
+          "top3": 24
+        },
+        "description": {
+          "total": 8,
+          "top1": 8,
+          "top3": 8
+        },
+        "indirect": {
+          "total": 4,
+          "top1": 0,
+          "top3": 0
+        }
+      },
+      "missed": [
+        "guide-0000",
+        "guide-0008",
+        "guide-0011",
+        "guide-0019"
+      ],
+      "queries": 108,
+      "p50": 5.91,
+      "p95": 10.45
+    }
+  },
+  "workflow": {
+    "catalog": [
+      {
+        "size": 10,
+        "descriptors": 4,
+        "descriptorBytes": 491
+      },
+      {
+        "size": 100,
+        "descriptors": 4,
+        "descriptorBytes": 491
+      },
+      {
+        "size": 500,
+        "descriptors": 4,
+        "descriptorBytes": 491
+      }
+    ],
+    "draftDescriptors": 1,
+    "selectedGuide": "guide-0000",
+    "previewBytes": 490,
+    "asideBytes": 247,
+    "descriptorsSentBytes": 0,
+    "modelTokens": null
+  }
+}

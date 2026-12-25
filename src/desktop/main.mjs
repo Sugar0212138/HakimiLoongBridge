@@ -114,6 +114,10 @@ class BackendWorkerClient {
           else sendToRenderer("bridge:turn-settled");
           return;
         }
+        if (msg?.event === "center_alert" && child===this.child && !isQuitting) {
+          if(Notification.isSupported())new Notification({title:"Bridge · 项目中心",body:"有远程状态需要核对，请查看项目中心。"}).show();
+          return;
+        }
         if (msg?.event === "long_task_reminder" && child === this.child) {
           if (Notification.isSupported()) new Notification({
             title:"Bridge · 长任务已超预计时长",
@@ -512,6 +516,26 @@ function registerIpc() {
     })
   );
 
+  ipcMain.handle("bridge:project-center",guard(async payload=>{
+    if(payload?.op==="importDevice") {
+      const selection=await dialog.showOpenDialog(win,{title:"导入受信任的本机节点连接配置",properties:["openFile"],
+        filters:[{name:"工作区连接",extensions:["json"]}]});
+      if(selection.canceled||!selection.filePaths[0])return {cancelled:true};
+      return worker.request({kind:"import_device_file",file:selection.filePaths[0]});
+    }
+    return worker.request({kind:"project_center",payload},30000);
+  }));
+  ipcMain.handle("bridge:capability-profile",guard(async payload=>{
+    const {profileDialog}=await import("./profile-sharing.mjs");
+    return profileDialog(payload,{dialog,win,request:input=>worker.request({kind:"capability_profile",payload:input},60000)});
+  }));
+  ipcMain.handle("bridge:extensions",guard(payload=>worker.request({kind:"extensions",payload})));
+  ipcMain.handle("bridge:feedback-history",guard(payload=>worker.request({kind:"feedback_history",payload})));
+  ipcMain.handle("bridge:product-feedback",guard(async payload=>{
+    if(!["export","issue"].includes(payload?.op))return worker.request({kind:"product_feedback",payload});
+    const {shareSavedFeedback}=await import("./feedback-sharing.mjs");
+    return shareSavedFeedback(payload,{dialog,win,shell,worker});
+  }));
   ipcMain.handle("bridge:desktop-summary", guard(() => refreshDesktopSummary()));
   ipcMain.handle("bridge:desktop-poll",guard(({args,token})=>{
     const call=assertValidDesktopToolCall({name:"app_get_snapshot",args});

@@ -2,6 +2,8 @@
 
 2026-12-25 · 实施中 · [前篇 W01–W07](bridge-workspace-roadmap.md) · [规划依据](development/records/2026-12-24-multi-project-roadmap.md) · [联合验收](workspace-acceptance.md)
 
+后续[项目中心与多设备协作提案](bridge-project-center-roadmap.md)从跨项目状态总览入手。原有 M06 的真实合作验收保留，后续按实际覆盖的场景分别登记。
+
 **一个目标可以关联多个项目，每个项目可以有多个执行位置。** 在 Windows 上选岗位和三个项目，Linux 上的 Agent 核对性能实验，Windows 上的 Agent 核对软件交付和个人贡献，主控汇总可追溯的能力矩阵。换到另一台电脑后，仍能看到同一目标、在途作业、缺少的证据和下一步。
 
 ## 两份计划连续执行
@@ -34,7 +36,7 @@
 
 ### 后续进度与直接依赖
 
-本轮验收到隔离环境和同机跨系统为止。下一次引入真实合作项目时，从[真机恢复顺序](workspace-acceptance.md#恢复顺序)继续。使用入口见[多项目指南](multi-project.md)。
+本轮验收到隔离环境和同机跨系统为止。后续从[真实用户协作反馈](workspace-acceptance.md#真实使用反馈)积累跨项目接续、证据可见性和长跑恢复经验，按实际覆盖的条件更新 M06。需要专项复核时参考[恢复顺序](workspace-acceptance.md#恢复顺序)。使用入口见[多项目指南](multi-project.md)。
 
 | 批次 | 交付 | 需要的前置能力 | 状态 | 下一步与验收证据 |
 | --- | --- | --- | --- | --- |

@@ -320,6 +320,52 @@ test("resume validates project, caller/controller, forbids --last, and supports 
   assert.equal(countAfterHandoff, 2, "Handoff must not spawn Codex");
 });
 
+test("a disabled Codex adapter drains accepted work, preserves retries and refuses new dispatches", async t=>{
+  const {dir,env,onCleanup}=await setupEnv(t);
+  const {createDesktopPlugins}=await import("../../src/desktop/desktop-plugins.mjs");
+  const plugins=createDesktopPlugins(dir);
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  let calls=0;
+  const svc=new JobService(dir,{env,checkGitChanges:false,runner:async()=>{
+    calls++;started.resolve();await release.promise;
+    return {response:"finished",threadId:"one"};
+  }});
+  onCleanup(async()=>{release.resolve();await svc.dispose({abortActive:true});await plugins.close();});
+  const input={source:"gemini-web",callerId:"web-alice",principal:{id:"web-alice",allowedProjects:["bridge-smoke"]},
+    project_id:"bridge-smoke",request_id:"request-a",goal:"Read marker"};
+  const {job}=await svc.submitTask(input);
+  assert.equal(job.adapterVersion,"1.0.0");
+  await started.promise;
+  const view=await plugins.manage({op:"set",id:"bridge.codex",enabled:false,expected:0,details:true});
+  assert.equal(view.items.find(i=>i.id==="bridge.codex").serviceJobs,1);
+  assert.ok(!JSON.stringify(view).includes(job.jobId));
+  assert.equal((await svc.submitTask(input)).job.jobId,job.jobId);
+  await assert.rejects(svc.submitTask({...input,goal:"different"}),{code:"REQUEST_ID_CONFLICT"});
+  await assert.rejects(svc.submitTask({...input,request_id:"request-b"}),{code:"PLUGIN_OFF"});
+  release.resolve();
+  assert.equal((await svc.waitForJob(job.jobId,5000)).status,"succeeded");
+  assert.equal((await svc.submitTask(input)).job.jobId,job.jobId);
+  assert.equal(calls,1);
+});
+
+test("a missing version holds the original receipt before claiming a queued job", async t=>{
+  const {dir,env,onCleanup}=await setupEnv(t);
+  let calls=0;
+  const svc=new JobService(dir,{env,checkGitChanges:false,autoStart:false,runner:async()=>{calls++;return {};}});
+  onCleanup(()=>svc.dispose({abortActive:true}));
+  const input={source:"gemini-web",callerId:"web-alice",principal:{id:"web-alice",allowedProjects:["bridge-smoke"]},
+    project_id:"bridge-smoke",request_id:"request-v",goal:"Read marker"};
+  const {job}=await svc.submitTask(input);
+  await svc.mutateJobs(jobs=>{jobs[0].adapterVersion="0.1.0";});
+  await svc.pumpQueue();
+  const receipt=await svc.getJob(job.jobId);
+  assert.equal(receipt.status,"interrupted");
+  assert.equal(receipt.needsHumanAction,true);
+  assert.match(receipt.humanActionReason,/版本不可用/);
+  assert.equal((await svc.submitTask(input)).job.jobId,job.jobId);
+  assert.equal(calls,0);
+});
+
 test("unconfirmed cancel retains workspace write lock and refuses false cancelled status", async (t) => {
   const { dir, projDir, env, onCleanup } = await setupEnv(t);
   const locks = new WorkspaceLockStore(dir);

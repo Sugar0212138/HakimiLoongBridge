@@ -749,6 +749,7 @@ export const JobTurnSchema = z.object({
 });
 
 export const JobDetailSchema = JobSummarySchema.extend({
+  adapterVersion:z.string().optional(),
   events: z.array(JobEventSchema),
   prompts: z.array(JobPromptSchema),
   turns: z.array(JobTurnSchema).optional(),
@@ -937,6 +938,7 @@ export const ThreadLeaseSchema = z.object({
 });
 
 export const OverseerTurnSchema = z.object({
+  adapterVersion:z.string().optional(),
   round: z.number().int().min(0),
   prompt: z.string(),
   startedAt: z.string(),
@@ -1176,6 +1178,7 @@ export const EvidencePacketSchema = z.object({
 }).strict();
 
 export const ServiceJobSchema = z.object({
+  adapterVersion:z.string().optional(),
   registrationId: z.string().uuid().optional(),
   harnessBudget: z.boolean().optional(),
   budgetRegistration:z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -1190,6 +1193,10 @@ export const ServiceJobSchema = z.object({
   requestId: z.string().max(160).optional(),
   dispatchKey: z.string().min(1).max(160).optional(),
   literature: LiteratureQuerySchema.optional(),
+  evidenceProviders: z.object({
+    "bridge.pdf":z.string().regex(/^\d+\.\d+\.\d+$/),
+    "bridge.evidence":z.string().regex(/^\d+\.\d+\.\d+$/),
+  }).strict().optional(),
   paperVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   evidencePages: z.array(z.number().int().positive()).optional(),
   evidencePacket: EvidencePacketSchema.optional(),

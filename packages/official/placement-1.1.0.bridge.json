@@ -1,0 +1,22 @@
+{
+  "format": "bridge.official/1",
+  "id": "bridge.placement",
+  "title": "节点推荐 · 同速优先",
+  "version": "1.1.0",
+  "coreApi": 1,
+  "dataVersion": 1,
+  "platforms": [
+    "win32-x64",
+    "darwin-arm64",
+    "linux-x64",
+    "linux-arm64"
+  ],
+  "permissions": [
+    "nodes.candidates"
+  ],
+  "requires": {},
+  "rules": {
+    "tie": "memory",
+    "reason": "按同版本历史中位数排序，耗时相同时优先内存"
+  }
+}

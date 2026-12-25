@@ -1,0 +1,638 @@
+{
+  "version": 1,
+  "platform": "Windows",
+  "node": "24.14.1",
+  "data": "synthetic",
+  "benchmark": "node scripts/benchmark-project-center.mjs",
+  "browserBenchmark": "node --test scripts/benchmark-project-center-ui.mjs",
+  "before": {
+    "runs": [
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 7.335299999999961,
+            "p50": 0.499300000000062,
+            "p95": 0.8168000000000575,
+            "baseline": 96452608,
+            "peak": 103190528,
+            "idle": 102862848
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 14.536199999999951,
+            "p50": 0.6073999999999842,
+            "p95": 0.8539999999999281,
+            "baseline": 96129024,
+            "peak": 98873344,
+            "idle": 98541568
+          },
+          "idleDelta": -4321280,
+          "peakDelta": -4317184
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 9.919899999999927,
+            "p50": 2.161699999999996,
+            "p95": 3.2842000000000553,
+            "baseline": 96227328,
+            "peak": 121475072,
+            "idle": 112496640
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10959,
+            "coldMs": 81.69049999999993,
+            "p50": 3.242999999999938,
+            "p95": 9.57910000000004,
+            "baseline": 96362496,
+            "peak": 116948992,
+            "idle": 114900992
+          },
+          "idleDelta": 2404352,
+          "peakDelta": -4526080
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 34.284100000000024,
+            "p50": 20.323399999999992,
+            "p95": 27.402900000000045,
+            "baseline": 97693696,
+            "peak": 245260288,
+            "idle": 202620928
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11021,
+            "coldMs": 513.9929,
+            "p50": 25.89390000000003,
+            "p95": 31.121500000000196,
+            "baseline": 97071104,
+            "peak": 222646272,
+            "idle": 218112000
+          },
+          "idleDelta": 15491072,
+          "peakDelta": -22614016
+        }
+      ],
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 6.409200000000055,
+            "p50": 0.4819999999999709,
+            "p95": 0.7464999999999691,
+            "baseline": 96776192,
+            "peak": 103665664,
+            "idle": 103415808
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 11.871800000000007,
+            "p50": 0.5474000000000387,
+            "p95": 0.7418999999999869,
+            "baseline": 96296960,
+            "peak": 99160064,
+            "idle": 99131392
+          },
+          "idleDelta": -4284416,
+          "peakDelta": -4505600
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 11.226300000000037,
+            "p50": 2.595800000000054,
+            "p95": 3.830099999999902,
+            "baseline": 96919552,
+            "peak": 121163776,
+            "idle": 112615424
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10957,
+            "coldMs": 118.37879999999996,
+            "p50": 3.8993000000000393,
+            "p95": 4.90300000000002,
+            "baseline": 96120832,
+            "peak": 115949568,
+            "idle": 114233344
+          },
+          "idleDelta": 1617920,
+          "peakDelta": -5214208
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 35.486699999999985,
+            "p50": 21.652399999999943,
+            "p95": 31.089699999999993,
+            "baseline": 96538624,
+            "peak": 263692288,
+            "idle": 212447232
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11021,
+            "coldMs": 454.81110000000007,
+            "p50": 25.19519999999966,
+            "p95": 29.177299999999832,
+            "baseline": 96243712,
+            "peak": 223031296,
+            "idle": 218968064
+          },
+          "idleDelta": 6520832,
+          "peakDelta": -40660992
+        }
+      ],
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 8.957300000000032,
+            "p50": 0.4942999999999529,
+            "p95": 0.7844000000000051,
+            "baseline": 97021952,
+            "peak": 104083456,
+            "idle": 103960576
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 11.64390000000003,
+            "p50": 0.5746000000000322,
+            "p95": 0.8772000000000162,
+            "baseline": 96866304,
+            "peak": 99483648,
+            "idle": 99221504
+          },
+          "idleDelta": -4739072,
+          "peakDelta": -4599808
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 9.425900000000013,
+            "p50": 2.441799999999944,
+            "p95": 5.653699999999958,
+            "baseline": 96370688,
+            "peak": 120590336,
+            "idle": 111833088
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10955,
+            "coldMs": 76.32830000000001,
+            "p50": 3.2373000000000047,
+            "p95": 3.8506999999999607,
+            "baseline": 96858112,
+            "peak": 116973568,
+            "idle": 115806208
+          },
+          "idleDelta": 3973120,
+          "peakDelta": -3616768
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 37.38719999999995,
+            "p50": 21.81370000000004,
+            "p95": 28.01520000000005,
+            "baseline": 97173504,
+            "peak": 250691584,
+            "idle": 208048128
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11023,
+            "coldMs": 489.0609,
+            "p50": 26.797999999999774,
+            "p95": 32.310599999999795,
+            "baseline": 97009664,
+            "peak": 222879744,
+            "idle": 218025984
+          },
+          "idleDelta": 9977856,
+          "peakDelta": -27811840
+        }
+      ]
+    ],
+    "browser": [
+      {
+        "mode": "classic",
+        "count": 0,
+        "value": 0,
+        "ms": 275.30000001192093,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "classic",
+        "count": 100,
+        "value": 100,
+        "ms": 306.9000000357628,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "classic",
+        "count": 1000,
+        "value": 1000,
+        "ms": 784.2000000476837,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 0,
+        "value": 0,
+        "ms": 270.89999997615814,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 100,
+        "value": 100,
+        "ms": 270.89999997615814,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 1000,
+        "value": 1000,
+        "ms": 760.6999999880791,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      }
+    ]
+  },
+  "after": {
+    "runs": [
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 8.797200000000032,
+            "p50": 0.5301000000000613,
+            "p95": 0.9329000000000178,
+            "baseline": 96198656,
+            "peak": 102719488,
+            "idle": 102461440
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 12.077999999999975,
+            "p50": 0.393100000000004,
+            "p95": 0.6919000000000324,
+            "baseline": 96681984,
+            "peak": 97513472,
+            "idle": 97591296
+          },
+          "idleDelta": -4870144,
+          "peakDelta": -5206016
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 12.312900000000013,
+            "p50": 2.072200000000066,
+            "p95": 2.957499999999982,
+            "baseline": 96194560,
+            "peak": 120926208,
+            "idle": 112209920
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10955,
+            "coldMs": 78.12799999999993,
+            "p50": 2.1666999999999916,
+            "p95": 5.63919999999996,
+            "baseline": 97071104,
+            "peak": 115638272,
+            "idle": 114769920
+          },
+          "idleDelta": 2560000,
+          "peakDelta": -5287936
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 37.0804,
+            "p50": 21.890699999999924,
+            "p95": 29.45970000000011,
+            "baseline": 96813056,
+            "peak": 263897088,
+            "idle": 212975616
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11019,
+            "coldMs": 475.28749999999997,
+            "p50": 14.617500000000064,
+            "p95": 17.951900000000023,
+            "baseline": 97173504,
+            "peak": 169398272,
+            "idle": 168435712
+          },
+          "idleDelta": -44539904,
+          "peakDelta": -94498816
+        }
+      ],
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 6.667500000000018,
+            "p50": 0.4677000000000362,
+            "p95": 0.6897000000000162,
+            "baseline": 97181696,
+            "peak": 103895040,
+            "idle": 104095744
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 13.352599999999939,
+            "p50": 0.44479999999998654,
+            "p95": 0.6965000000000146,
+            "baseline": 96792576,
+            "peak": 97652736,
+            "idle": 97816576
+          },
+          "idleDelta": -6279168,
+          "peakDelta": -6242304
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 9.808500000000095,
+            "p50": 2.5797000000000025,
+            "p95": 4.228399999999965,
+            "baseline": 96444416,
+            "peak": 121352192,
+            "idle": 111923200
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10953,
+            "coldMs": 84.09040000000005,
+            "p50": 2.0459999999999354,
+            "p95": 8.385699999999929,
+            "baseline": 96698368,
+            "peak": 115048448,
+            "idle": 114376704
+          },
+          "idleDelta": 2453504,
+          "peakDelta": -6303744
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 37.82400000000001,
+            "p50": 20.63000000000011,
+            "p95": 26.95939999999996,
+            "baseline": 96952320,
+            "peak": 279252992,
+            "idle": 225124352
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11023,
+            "coldMs": 472.1710999999999,
+            "p50": 14.031999999999925,
+            "p95": 15.797199999999975,
+            "baseline": 96616448,
+            "peak": 169693184,
+            "idle": 168738816
+          },
+          "idleDelta": -56385536,
+          "peakDelta": -109559808
+        }
+      ],
+      [
+        {
+          "projects": 0,
+          "off": {
+            "mode": "summary",
+            "count": 0,
+            "bytes": 235,
+            "coldMs": 7.5625,
+            "p50": 0.5097000000000662,
+            "p95": 0.8238999999999805,
+            "baseline": 96780288,
+            "peak": 103460864,
+            "idle": 103190528
+          },
+          "on": {
+            "mode": "home",
+            "count": 0,
+            "bytes": 155,
+            "coldMs": 12.326600000000042,
+            "p50": 0.4196999999999207,
+            "p95": 0.6298000000000457,
+            "baseline": 97398784,
+            "peak": 98131968,
+            "idle": 98263040
+          },
+          "idleDelta": -4927488,
+          "peakDelta": -5328896
+        },
+        {
+          "projects": 100,
+          "off": {
+            "mode": "summary",
+            "count": 1000,
+            "bytes": 238,
+            "coldMs": 9.742999999999995,
+            "p50": 2.3115999999999985,
+            "p95": 4.058899999999994,
+            "baseline": 96583680,
+            "peak": 120877056,
+            "idle": 112431104
+          },
+          "on": {
+            "mode": "home",
+            "count": 1000,
+            "bytes": 10959,
+            "coldMs": 84.96449999999999,
+            "p50": 1.9024999999999181,
+            "p95": 2.452699999999936,
+            "baseline": 96022528,
+            "peak": 115396608,
+            "idle": 114003968
+          },
+          "idleDelta": 1572864,
+          "peakDelta": -5480448
+        },
+        {
+          "projects": 1000,
+          "off": {
+            "mode": "summary",
+            "count": 10000,
+            "bytes": 239,
+            "coldMs": 36.09899999999999,
+            "p50": 22.190300000000207,
+            "p95": 52.378600000000006,
+            "baseline": 96735232,
+            "peak": 269172736,
+            "idle": 218832896
+          },
+          "on": {
+            "mode": "home",
+            "count": 10000,
+            "bytes": 11019,
+            "coldMs": 474.8319999999999,
+            "p50": 14.77539999999999,
+            "p95": 26.317999999999984,
+            "baseline": 96497664,
+            "peak": 169402368,
+            "idle": 168407040
+          },
+          "idleDelta": -50425856,
+          "peakDelta": -99770368
+        }
+      ]
+    ],
+    "browser": [
+      {
+        "mode": "classic",
+        "count": 0,
+        "value": 0,
+        "ms": 345.19999998807907,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "classic",
+        "count": 100,
+        "value": 100,
+        "ms": 365.5,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "classic",
+        "count": 1000,
+        "value": 1000,
+        "ms": 799.4000000357628,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 0,
+        "value": 0,
+        "ms": 251.10000002384186,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 100,
+        "value": 100,
+        "ms": 312.30000001192093,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      },
+      {
+        "mode": "studio",
+        "count": 1000,
+        "value": 1000,
+        "ms": 830.6000000238419,
+        "snapshotCalls": 0,
+        "resources": 0,
+        "overflow": false,
+        "requests": 2
+      }
+    ]
+  }
+}

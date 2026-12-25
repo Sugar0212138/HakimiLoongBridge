@@ -1,5 +1,7 @@
 import { geminiWorkspaceStart, geminiWorkspaceEnd, bindGeminiWorkspace, updateGeminiOutline } from "./gemini-layout.js";
-import { installProjectRelay, selectedProject, selectedCodexTarget, selectedCodexExecution, type WebDispatchHealth } from "./project-relay.js";
+import { installProjectRelay, chooseRelayProject, selectedProject, selectedCodexTarget, selectedCodexExecution, type WebDispatchHealth } from "./project-relay.js";
+import { mountProjectCenter } from "./project-center.js";
+import { showTaskContext, type ContextDelivery } from "./task-context.js";
 import { consumeWebOnce, webOnce, renderChangeOrder, describeTask } from "./harness.js";
 import { readAgySelection, saveAgySelection } from "./agy-selection.js";
 import { prepareGeminiMessage, finishManualTurn, markManualCopy, reconcileGeminiTurn, hasUnassignedGeminiTurn, geminiMentionButtonHtml, insertGeminiMention, ignoreDuplicateGeminiEnter, webTurnOpen, openGeminiTurn, reviewableGeminiTurn, geminiReplyView, geminiTimeline, appendGeminiTurns, geminiHeaderNotices, visibleGeminiDispatches } from "./gemini-turn.mjs";
@@ -148,6 +150,11 @@ import type {
 } from "./types.js";
 
 interface DesktopBridgeApi {
+  projectCenter?: <T>(payload:Record<string,unknown>)=>Promise<T>;
+  capabilityProfile?: <T>(payload:Record<string,unknown>)=>Promise<T>;
+  productFeedback?: <T>(payload:Record<string,unknown>)=>Promise<T>;
+  extensions?: <T>(payload:Record<string,unknown>)=>Promise<T>;
+  feedbackHistory?: <T>(payload:Record<string,unknown>)=>Promise<T>;
   previewRemoval(target:RemovalTarget):Promise<RemovalPlan>;
   removeConversation(plan:RemovalPlan,selection:RemovalSelection):Promise<{cancelled?:boolean}>;
   startWebMcp?: () => Promise<{reused: boolean}>;
@@ -196,6 +203,7 @@ interface ToolCallEnvelope<T = unknown> {
 const app = new App({ name: "agy-codex-bridge-monitor", version: "0.4.0" }, {});
 
 let desktopBridge: DesktopBridgeApi | null = null;
+let projectCenter:ReturnType<typeof mountProjectCenter>|undefined;
 let isDesktopMode = false;
 let desktopWindowState: DesktopWindowState | null = null;
 let desktopSummary: DesktopSummary | null = null;
@@ -936,6 +944,9 @@ function applyDesktopWindowState(st: DesktopWindowState | null): void {
   desktopWindowState = st;
   document.documentElement.dataset.desktopCollapsed = st.collapsed ? "true" : "false";
   if (st.collapsed) document.querySelector<HTMLDialogElement>("#bridge-help[open]")?.close();
+  if (st.collapsed) document.querySelector<HTMLDialogElement>("#bridge-profile[open]")?.close();
+  if (st.collapsed) document.querySelector<HTMLDialogElement>("#center-devices[open]")?.close();
+  if (st.collapsed) document.querySelector<HTMLDialogElement>("#project-center dialog[open]")?.close();
   const widthBtn = $("btn-desktop-width");
   if (widthBtn) {
     const isWide = (st.expandedBounds?.width ?? 860) >= 680;
@@ -954,7 +965,10 @@ function applyDesktopWindowState(st: DesktopWindowState | null): void {
   }
   studioFrontend?.syncDesktopState();
   syncDesktopPolling();
-  if (restored) void fetchSnapshot(false);
+  if (restored) {
+    void projectCenter?.refresh();
+    if(needsWorkspaceSnapshot()) void fetchSnapshot(false);
+  }
 }
 
 function renderDesktopPill(summary: DesktopSummary | null): void {
@@ -992,6 +1006,15 @@ function renderDesktopPill(summary: DesktopSummary | null): void {
   tokEl.title = `今日 ${fmtTokens(s.todayTokens)} tok · 全部 ${fmtTokens(s.allTokens)} tok`;
 }
 
+// The tray still observes jobs and reminders while Home is visible. A pending
+// queue, active goal or web turn continues to use the original workspace path.
+function needsWorkspaceSnapshot() {
+  return !projectCenter?.visible||getAllQueuedKeys().length>0||
+    getAllGoalKeys().some(k=>getGoal(k)?.status==="active")||
+    geminiWebState.turns.some(t=>["sent","generating","tool_confirmation"].includes(t.status)||
+      t.dispatchKey&&t.receipt?.job_id&&!["succeeded","failed","cancelled","interrupted"].includes(t.receipt.status));
+}
+
 function syncDesktopPolling(): void {
   if (!isDesktopMode) return;
   const snap = currentSnapshot;
@@ -999,13 +1022,14 @@ function syncDesktopPolling(): void {
     snap?.jobs.some(j=>j.status==="running") || snap?.overseerThreads?.some(t=>t.status==="running") ||
     snap?.settings.activeController==="gemini" && geminiWebState.turns.some(t=>t.dispatchKey && (["sent","generating","tool_confirmation"].includes(t.status) ||
       (t.receipt?.job_id && !["succeeded","failed","cancelled","interrupted"].includes(t.receipt.status)))));
-  const delay = snapshotInterval(desktopWindowState,busy);
+  const delay = snapshotInterval(desktopWindowState,projectCenter?.visible&&!needsWorkspaceSnapshot()?!!desktopSummary?.runningJobs:busy);
   syncLiveClock(!!delay && !!(snap?.engine.runningJobs || snap?.counts.overseerRunning));
   if (desktopInterval === delay) return;
   desktopInterval = delay;
   if (pollTimer) window.clearInterval(pollTimer);
   pollTimer = delay ? window.setInterval(() => {
-    if (!snapshotPending) void fetchSnapshot(true,{periodic:true});
+    void projectCenter?.refresh(true);
+    if (!snapshotPending&&needsWorkspaceSnapshot()) void fetchSnapshot(true,{periodic:true});
   }, delay) : null;
 }
 
@@ -2651,7 +2675,8 @@ const saveRelay = installProjectRelay(() => currentSnapshot, callServer, async p
     if (id && frontendMode === "studio") studioFrontend?.openOverseerThread(id);
   }
 }, message => showToast(message, true), displayedGemini, () => desktopBridge?.checkWebDispatch,
-async (project,target,packet,binding)=>{
+deliverProjectContext);
+async function deliverProjectContext(...[project,target,packet,binding]:Parameters<ContextDelivery>) {
   if (selectedProject(currentSnapshot)!==project) throw Error("项目已变化，请重新预览");
   if (target==="gemini") {
     if (!desktopBridge || !binding?.profile || !binding.url || !geminiCanSend() ||
@@ -2667,7 +2692,7 @@ async (project,target,packet,binding)=>{
   await fetchSnapshot(true);
   if (result.thread && frontendMode==="studio") studioFrontend?.openOverseerThread(result.thread);
   if (result.job) showToast("已创建只读任务 "+result.job);
-});
+}
 
 async function switchActiveController(next: ActiveController): Promise<Snapshot | null> {
   try {
@@ -8907,10 +8932,11 @@ function bindEvents(): void {
     if (!desktopBridge) return;
     const next = await desktopBridge.setCollapsed(false);
     applyDesktopWindowState(next);
-    void fetchSnapshot(false);
+    if(needsWorkspaceSnapshot()) void fetchSnapshot(false);
   });
   $("pill-draft-badge")?.addEventListener("click", async () => {
     if (!desktopBridge) return;
+    projectCenter?.hide();
     const next = await desktopBridge.setCollapsed(false);
     applyDesktopWindowState(next);
     switchTab("orders");
@@ -9273,21 +9299,79 @@ async function init(): Promise<void> {
     scope = "all";
     activeSessionId = undefined;
     document.documentElement.dataset.desktop = "true";
+    if(desktopBridge.projectCenter) {
+      projectCenter=mountProjectCenter({
+        call:desktopBridge.projectCenter,
+        newDraft:async text=>{
+          await fetchSnapshot(false);
+          if(!currentSnapshot)throw Error("请先核对主控状态");
+          const gemini=currentSnapshot.settings.activeController==="gemini";
+          if(gemini) {
+            if(!desktopBridge?.geminiWeb||choosingGemini)throw Error("请先核对 Gemini 连接");
+            await chooseGemini("new");
+            const b=geminiWebState.binding;
+            if(failedChoice||!b?.profile||!b.url.startsWith("new:"))throw Error("未能确认 Gemini 新对话，保留原草稿");
+            const existing=readGeminiDraft(b.profile,b.url);
+            if(existing.text||existing.request)throw Error("请先处理原 Gemini 草稿");
+            localStorage.setItem(geminiDraftKey(b.profile,b.url),text);
+          }
+          if(frontendMode==="studio"&&studioFrontend)studioFrontend.openNewWithDraft("overseer",undefined,text,true);
+          else {
+            if(!gemini&&overseerDraftByThread.get("__new__"))throw Error("请先处理工作台已有的新对话草稿");
+            if(!gemini)overseerDraftByThread.set("__new__",text);
+            overseerDraftMode=true;
+            renderedOverseerKey=null;
+            switchTab("overseer");
+            rerenderActiveFrontend();
+          }
+          if(gemini)syncGeminiControls();
+        },
+        workbench:()=>void fetchSnapshot(false),
+        register:()=>showCollaboration([],"",callServer,{
+          pick:async()=>desktopBridge ? (await desktopBridge.pickDirectory()).path : null,
+          registered:()=>{void projectCenter?.refresh();},
+        }),
+        enter:async (p,task)=>{
+          if(task?.order && dirtyOrderId && dirtyOrderId!==task.order) throw Error("请先在工作台处理尚未保存的工单改动");
+          if(!currentSnapshot||scope!=="all"||task?.order||!currentSnapshot.registeredProjects?.includes(p.name)) {
+            scope="all";activeSessionId=undefined;
+            await fetchSnapshot(false);
+          }
+          if(!currentSnapshot) throw Error("工作台尚未就绪，请稍后重试");
+          if(task?.order) {
+            if(!currentSnapshot.workOrders.some(o=>o.id===task.order)) throw Error("工单已变化，请刷新项目中心");
+            if(frontendMode==="studio") studioFrontend?.jumpToOrder(task.order);
+            else jumpToWorkOrder(task.order);
+            return;
+          }
+          await showTaskContext(p.name,currentSnapshot.settings.activeController==="gemini",displayedGemini(),
+            callServer,deliverProjectContext,{registration:p.reg,task:task?.context});
+          chooseRelayProject(p.name);
+        },
+      });
+    }
     const healthTitle = $("health-engine-title");
     if (healthTitle) healthTitle.textContent = "桌面端引擎控制与版本探测（不影响 CLI 会话）";
 
     desktopBridge.onWindowStateChange((st) => applyDesktopWindowState(st));
     desktopBridge.onTurnSettled?.(()=>{
+      void projectCenter?.refresh();
+      if(!needsWorkspaceSnapshot())return;
       if (snapshotPending) pendingTurnUpdate=true;
       else if (desktopInterval) void fetchSnapshot(true);
     });
     desktopBridge.onSummaryChange((summary) => {
       desktopSummary = summary;
       renderDesktopPill(summary);
+      if(projectCenter?.visible)syncDesktopPolling();
     });
     desktopBridge.onNavigateTab((tab) => {
+      projectCenter?.hide();
+      if(frontendMode==="studio"&&tab!=="orders")applyFrontendMode("classic",false);
       switchTab(tab);
-      void fetchSnapshot(false);
+      void fetchSnapshot(false).then(()=>{
+        if(frontendMode==="studio"&&tab==="orders")document.querySelector<HTMLButtonElement>('[data-st-nav="orders"]')?.click();
+      });
     });
 
     try {
@@ -9296,7 +9380,7 @@ async function init(): Promise<void> {
       if (st.collapsed || !st.visible) {
         desktopSummary = await desktopBridge.getDesktopSummary().catch(()=>null);
         renderDesktopPill(desktopSummary);
-      } else await fetchSnapshot(false);
+      } else if(needsWorkspaceSnapshot()) await fetchSnapshot(false);
       syncDesktopPolling();
     } catch (err) {
       showToast(`桌面桥接初始化失败: ${String(err)}`, true);

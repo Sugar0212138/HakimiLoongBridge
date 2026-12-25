@@ -1280,6 +1280,27 @@ test("a title change in Gemini's sidebar updates a linked chat without switching
   assert.equal(h.web.ui.clicks,0);
 });
 
+test("disabled Gemini recovers a clicked turn across restart but never sends another one",async t=>{
+  const h=await setup(t);
+  const {createDesktopPlugins}=await import("../../src/desktop/desktop-plugins.mjs");
+  const plugins=createDesktopPlugins(h.dir,{activity:()=>({"bridge.gemini":h.channel.activeCount()})});
+  t.after(()=>plugins.close());
+  h.afterClick=()=>{h.afterClick=null;h.disconnect();};
+  const id=await h.send();
+  await until(()=>h.turn().status==="review");
+  const view=await plugins.manage({op:"set",id:"bridge.gemini",enabled:false,expected:0,details:true});
+  assert.equal(view.items.find(i=>i.id==="bridge.gemini").localTurns,1);
+  await h.reconnect(true);
+  h.web.node("user-query","same");h.web.node("model-response","original answer").finished=true;
+  await h.tick();await until(()=>h.turn().status==="completed");
+  assert.equal(h.turn().adapterVersion,"1.0.0");
+  assert.equal(h.turn().reply,"original answer");
+  await h.channel.command("send",{selection:h.channel.saved.url,request_id:id,text:"same"});
+  await assert.rejects(h.send("different"),{code:"PLUGIN_OFF"});
+  assert.equal(h.web.ui.clicks,1);
+  assert.equal(h.turn().request_id,id);
+});
+
 test("click then disconnect: reconnect only observes the persisted intent, never clicks twice", async t => {
   const h = await setup(t);
   h.afterClick = () => { h.afterClick = null; h.disconnect(); };

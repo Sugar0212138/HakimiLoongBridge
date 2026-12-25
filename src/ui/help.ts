@@ -1,3 +1,7 @@
+import {openFeedback} from "./product-feedback.js";
+import {openExtensions,type ExtensionList} from "./extensions.js";
+import {openProfile} from "./capability-profile.js";
+
 // The single-file build embeds escaped, static sections. Nothing is mounted
 // or indexed until the user asks for help.
 declare const __BRIDGE_HELP__: string;
@@ -83,6 +87,51 @@ export function openHelp(): void {
   }
 
   dialog.querySelector("button")!.onclick = () => dialog.close();
+  const call=typeof window!=="undefined" && window.codexBridgeDesktop?.productFeedback;
+  const profile=typeof window!=="undefined" && window.codexBridgeDesktop?.capabilityProfile;
+  if(profile) {
+    const button=document.createElement("button");
+    button.type="button";
+    button.className="btn btn-xs btn-ghost";
+    button.textContent="个人能力档案";
+    button.onclick=()=>openProfile(profile);
+    dialog.querySelector(".help-search")!.append(button);
+  }
+  let feedback:HTMLDialogElement|undefined,manager:HTMLDialogElement|undefined;
+  const desktop=typeof window!=="undefined"&&window.codexBridgeDesktop;
+  const extensions=desktop&&desktop.extensions,history=desktop&&desktop.feedbackHistory;
+  const feedbackButton=document.createElement("button");
+  if(call) {
+    const button=feedbackButton;
+    button.type="button";
+    button.className="btn btn-xs btn-ghost";
+    button.textContent="反馈与建议";
+    button.hidden=!!extensions;
+    button.onclick=()=>{feedback=openFeedback(call);};
+    dialog.querySelector("header")!.insertBefore(button,dialog.querySelector("button"));
+  }
+  if(extensions) {
+    let revision=-1;
+    const update=(list:ExtensionList)=>{
+      if(list.revision<revision||!dialog.open)return;
+      revision=list.revision;
+      const item=list.items.find(entry=>entry.id==="bridge.feedback");
+      const available=item&&["active","ready","loading"].includes(item.status);
+      feedbackButton.hidden=!available&&!history;
+      feedbackButton.textContent=available?"反馈与建议":"反馈历史";
+      feedbackButton.onclick=()=>{
+        if(available&&call)feedback=openFeedback(call);
+        else if(history)feedback=openFeedback(history,true);
+      };
+    };
+    const button=document.createElement("button");
+    button.type="button";
+    button.className="btn btn-xs btn-ghost";
+    button.textContent="扩展管理";
+    button.onclick=()=>{manager=openExtensions(extensions,update);};
+    dialog.querySelector("header")!.insertBefore(button,dialog.querySelector("button"));
+    void extensions<ExtensionList>({op:"list"}).then(update).catch(()=>update({revision:0,coreOnly:true,items:[]}));
+  }
   dialog.onkeydown = e => {
     e.stopPropagation();
     if (e.isComposing) return;
@@ -90,7 +139,7 @@ export function openHelp(): void {
     if (e.key === "F1") { e.preventDefault(); input.focus(); }
   };
   input.oninput = search;
-  dialog.onclose = () => dialog.remove();
+  dialog.onclose = () => { manager?.close();feedback?.close();dialog.remove(); };
   document.body.append(dialog);
   dialog.showModal();
   search();

@@ -1,0 +1,101 @@
+/* The workspace remains mounted behind the home page, including unsent drafts. */
+html:not([data-project-center]) [data-project-center-open],
+#project-center[hidden], html[data-desktop-collapsed="true"] #project-center,
+#project-center [hidden], #project-center .pc-error:empty { display:none !important; }
+html[data-project-center] [data-project-center-open] { display:inline-flex; }
+#project-center {
+  position:fixed; inset:0; z-index:1100; background:var(--workspace); color:var(--foreground);
+  display:flex; flex-direction:column; font-size:13px; line-height:1.5; text-align:left;
+}
+#project-center :is(header,footer,.pc-row,.pc-toolbar,.pc-heading,.pc-pages) { display:flex; align-items:center; gap:9px; }
+#project-center header {
+  flex:none; padding:10px 14px; border-bottom:1px solid var(--border);
+  background:var(--background); -webkit-app-region:drag;
+}
+#project-center header strong { font-size:15px; }
+#project-center header span { font-weight:550; border-left:1px solid var(--border-strong); padding-left:10px; }
+#project-center .pc-space { flex:1; }
+#project-center .pc-heading { flex-wrap:wrap; }
+#project-center .pc-muted { overflow-wrap:anywhere; }
+#project-center :is(input,button,select) { font:inherit; color:inherit; -webkit-app-region:no-drag; }
+#project-center :is(input[type=search],button,select) {
+  padding:6px 11px; border-radius:8px; border:1px solid var(--border); background:var(--background);
+  min-width:0; line-height:1.4;
+}
+#project-center button { cursor:pointer; white-space:nowrap; }
+#project-center button:disabled { opacity:.6; }
+#project-center button:hover { background:var(--accent); }
+#project-center button:focus-visible { outline:2px solid var(--ring); outline-offset:1px; }
+#project-center header button:not(.pc-primary) { padding:4px 6px; border:0; min-width:25px; font-size:15px; }
+#project-center button.pc-primary { background:var(--primary); color:var(--primary-foreground); font-weight:550; }
+#project-center button.pc-primary:hover { filter:brightness(1.1); }
+#project-center :is(.pc-results,.pc-toolbar,footer,.pc-error) { width:min(100%,1080px); margin-inline:auto; padding-inline:clamp(12px,3.4vw,36px); }
+#project-center .pc-toolbar { padding-block:18px 14px; flex-wrap:wrap; }
+#project-center .pc-toolbar input { flex:1 1 176px; }
+#project-center .pc-toolbar select { max-width:185px; }
+#project-center .pc-associate {
+  width:min(480px,90vw); padding:18px; overflow-wrap:anywhere; border:1px solid var(--border);
+  border-radius:14px; background:var(--card); color:inherit;
+}
+#project-center .pc-associate select { width:100%; }
+#project-center .pc-associate button { margin-right:8px; }
+#project-center .pc-associate::backdrop { background:rgb(0 0 0 / 25%); }
+#project-center .pc-team { width:min(740px,94vw); max-height:85vh; }
+#project-center .pc-team :is(input,textarea,select) {
+  display:block; width:100%; box-sizing:border-box; color:inherit; background:var(--background);
+  border:1px solid var(--border); padding:8px; border-radius:8px; font:inherit; margin-block:6px;
+}
+#project-center .pc-team .pc-heading select { width:auto; max-width:100%; }
+#project-center .pc-team section { padding-bottom:12px; margin-top:10px; }
+#project-center :is(p,.pc-warn) { overflow-wrap:anywhere; }
+#project-center main { flex:1; min-height:0; overflow:auto; }
+#project-center .pc-results { display:grid; gap:16px; padding-bottom:20px; }
+#project-center .pc-metrics { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+#project-center .pc-metrics button {
+  text-align:left; display:grid; gap:4px; color:var(--muted-foreground); padding:12px 16px; border-radius:12px;
+}
+#project-center .pc-metrics strong { color:var(--foreground); font-size:25px; font-weight:600; font-variant-numeric:tabular-nums; }
+#project-center .pc-metrics .current { border-color:var(--primary); }
+#project-center .pc-metrics .current strong { color:var(--primary); }
+#project-center section {
+  background:var(--card); padding:0 16px; border:1px solid var(--border); border-radius:12px; min-width:0;
+}
+#project-center h2 { margin:0; padding:12px 0; font-size:14px; font-weight:600; flex:1; overflow-wrap:anywhere; }
+#project-center .pc-row { padding:12px 0; border-top:1px solid var(--border); flex-wrap:wrap; }
+#project-center .pc-task>.pc-row { border-top:none; }
+#project-center .pc-info { flex:1 1 160px; min-width:0; overflow-wrap:anywhere; }
+#project-center .pc-info strong { font-weight:550; }
+#project-center small { display:block; font-size:12px; margin-top:3px; }
+#project-center .pc-results section>small { user-select:text; overflow-wrap:anywhere; padding-bottom:9px; }
+#project-center :is(small,footer,.pc-muted,p) { color:var(--muted-foreground); }
+#project-center .pc-warn { color:#99500a; }
+html[data-theme="dark"] #project-center .pc-warn { color:#ffba72; }
+#project-center .pc-live { color:var(--primary); }
+#project-center .pc-done { color:#008453; }
+html[data-theme="dark"] #project-center .pc-done { color:#65daab; }
+#project-center .pc-pages { justify-content:center; padding:10px; }
+#project-center details { border-top:1px solid var(--border); }
+#project-center summary { cursor:pointer; padding:9px 0; color:var(--primary); }
+#project-center pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; overflow:auto; user-select:text; }
+#project-center .pc-error { color:var(--destructive); padding-bottom:10px; overflow-wrap:anywhere; }
+#project-center footer { justify-content:space-between; flex-wrap:wrap; font-size:12px; padding-block:10px; }
+#project-center label { cursor:pointer; display:flex; align-items:center; gap:5px; }
+@media (max-width:610px) {
+  #project-center .pc-toolbar { gap:6px; padding-block:10px; }
+  #project-center .pc-toolbar input { flex-basis:100%; }
+  #project-center .pc-metrics { gap:6px; }
+  #project-center .pc-metrics button { text-align:center; font-size:12px; padding:9px 0; }
+  #project-center .pc-metrics strong { font-size:20px; }
+  #project-center header { gap:4px; padding:7px 9px; }
+  #project-center section { padding:0 10px; }
+  #project-center .pc-info { flex-basis:100%; }
+  #project-center .pc-row button { margin-left:auto; }
+}
+@media (max-width:385px) {
+  #project-center header strong { display:none; }
+  #project-center header span { padding-left:0; border:none; }
+  #project-center .pc-toolbar input { flex-basis:100%; }
+}
+#center-devices .delwo-body { overflow-wrap:anywhere; }
+#center-devices section { padding:10px 0; border-block-start:1px solid var(--border); }
+#center-devices select { max-width:100%; }

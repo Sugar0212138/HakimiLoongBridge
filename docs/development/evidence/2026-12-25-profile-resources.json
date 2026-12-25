@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "platform": "Windows",
+  "node": "24.14.1",
+  "data": "synthetic",
+  "benchmark": "node scripts/benchmark-capability-profile.mjs",
+  "observations": {
+    "before": [
+      {
+        "count": 0,
+        "diskBytes": 90112,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 3.653899999999993,
+          "p50": 0.2588999999999828,
+          "p95": 0.3254999999999768,
+          "bytesPerPage": 411,
+          "peakRss": 81182720,
+          "idleRss": 81006592,
+          "baselineRss": 79245312
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 0,
+          "coldMs": 44.918499999999995,
+          "p50": 3.134800000000041,
+          "p95": 3.9225000000000136,
+          "bytesPerPage": 2,
+          "peakRss": 91447296,
+          "idleRss": 90152960,
+          "baselineRss": 79482880
+        },
+        "peakDelta": 10264576,
+        "idleDelta": 9146368
+      },
+      {
+        "count": 1000,
+        "diskBytes": 1327104,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 2.7050000000000125,
+          "p50": 0.2582999999999913,
+          "p95": 0.47150000000002024,
+          "bytesPerPage": 411,
+          "peakRss": 81477632,
+          "idleRss": 81293312,
+          "baselineRss": 79396864
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 20,
+          "coldMs": 41.017199999999974,
+          "p50": 3.4225999999999885,
+          "p95": 4.432999999999993,
+          "bytesPerPage": 8158,
+          "peakRss": 90882048,
+          "idleRss": 89763840,
+          "baselineRss": 79552512
+        },
+        "peakDelta": 9404416,
+        "idleDelta": 8470528
+      },
+      {
+        "count": 10000,
+        "diskBytes": 12488704,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 3.690799999999996,
+          "p50": 0.24989999999999668,
+          "p95": 0.3973000000000013,
+          "bytesPerPage": 411,
+          "peakRss": 81002496,
+          "idleRss": 81424384,
+          "baselineRss": 79405056
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 20,
+          "coldMs": 42.004399999999976,
+          "p50": 3.4657999999999447,
+          "p95": 4.499199999999973,
+          "bytesPerPage": 8180,
+          "peakRss": 91398144,
+          "idleRss": 90603520,
+          "baselineRss": 79482880
+        },
+        "peakDelta": 10395648,
+        "idleDelta": 9179136
+      }
+    ],
+    "after": [
+      {
+        "count": 0,
+        "diskBytes": 90112,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 3.4881999999999778,
+          "p50": 0.2693000000000154,
+          "p95": 0.4036999999999864,
+          "bytesPerPage": 411,
+          "peakRss": 81362944,
+          "idleRss": 81317888,
+          "baselineRss": 79372288
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 0,
+          "coldMs": 21.62809999999996,
+          "p50": 3.2332999999999856,
+          "p95": 4.960100000000011,
+          "bytesPerPage": 2,
+          "peakRss": 88907776,
+          "idleRss": 88305664,
+          "baselineRss": 79069184
+        },
+        "peakDelta": 7544832,
+        "idleDelta": 6987776
+      },
+      {
+        "count": 1000,
+        "diskBytes": 1323008,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 4.00569999999999,
+          "p50": 0.3177000000000021,
+          "p95": 0.4521000000000299,
+          "bytesPerPage": 411,
+          "peakRss": 81846272,
+          "idleRss": 81707008,
+          "baselineRss": 79704064
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 20,
+          "coldMs": 76.2475,
+          "p50": 3.8636999999999944,
+          "p95": 5.345100000000002,
+          "bytesPerPage": 8156,
+          "peakRss": 89096192,
+          "idleRss": 88547328,
+          "baselineRss": 79278080
+        },
+        "peakDelta": 7249920,
+        "idleDelta": 6840320
+      },
+      {
+        "count": 10000,
+        "diskBytes": 12484608,
+        "off": {
+          "mode": "registry",
+          "rows": 1,
+          "coldMs": 3.846599999999995,
+          "p50": 0.3299000000000092,
+          "p95": 0.4820999999999742,
+          "bytesPerPage": 411,
+          "peakRss": 81235968,
+          "idleRss": 81489920,
+          "baselineRss": 79048704
+        },
+        "on": {
+          "mode": "profile",
+          "rows": 20,
+          "coldMs": 19.315499999999986,
+          "p50": 3.9939000000000533,
+          "p95": 6.25630000000001,
+          "bytesPerPage": 8178,
+          "peakRss": 89800704,
+          "idleRss": 88735744,
+          "baselineRss": 78974976
+        },
+        "peakDelta": 8564736,
+        "idleDelta": 7245824
+      }
+    ]
+  },
+  "browser": {
+    "source": "tests/contract/capability-profile.test.mjs",
+    "forcedTestGC": true,
+    "samples": [
+      {
+        "mode": "classic",
+        "i": 10,
+        "nodes": 3193,
+        "jsEventListeners": 178,
+        "usedSize": 4451052
+      },
+      {
+        "mode": "classic",
+        "i": 20,
+        "nodes": 3056,
+        "jsEventListeners": 178,
+        "usedSize": 4451004
+      },
+      {
+        "mode": "classic",
+        "i": 30,
+        "nodes": 3056,
+        "jsEventListeners": 178,
+        "usedSize": 4483480
+      },
+      {
+        "mode": "classic",
+        "i": 40,
+        "nodes": 3193,
+        "jsEventListeners": 178,
+        "usedSize": 4489268
+      },
+      {
+        "mode": "classic",
+        "i": 50,
+        "nodes": 3056,
+        "jsEventListeners": 178,
+        "usedSize": 4489124
+      },
+      {
+        "mode": "studio",
+        "i": 10,
+        "nodes": 1999,
+        "jsEventListeners": 147,
+        "usedSize": 4290232
+      },
+      {
+        "mode": "studio",
+        "i": 20,
+        "nodes": 1999,
+        "jsEventListeners": 147,
+        "usedSize": 4290148
+      },
+      {
+        "mode": "studio",
+        "i": 30,
+        "nodes": 1999,
+        "jsEventListeners": 147,
+        "usedSize": 4290500
+      },
+      {
+        "mode": "studio",
+        "i": 40,
+        "nodes": 1999,
+        "jsEventListeners": 147,
+        "usedSize": 4316536
+      },
+      {
+        "mode": "studio",
+        "i": 50,
+        "nodes": 1999,
+        "jsEventListeners": 147,
+        "usedSize": 4316536
+      }
+    ]
+  }
+}

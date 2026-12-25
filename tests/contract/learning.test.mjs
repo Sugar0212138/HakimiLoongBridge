@@ -1,0 +1,111 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {mkdtemp,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import {build} from "esbuild";
+import {openBrowser,canInspect} from "../fixtures/board-browser.mjs";
+import {sampleProject} from "../../scripts/benchmark-context.mjs";
+import {contextAction} from "../../src/backend/task-context.mjs";
+import {createAppService} from "../../src/backend/app-service.mjs";
+import {createFeedbackBox} from "../../src/desktop/product-feedback.mjs";
+
+for(const mode of ["classic","studio"]) test(mode+" keeps desktop writing acceptance and product feedback independent",
+  {skip:!canInspect && "requires isolated browser",timeout:60000},async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),"bridge-learning-ui-"));
+  const {service}=await sampleProject(dir);
+  t.after(async()=>{await service.dispose();await rm(dir,{recursive:true,force:true,maxRetries:4});});
+  const act=a=>contextAction(service,"pilot",a);
+  const {registration}=await act({op:"list"});
+  const writing=action=>act({op:"writing",registration,action});
+  const list=()=>writing({kind:"list"});
+  const {version}=await writing({kind:"learn",expected:"initial",enabled:true});
+  let task;
+  for(let i=1;i<=3;i++) {
+    task=await act({op:"save",registration,expected:0,fields:{goal:"private-goal-"+i,constraints:"仅本机",
+      decisions:"",next:"核对",purpose:"writing",targets:["agy"],notes:[],jobs:[]}});
+    if(i<3) await writing({kind:"complete",expected:version,task:task.id,revision:task.revision,adopted:["terms"]});
+  }
+  const call=createFeedbackBox(dir);
+  const app=createAppService({store:service.store,jobService:service,desktop:true,engine:{},overseer:{}});
+  const bundle=await build({entryPoints:["src/ui/mock-snapshot.ts"],bundle:true,format:"iife",globalName:"data",write:false});
+  const scope=vm.createContext({});
+  vm.runInContext(bundle.outputFiles[0].text,scope);
+  const snapshot=scope.data.MOCK_SNAPSHOT;
+  snapshot.settings.activeController="agy";
+  snapshot.registeredProjects=["pilot"];
+  snapshot.overseerThreads=[];
+  const actions=[];
+  const {evaluate,wait}=await openBrowser(t,{mode,width:mode==="studio"?1080:480,height:820,snapshot,invoke:(name,args)=>{
+    if(name==="fixture_feedback") {actions.push(args.op);return call(args);}
+    return app.invokeAppTool(name,args);
+  }});
+  await evaluate(`
+    window.codexBridgeDesktop.productFeedback=args=>window.codexBridgeDesktop.invokeTool("fixture_feedback",args);
+    window.codexBridgeDesktop.checkWebDispatch=async()=>({});
+    localStorage.setItem("bridge.relay.project","pilot");
+    window.h=()=>document.getElementById("bridge-harness");
+    window.f=()=>document.getElementById("bridge-feedback");
+    window.btn=s=>[...(f()||h()||document).querySelectorAll("button")].find(b=>b.textContent===s);
+    window.panel=s=>[...h().querySelectorAll("summary")].find(b=>b.textContent.includes(s)).parentElement;
+    document.body.append(document.createElement("bridge-project-relay"));
+  `);
+  await wait('btn("任务上下文")');
+  await evaluate('btn("任务上下文").click()');
+  await wait('h()?.querySelector("select")');
+  await evaluate('setValue(h().querySelector("select"),'+JSON.stringify(task.id)+')');
+  await wait('h()?.textContent.includes("个人记忆")');
+  await evaluate('panel("个人记忆").open=true');
+  await wait('btn("确认本次写作完成")');
+  await evaluate(`
+    panel("验收本次写作任务").open=true;
+    [...panel("验收本次写作任务").querySelectorAll("label")].find(e=>e.textContent.includes("保留术语")).querySelector("input").click();
+    btn("确认本次写作完成").click();
+  `);
+  await wait('btn("查看并保存")');
+  assert.equal(await evaluate('h().querySelectorAll(".harness-suggestion").length'),1);
+  assert.deepEqual((await list()).entries,{});
+  await evaluate('btn("查看并保存").click();setValue(h().querySelector(".harness-suggestion textarea"),"personal-writing-only");btn("保存这条偏好").click()');
+  await wait('h().textContent.includes("已保存，请重新预览")');
+  const before=await list();
+  assert.deepEqual(before.entries.terms.targets,[]);
+  assert.equal(before.entries.terms.text,"personal-writing-only");
+  await evaluate('h().close()');
+  await wait("!h()");
+  await evaluate('document.querySelector("'+(mode==="studio"?"#st-help":"#btn-help")+'").click()');
+  await wait('btn("反馈与建议")');
+  assert.deepEqual(actions,[]);
+  await evaluate('btn("反馈与建议").click()');
+  await wait('f()?.textContent.includes("还没有本机反馈")');
+  assert.deepEqual(actions,["list"]);
+  await evaluate('setValue(f().querySelector("textarea"),"反馈专用 demo@example.org <b>X</b>");btn("预览脱敏内容").click()');
+  await wait('btn("确认保存到本机")');
+  assert.doesNotMatch(await evaluate('f().querySelector("pre").textContent'),/example|private-goal|personal-writing-only|environment/);
+  assert.equal(await evaluate('!!f().querySelector("pre b")'),false);
+  await evaluate('setValue(f().querySelector("textarea"),"仅用作产品反馈")');
+  assert.equal(await evaluate('!!btn("确认保存到本机")'),false);
+  await evaluate('btn("预览脱敏内容").click()');
+  await wait('btn("确认保存到本机")');
+  await evaluate('btn("确认保存到本机").click()');
+  await wait('btn("导出 JSON") && btn("打开 GitHub 草稿")');
+  assert.equal(await evaluate("f().scrollWidth<=f().clientWidth"),true);
+  assert.deepEqual(actions,["list","preview","preview","save","list","get"]);
+  assert.deepEqual(await list(),before);
+  const packet=await act({op:"preview",registration,target:"agy",task:task.id,prompt:"test"});
+  assert.doesNotMatch(packet.prompt,/仅用作产品反馈|personal-writing-only/);
+  const [saved]=await call({op:"list"});
+  assert.equal((await call({op:"get",id:saved.id})).description,"仅用作产品反馈");
+  await evaluate('f().close()');
+  await wait('!f()');
+  await evaluate('btn("反馈与建议").click()');
+  await wait('f()?.querySelector("[aria-label=已保存反馈]")?.options.length===2');
+  assert.equal(await evaluate('f().querySelector("textarea").value'),"");
+  await evaluate('setValue(f().querySelector("[aria-label=已保存反馈]"),'+JSON.stringify(saved.id)+')');
+  await wait('btn("导出 JSON")');
+  assert.match(await evaluate('f().querySelector("pre").textContent'),/仅用作产品反馈/);
+  assert.deepEqual(actions.slice(6),["list","get"]);
+  await evaluate('f().close()');
+  await wait('!f()');
+  assert.deepEqual(await evaluate("window.testErrors"),[]);
+});

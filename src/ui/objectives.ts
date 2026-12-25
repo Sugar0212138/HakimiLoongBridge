@@ -80,6 +80,8 @@ export function objectivesPanel(project:string,projects:string[],registration:st
     const alias=entry("显示别名",60);
     const input=select("版本依据",{files:"已授权资料清单",git:"干净 Git 提交"});
     const location=select("执行位置",{local:"本机",server:"服务器"});
+    const position=entry("项目中心位置编号（留空使用默认节点）",36);
+    position.hidden=true;location.onchange=()=>{position.hidden=location.value!=="server";};
     const paths=editor("相对路径，每行一项。只核对 Git 提交可留空",3);
     const output=element("div"),slot=element("div");
     let ref:(()=>unknown)|undefined;
@@ -92,11 +94,12 @@ export function objectivesPanel(project:string,projects:string[],registration:st
         for(const card of board.cards) list.push({binding:c.binding,card:card.id,name:c.goal+" · "+card.title});
       }
       const pick=select("关联任务",{"":"不关联",...Object.fromEntries(list.map((c,i)=>[i,c.name]))});
-      ref=()=>{const item=list[Number(pick.value)];return pick.value && item?{binding:item.binding,card:item.card}:undefined;};
+      ref=()=>{const item=list[Number(pick.value)];return pick.value && item?{binding:item.binding,card:item.card,
+        position:location.value==="server"?position.value.trim()||undefined:undefined}:undefined;};
       slot.replaceChildren(pick);output.replaceChildren();
     });
     picker.onchange=()=>{ref=undefined;slot.replaceChildren();};
-    const form=pane("仅本机绑定，不上传目录",row(picker,alias),row(input,location),paths,loadBoard,slot,output);
+    const form=pane("仅本机绑定，不上传目录",row(picker,alias),row(input,location),position,paths,loadBoard,slot,output);
     form.addEventListener("input",()=>output.replaceChildren());
     form.append(action("预览来源",async()=>{
       const spec={project:picker.value,alias:alias.value,input:input.value,paths:lines(paths.value),location:location.value,board:ref?.()};

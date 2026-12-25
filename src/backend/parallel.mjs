@@ -140,6 +140,8 @@ export function createParallel(service,engine,options={}) {
         throw Error("独立检查预算不足，请先核对本机预算");
       if(req.op==="preview") return {...config.meta,budget,slots:Math.min(config.limits.parallel,config.limits.cpu)};
       if(req.confirm!==config.meta.confirm) throw Error("文件、授权或任务预览已变化，请重新确认");
+      const {adapter}=await import("./adapter-access.mjs");
+      await adapter(service.dir,"codex",{mode:"exec"});
       const execute=await codexDriver(engine,options);
       if(closing) throw Error("桌面即将关闭");
       const duplicate=live.get(key);

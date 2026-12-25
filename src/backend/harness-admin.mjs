@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { digest, keySchema, configureHarness, readPolicy, projectScope } from "./harness-profile.mjs";
+import { digest, keySchema, configureHarness } from "./harness-profile.mjs";
+import {localContext} from "./workspace-access.mjs";
 import { budgetView, readLedger, resetBudget, planView, updateStep, settleOperation } from "./harness-budget.mjs";
 import { saveMemory, deleteMemory, compareExperiments, searchMemory, MemoryInputSchema } from "./project-memory.mjs";
 import { evidenceView, reconcileVerification, reconcilePlanDecision,reviewFailure } from "./harness-evidence.mjs";
@@ -51,11 +52,7 @@ export const AdminActionSchema=z.discriminatedUnion("op",[
   z.object({op:z.literal("stop"),job:keySchema,startedAt:z.string()}),
   z.object({op:z.literal("guidance"),query:z.string().max(400)}),
 ]);
-export async function localContext(service,id,owner) {
-  const {project,cwd:root}=await service.projects.resolve(id);
-  const policy=await readPolicy(service.dir,project);
-  return {service,project,root,policy,...await projectScope(service,project,policy),principal:{id:owner || "local"},local:true};
-}
+export {localContext};
 
 // Only explicit local inspection/reset reconciles accounting. A snapshot or
 // tool poll must not scan evidence, replay work or consume another allowance.

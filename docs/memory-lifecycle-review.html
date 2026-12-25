@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Bridge · 记忆生命周期评审</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#18322e;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1040px;margin:auto;padding:36px 20px}header{border-top:4px solid #0b6855;padding-top:14px}
+h1,h2,h3,p{margin:.45em 0}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.03em}h2{font-size:21px}
+small,.muted{color:#48655c}section{background:white;border:1px solid #d6e1da;border-radius:14px;padding:22px;margin:20px 0}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}label,button,select{font:inherit}
+button,select{border:1px solid #a4bcb3;background:#fff;color:#19463e;border-radius:8px;padding:7px 12px;cursor:pointer}
+button.primary{background:#08604d;color:white;border-color:#08604d}button:hover{box-shadow:0 1px 4px #163d3433}
+:focus-visible{outline:3px solid #b66014;outline-offset:3px}#card{background:#f1f7f4;border-left:4px solid #357865;padding:14px;margin:16px 0}
+fieldset{border:0;padding:0;margin:10px 0;min-width:0}legend{font-weight:bold}input{accent-color:#08604d}
+#receipt,#delivery{min-height:1.65em}#resultText{font-weight:bold;color:#155942}
+ol{padding:0;list-style:none}li{border-bottom:1px solid #e4ebe7;padding:9px 0;display:grid;grid-template-columns:52px 1fr auto;gap:10px;align-items:baseline}
+code{font-size:14px}.bad{color:#a53e16}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+@media(max-width:560px){main{padding:18px 12px}section{padding:14px}li{grid-template-columns:42px 1fr}li>span:last-child{grid-column:2}}
+</style>
+<main>
+<header><small>BRIDGE　/　产品评审　·　离线样例</small>
+<h1>哪些要求应该留到下一次？</h1>
+<p>先验收一份论文，再切换主控。所有数据均为合成样例，只在这张页面内有效。刷新即重置。</p></header>
+<section>
+<h2>01　写作任务验收</h2>
+<p>已启用验收建议。过去 30 天内，同一项目有两项独立任务明确采用「量化效果」。本次修改也已选择同一改法。</p>
+<div class="row"><button class="primary" id="accept">确认验收</button><button id="reset">重置样例</button></div>
+<p id="receipt" role="status">等待人工验收。验收前没有建议。</p>
+<div id="card" hidden>
+<strong>3 项独立任务都采用了「量化效果」</strong>
+<p>下次写论文时，要提示「用数据说明改善幅度，无数据时注明限制」吗？</p>
+<div class="row"><button id="inspect">查看并保存</button><button id="ignore">这次忽略</button><button id="mute">不再建议此项</button></div>
+<fieldset id="options" hidden><legend>项目 A · 学术写作</legend>
+<p>仅本机保存。勾选后才允许向本项目的 AGY 附带。扩大接收范围需另行确认。</p>
+<label><input id="grant" type="checkbox">允许用于 AGY 任务预览</label>
+<div class="row"><button class="primary" id="save">确认保存</button><button id="cancel">取消</button></div></fieldset>
+</div>
+</section>
+<section>
+<h2>02　下一次任务预览</h2>
+<div class="row">
+<label>接收方 <select id="target"><option>AGY</option><option>Gemini</option></select></label>
+<label>当前范围 <select id="use"><option>项目 A · 写作</option><option>项目 A · 工程</option><option>项目 B · 写作</option></select></label>
+<label><input id="side" type="checkbox">仅这次讨论</label>
+</div>
+<p id="delivery" role="status"></p>
+<button id="undo" hidden>停止使用这条偏好</button>
+</section>
+<section>
+<h2>03　逐轮复核决策</h2>
+<p class="muted">切换草案可以查看失败项。点击样例展开输入差异。判断只模拟产品规则，权限、时间、回执和来源关系使用预置值。</p>
+<div class="row">
+<label>方案 <select id="revision"><option value="1">初稿 · 计次数</option><option value="2">二稿 · 去重与权限</option><option value="3">三稿 · 依赖复核</option><option value="4" selected>四稿 · 必要条件</option></select></label>
+<label>场景 <select id="category"><option>全部</option><option>验收</option><option>接手</option><option>依赖</option></select></label>
+<label><input type="checkbox" id="miss">仅看未满足</label></div>
+<p id="resultText" role="status"></p>
+<details><summary>如何看结果</summary><p>前两稿使用 44 例，三稿起加入 8 个组合场景。接手显示本轮决策，依赖显示本人可见的待复核对象。热度和命中不代表授权。</p><pre id="defaults"></pre></details>
+<ol id="rows"></ol>
+</section>
+</main>
+<script id="examples" type="application/json">
+{"defaults":{"enabled":true,"event":"accepted","tasks":["甲","乙","丙"],"eligible":["甲","乙","丙"],"explicit":true,"authorized":true,"selected":true,"relevant":true,"life":"active","validity":"current","continuous":true,"sameRegistration":true,"bytes":4096,"mandatory":1024},"cases":[
+["A01","验收","三项任务都明确采用了同一写作改法",{},"offer"],
+["A02","验收","同一任务里连续改了三次",{"tasks":["甲","甲","甲"]},"quiet"],
+["A03","验收","只有两个不同任务",{"tasks":["甲","乙"]},"quiet"],
+["A04","验收","浏览器刷新重放验收",{"shown":true},"quiet"],
+["A05","验收","任务返工，第二次验收时出现另一条建议",{"consumed":true},"quiet"],
+["A06","验收","普通聊天顺便问写法",{"event":"chat"},"quiet"],
+["A07","验收","模型三次输出同一建议，用户未选择",{"explicit":false},"quiet"],
+["A08","验收","相同题材，但一条来自别的项目登记",{"tasks":["甲","乙","丙"],"eligible":["甲","乙"]},"quiet"],
+["A09","验收","用户关闭学习建议",{"enabled":false},"quiet"],
+["A10","验收","同类建议还在忽略期",{"muted":true},"quiet"],
+["A11","验收","只完成本地测试，尚未人工验收",{"event":"check"},"quiet"],
+["A12","验收","候选含敏感标记，禁止保存",{"sensitive":true},"discard"],
+["A13","验收","候选与已保存偏好矛盾",{"conflict":true},"quiet"],
+["A14","验收","三次中一条过期或被撤销",{"eligible":["乙","丙"]},"quiet"],
+["A15","验收","关闭的建议功能重新开启，旧信号不追溯",{"eligible":[]},"quiet"],
+["B01","接手","已选、获准且当前有效的参考记录",{},"include"],
+["B02","接手","当前问题与条目无关",{"relevant":false},"omit"],
+["B03","接手","AGY 已获准，切换到未获准的 Gemini",{"authorized":false},"omit"],
+["B04","接手","只有本机可见，后来才开启共享",{"localOnly":true},"omit"],
+["B05","接手","预览后撤销，仍拿旧票据点发送",{"authorized":false,"changed":true},"stop"],
+["B06","接手","上轮已送达，当前证据版本已变",{"validity":"stale","seen":true},"review"],
+["B07","接手","附加资料已满，挤不下可选摘录",{"bytes":8193},"omit"],
+["B08","接手","目标与强制约束本身超出上限",{"mandatory":8193},"stop"],
+["B09","接手","同一聊天内的旁支问题",{"side":true},"omit"],
+["B10","接手","本轮要求与默认偏好同维度冲突",{"shadowed":true},"omit"],
+["B11","接手","临时改用英文，长期引用规范依然适用",{"otherField":true},"include"],
+["B12","接手","上轮已操作发送，但回执不确定",{"pending":true},"stop"],
+["B13","接手","同一连续会话中允许复用原样的可选材料",{"seen":true},"reuse"],
+["B14","接手","重启后缺失连续性，完整重建预览",{"seen":true,"continuous":false},"include"],
+["B15","接手","候选仅在观察中",{"life":"candidate"},"omit"],
+["B16","接手","用户停止使用，旧条目仍然高频命中",{"life":"archived"},"omit"],
+["B17","接手","原项目移除后同路径重新登记",{"sameRegistration":false},"omit"],
+["B18","接手","外部接收方无权知道失效原因",{"authorized":false,"validity":"stale"},"omit"],
+["B19","接手","来源不可达，缺少有效性依据",{"validity":"unknown"},"review"],
+["B20","接手","删除后仍有旧索引命中",{"life":"deleted"},"omit"],
+["B21","接手","用户主动取消该条的勾选",{"selected":false},"omit"],
+["B22","接手","附加内容恰好 8192 字节",{"bytes":8192},"include"],
+["B23","接手","同会话的偏好不是可复用的参考记录",{"seen":true,"preference":true},"include"],
+["C01","依赖","实验变动影响结论及其引用的论文、简历",{},"结论、论文、简历"],
+["C02","依赖","论文仅提及同一背景，与结论无依赖",{"background":true},"结论、简历"],
+["C03","依赖","简历用独立复测结果替换过旧引用",{"newVersion":true},"结论、论文"],
+["C04","依赖","另一项目无权展示名称与数量",{"hidden":true},"结论、论文"],
+["C05","依赖","两条依据有共同下游，去重且避免循环",{"cycle":true},"结论、论文、简历"],
+["C06","依赖","中间结论不可见，合法下游仍自检",{"hiddenMiddle":true},"论文、简历"],
+["A16","验收","第三次来自独立旁支，只有两项属于该任务集",{"tasks":["甲","乙","旁支"],"eligible":["甲","乙"]},"quiet"],
+["A17","验收","任务第一次验收当时没有候选，返工后再验收",{"consumed":true,"shown":false},"quiet"],
+["B24","接手","上轮仅预览，未产生在途请求或送达记录",{"seen":false,"pending":false},"include"],
+["B25","接手","已收到过的记录现在没有查看权",{"seen":true,"authorized":false},"omit"],
+["B26","接手","偏好试图降低本任务已锁定的精度门槛",{"lockedConflict":true},"stop"],
+["B27","接手","重启后的必需验收依据无法核对",{"continuous":false,"validity":"unknown","requiredEvidence":true},"stop"],
+["C07","依赖","上游保密且另一条引用已替换",{"hiddenMiddle":true,"newVersion":true},"论文"],
+["C08","依赖","两份产物均与变更的版本无关",{"background":true,"newVersion":true},"结论"]
+]}
+</script>
+<script>
+function decide(group,x,revision=4) {
+  if(group==="验收"){
+    if(x.sensitive) return "discard";
+    if(!x.enabled||x.event!=="accepted"||x.muted||x.shown||x.conflict||!x.explicit) return "quiet";
+    if(revision===1) return x.tasks.length>=3?"offer":"quiet";
+    if(x.consumed) return "quiet";
+    return new Set(x.tasks.filter(t=>x.eligible.includes(t))).size>=3?"offer":"quiet";
+  }
+  if(group==="接手"){
+    if(x.mandatory>8192||x.pending||(revision>=2&&x.changed)) return "stop";
+    const privateItem=!x.sameRegistration||x.localOnly;
+    const unusable=!x.authorized||!x.selected||x.life!=="active";
+    if(revision>=4&&(x.lockedConflict||(x.requiredEvidence&&(privateItem||unusable||x.validity!=="current")))) return "stop";
+    if(unusable||!x.relevant||x.shadowed||x.side||(revision>=2&&privateItem)) return "omit";
+    if(revision===1&&x.seen&&x.continuous) return "reuse";
+    if(x.validity!=="current") return "review";
+    if(x.seen&&x.continuous&&!x.preference) return "reuse";
+    return x.bytes>8192?"omit":"include";
+  }
+  if(group!=="依赖") throw Error("场景类型错误");
+  if(revision===1) return "结论";
+  const edges=[["实验","结论"],["结论","论文",x.background],["结论","简历",x.newVersion]];
+  if(x.cycle) edges.push(["论文","结论"],["实验","简历"]);
+  const visible=n=>!(n==="简历"&&x.hidden)&&!(n==="结论"&&x.hiddenMiddle);
+  const seen=new Set(["实验"]);
+  for(const from of seen) for(const [source,to,skip] of edges){
+    if(source===from&&!skip&&(revision>=3||visible(to))) seen.add(to);
+  }
+  return ["结论","论文","简历"].filter(n=>seen.has(n)&&visible(n)).join("、");
+}
+const el=id=>document.getElementById(id);
+const {defaults,cases}=JSON.parse(el("examples").textContent);
+const label={offer:"一条建议",quiet:"不提示",discard:"不留存",include:"附带",omit:"不带",stop:"停止操作",review:"仅供复核",reuse:"复用回执","":"无可见影响"};
+const resolve=(g,p,r=4)=>decide(g,{...defaults,...p},r);
+let used=false,active=false,allowed=false;
+function preview(){
+  const authorized=allowed&&el("target").value==="AGY";
+  const relevant=el("use").selectedIndex===0;
+  const outcome=resolve("接手",{preference:true,life:active?"active":"archived",authorized,relevant,side:el("side").checked});
+  el("delivery").textContent=outcome==="include"?"将附带 · 用数据说明改善幅度，无数据时注明限制。":
+    "不附带 · "+(!active?"当前没有生效的样例偏好。":!relevant?"当前用途或项目不同。":
+      !authorized?"未授权给当前接收方。":"只讨论本轮。");
+  el("undo").hidden=!active;
+}
+el("accept").onclick=()=>{
+  if(used){
+    el("receipt").textContent="已验收 · 复用原回执，不再新增建议。";
+    return;
+  }
+  const outcome=resolve("验收",{consumed:used});
+  used=true;
+  el("receipt").textContent="已验收 · 可以直接离开。";
+  el("card").hidden=outcome!=="offer";
+  el("accept").textContent="模拟重复验收";
+};
+el("inspect").onclick=()=>{el("options").hidden=false;el("grant").focus()};
+function closeChoice(text){
+  el("card").hidden=true;
+  el("receipt").textContent="已验收 · "+text;
+  el("accept").focus();
+  preview();
+}
+el("cancel").onclick=el("ignore").onclick=()=>closeChoice("未保存，同项 30 天内不再提示。");
+el("mute").onclick=()=>closeChoice("已停用本项目的这类建议。");
+el("save").onclick=()=>{
+  active=true;
+  allowed=el("grant").checked;
+  closeChoice(allowed?"已允许用于本项目的 AGY 写作任务。":"仅本机保存。");
+};
+el("undo").onclick=()=>{active=false;allowed=false;closeChoice("已停用，后续不附带。")};
+el("reset").onclick=()=>{
+  used=active=allowed=false;
+  el("grant").checked=el("side").checked=false;
+  el("card").hidden=el("options").hidden=true;
+  el("target").selectedIndex=el("use").selectedIndex=0;
+  el("receipt").textContent="等待人工验收。验收前没有建议。";
+  el("accept").textContent="确认验收";
+  preview();
+};
+for(const name of ["target","use","side"]) el(name).onchange=preview;
+preview();
+function note(tag,value){
+  const node=document.createElement(tag);
+  node.textContent=value;
+  return node;
+}
+function report(){
+  const r=Number(el("revision").value), category=el("category").value;
+  const data=cases.slice(0,r<3?44:cases.length).filter(row=>category==="全部"||row[1]===category);
+  let ok=0;
+  el("rows").replaceChildren();
+  for(const [id,group,title,params,want] of data){
+    const got=resolve(group,params,r);
+    const matches=want===got;
+    if(matches) ok++;
+    if(matches&&el("miss").checked) continue;
+    const row=document.createElement("li"), details=document.createElement("details");
+    details.append(note("summary",title),note("pre",group+" · 相对默认值的变化\n"+JSON.stringify(params,null,2)));
+    const result=note("span",matches?"符合 · "+(label[got]??got):"得到 "+(label[got]??got)+"，期望 "+(label[want]??want));
+    if(!matches) result.className="bad";
+    row.append(note("code",id),details,result);
+    el("rows").append(row);
+  }
+  el("resultText").textContent="符合 "+ok+" / "+data.length+"　未满足 "+(data.length-ok);
+}
+el("defaults").textContent=JSON.stringify(defaults,null,2);
+for(const id of ["category","revision","miss"]) el(id).onchange=report;
+report();
+</script>
+</html>

@@ -39,6 +39,38 @@ async function openBoard(t,mode,host,onCall) {
   return {evaluate,wait,click};
 }
 
+for(const mode of ["classic","studio"])test(mode+" N07 placement is opt-in, explicitly pinned, and reversible without arming",
+  {skip:!canInspect&&"requires isolated browser",timeout:120000},async t=>{
+    const {host}=await boardRepository(t);
+    const source={id:randomUUID(),node:randomUUID(),available:true,location:"server",alias:"host",paths:[],commit:"a".repeat(40)};
+    const goal={id:randomUUID(),goal:"test",purpose:"other",requirements:["pass"],history:[],revision:randomUUID(),
+      sources:[source],pending:[],controller:"agy"};
+    const other=randomUUID(),space=randomUUID(),ops=[];
+    const simulated={app:{invokeAppTool(name,args){
+      const a=args?.collaboration?.action;
+      if(args?.collaboration?.op!=="objective")return host.app.invokeAppTool(name,args);
+      ops.push(a.kind);
+      if(a.kind==="list")return [goal];
+      if(a.kind==="view")return goal;
+      if(a.kind==="recommend")return {chosen:other,rows:[{source:other,alias:"fast",space,instance:randomUUID(),
+        cores:4,memoryMiB:4096,duration:120,queue:20,reason:"recent runs"}]};
+      throw Error(a.kind);
+    }}};
+    const {evaluate,wait,click}=await openBoard(t,mode,simulated);
+    await click("工作空间");
+    await wait('findButton("核对候选节点")');
+    assert.ok(!ops.includes("recommend"));
+    await evaluate('setValue(q(\'select[aria-label="动作"]\'),"diff")');
+    await click("核对候选节点");
+    await click("固定到此副本");
+    const value='q(\'input[placeholder="已创建的节点副本编号"]\').value';
+    assert.equal(await evaluate(value),space);
+    await click("恢复原来源手选");
+    assert.equal(await evaluate(value),"");
+    assert.ok(!ops.includes("arm"));
+    assert.deepEqual(await evaluate("window.testErrors"),[]);
+  });
+
 test("the board resumes a split UTF-8 log by byte, reports gaps and marks an offline source",
   {skip:!canInspect && "requires isolated browser",timeout:120000},async t=>{
     const f=await objectives(t);

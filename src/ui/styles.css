@@ -3238,16 +3238,48 @@ bridge-project-relay textarea { width: 100%; box-sizing: border-box; }
 bridge-project-relay > select { max-width: 100%; margin-bottom: .3rem; }
 .harness-open { margin-top: 6px; max-width: 100%; white-space: normal; text-align: left; }
 /* Local manual. Keep the surrounding window, draft and scroll position intact. */
-#bridge-help {
+#bridge-profile, #bridge-feedback, #bridge-help, #bridge-extensions {
   width: min(800px, 95vw); height: min(620px, 90vh); padding: 0; overflow: hidden;
   border: 1px solid var(--border); border-radius: 16px; background: var(--background);
   color: var(--foreground); box-shadow: 0 16px 65px #0003; -webkit-app-region: no-drag;
   font: 14px/1.65 var(--font-sans, system-ui, sans-serif);
 }
-#bridge-help[open] { display: flex; flex-direction: column; }
-#bridge-help::backdrop { background: rgb(10 16 32 / .38); }
+#bridge-profile[open], #bridge-feedback[open], #bridge-help[open], #bridge-extensions[open] { display: flex; flex-direction: column; }
+#bridge-profile::backdrop, #bridge-feedback::backdrop, #bridge-help::backdrop, #bridge-extensions::backdrop { background: rgb(10 16 32 / .38); }
+#bridge-extensions { width: min(560px, 95vw); height: min(570px, 90vh); }
+#bridge-extensions header, #bridge-extensions .extension-title { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+#bridge-extensions header { padding:12px 16px; border-bottom:1px solid var(--border); }
+#bridge-extensions h2, #bridge-extensions strong { margin:0 auto 0 0; font-size:16px; }
+#bridge-extensions > select { margin:10px 16px 0; max-width:calc(100% - 32px); }
+#bridge-extensions .extension-body { padding:12px 16px; overflow:auto; flex:1; overflow-wrap:anywhere; }
+#bridge-extensions section { border:1px solid var(--border); border-radius:10px; padding:12px; margin:10px 0; }
+#bridge-extensions summary { cursor:pointer; font-size:13px; margin-top:10px; }
+#bridge-extensions .extension-title span { font-size:12px; color:var(--muted-foreground); }
+#bridge-profile { width: min(760px, 95vw); height: min(820px, 92vh); }
+#bridge-profile header { display: flex; align-items: center; justify-content: space-between; padding: 12px 18px 2px; }
+#bridge-profile h2 { font-size: 17px; margin: 0; }
+#bridge-profile h3 { font-size: 14px; margin: 14px 0 6px; }
+#bridge-profile nav { border-bottom: 1px solid var(--border); padding: 0 14px 6px; }
+#bridge-profile nav button[aria-current=true] { background: var(--st-accent,#216a5f); color: var(--st-accent-fg,#fff); }
+#bridge-profile .profile-body { overflow: auto; flex: 1; padding: 12px 18px 20px; user-select: text; }
+#bridge-profile .harness-message { flex-shrink: 0; }
+#bridge-profile section { border: 1px solid var(--border); border-radius: 10px; margin: 8px 0; padding: 10px; }
+#bridge-profile section strong { display: block; }
+#bridge-profile .harness-field { grid-template-columns: minmax(9em,1fr) minmax(0,2fr); }
+@media(max-width:520px) {
+  #bridge-profile .harness-field { grid-template-columns: minmax(0,1fr); }
+  #bridge-profile nav { display: grid; grid-template-columns: 1fr 1fr; }
+}
+#bridge-feedback { width: min(590px, 95vw); height: min(740px, 92vh); }
+#bridge-feedback header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; }
+#bridge-feedback h2 { font-size: 17px; margin: 0; }
+#bridge-feedback h3 { font-size: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+#bridge-feedback .feedback-body { flex: 1; overflow: auto; padding: 0 16px 14px; }
+#bridge-feedback .harness-message { flex-shrink: 0; }
+.harness-suggestion { border: 1px solid var(--st-accent,#216a5f); border-radius: 8px; margin: 8px 0; padding: 10px; }
 #bridge-help [hidden] { display: none; }
 #bridge-help header, .help-search { display: flex; align-items: center; gap: 12px; padding: 14px 18px; }
+#bridge-help header { flex-wrap:wrap; }
 #bridge-help h2 { margin: 0 auto 0 0; font-size: 17px; }
 .help-search { padding-top: 0; color: var(--muted-foreground); }
 .help-search input {

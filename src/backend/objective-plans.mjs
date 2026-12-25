@@ -4,16 +4,18 @@ import {digest,keySchema} from "./harness-profile.mjs";
 import {validatePlan,reserveOperation,releaseUnstartedObjective,settleOperation} from "./harness-budget.mjs";
 import {roomId,checkSharedFields} from "./collaboration-room.mjs";
 import {localContext} from "./harness-admin.mjs";
+import {placement,verifyPlacement,recommend,recommendFields} from "./objective-placement.mjs";
 
 const short=z.string().trim().min(1).max(600);
 const tokens=z.number().int().min(0).max(10000000);
 const spec=z.object({id:keySchema,source:roomId,action:z.enum(["inspect","diff","test","build","codex","agy","human","gemini"]),
   after:z.array(keySchema).max(24).default([]),criteria:short,task:short,seconds:z.number().int().min(1).max(86400),
-  retry:z.number().int().min(0).max(2).default(0),tokens:tokens.default(0),space:roomId.optional()}).strict();
+  retry:z.number().int().min(0).max(2).default(0),tokens:tokens.default(0),space:roomId.optional(),placement:placement.optional()}).strict();
 const proposal={tasks:z.array(spec).min(1).max(24),limitSeconds:z.number().int().min(1).max(604800),
   limitTokens:tokens,parallel:z.number().int().min(1).max(2).default(2)};
 const identity={plan:roomId};
 export const planOps=op=>[
+  op("recommend",recommendFields),
   op("propose",proposal),op("arm",{...proposal,confirm:z.string().regex(/^[a-f0-9]{64}$/),...identity}),
   op("progress"),op("tick",identity),op("pause",identity),op("resume",identity),op("cancel",identity),
   op("decide",{...identity,task:keySchema,note:short}),
@@ -48,6 +50,7 @@ export async function preparePlan(env,a) {
     const remote=!manual(t) && (t.action!=="inspect" || s.location==="server");
     if(remote && (!s.node || !s.board || !t.space || s.location!=="server")) throw Error("请指定获准节点及独立副本");
     if(model(t)!==!!t.tokens) throw Error("模型任务必须有 token 上限，固定操作应为零");
+    if(t.placement)await verifyPlacement(env,t,a);
     for(const text of [t.task,t.criteria]) checkSharedFields({text},{projectRoot:ctx.root,extraSecrets:ctx.service.getSecrets?.()||[]});
     tasks.push({...t,alias:s.alias,version:s.version,node:s.node,commit:s.commit,registration:s.registration,
       limit:ctx.policy.team?.parallel??1,device:s.device});
@@ -121,6 +124,7 @@ function admit(plan,t,now) {
 }
 async function dispatch(env,p,t) {
   const {s,ctx}=await env.resolve(t.source);
+  if(t.placement)await verifyPlacement({...env,resolve:id=>env.recheck(id)},t,p);
   if(t.version!==s.version || t.registration!==s.registration || t.node!==s.node) throw Error("版本不符");
   if(t.action==="inspect") {
     t.dispatched=env.time();
@@ -133,6 +137,7 @@ async function dispatch(env,p,t) {
     return close(env,p,t,{job:t.request,status:"passed",started:true,exit:0,tokens:0,durationMs:env.time()-t.dispatched,queueMs:t.dispatched-t.queued});
   }
   const node=await remote(env,p,t,{kind:"status"});
+  if(t.placement&&t.placement.instance!==node.instance)throw Error("节点登记已变化");
   t.checked=env.time();
   t.environment={os:node.os,runtime:node.runtime,tools:node.tools,gpu:node.gpu};
   if(!node.free || !node.actions.includes(t.action) || !node.spaces.some(s=>s.id===t.space && s.status==="ready") ||
@@ -144,8 +149,12 @@ async function dispatch(env,p,t) {
   t.instance=node.features?.includes("cancelPending")?node.instance:undefined;
   t.watch=!!t.instance && node.features.includes("jobWatch");
   const action={kind:"run",space:t.space,commit:t.commit,request:t.request,check:t.action,seconds:t.seconds,
+    ...(t.placement?{needs:t.placement.needs}:{}),
     ...(model(t)?{task:t.task,maxTokens:t.tokens}:{}),...(t.instance?{instance:t.instance}:{})};
-  t.inputHash=digest(action);
+  // Hash the same field order and optional values as the node's persisted
+  // request. Adding a placement constraint must not change receipt matching.
+  const {nodeAction}=await import("./workspace-node.mjs");
+  t.inputHash=digest(nodeAction.parse(action));
   t.dispatched=env.time();
   // Persist the intent before either external side effect. Recovery only
   // reconciles this key, even if a crash occurred before the ledger write.
@@ -213,6 +222,7 @@ export async function planAction(env,a) {
   env.time??=Date.now;
   const {g,save}=env;
   let p=g.plan;
+  if(a.kind==="recommend")return recommend(env,a);
   if(a.kind==="progress") return describe(p);
   if(a.kind==="propose") return preparePlan(env,a);
   if(a.kind==="arm") {

@@ -103,11 +103,12 @@ export async function inspectHtml(t,html,width=1200,height=810) {
   return JSON.parse(result);
 }
 
-export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=null}) {
+export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=null,center=false}) {
   const {command,evaluate,until}=await openPage(t,{width,height,invoke});
   await command("Runtime.addBinding",{name:"boardInvoke"});
-  const bootstrap=(mode,snapshot,pickPath)=>{
+  const bootstrap=(mode,snapshot,pickPath,center)=>{
     window.testErrors=[];
+    window.snapshotCalls=0;
     window.addEventListener("error",e=>window.testErrors.push(e.message));
     window.addEventListener("unhandledrejection",e=>window.testErrors.push(String(e.reason)));
     localStorage.setItem("bridge-frontend",mode);
@@ -120,7 +121,8 @@ export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=
       else p.resolve(reply.value);
     };
     window.codexBridgeDesktop={
-      platform:"desktop",onSummaryChange(){},onWindowStateChange(){},onNavigateTab(){},
+      platform:"desktop",onSummaryChange(){},onWindowStateChange(cb){window.windowState=cb;},onNavigateTab(cb){window.navigateTab=cb;},
+      ...(center&&{projectCenter:args=>window.codexBridgeDesktop.invokeTool("fixture_center",args)}),
       ...(snapshot.settings.activeController==="gemini" && {
         onGeminiWeb(cb){window.geminiUpdate=cb;},
         geminiWeb:(action,payload)=>window.codexBridgeDesktop.invokeTool("fixture_gemini",{action,payload}),
@@ -128,7 +130,7 @@ export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=
       getWindowState:async()=>({visible:true,collapsed:false}),
       pickDirectory:async()=>({path:pickPath,canceled:!pickPath}),
       invokeTool:async(name,args)=>{
-        if(name==="app_get_snapshot") return structuredClone(snapshot);
+        if(name==="app_get_snapshot") {window.snapshotCalls++;return structuredClone(snapshot);}
         return new Promise((resolve,reject)=>{
           pending.set(++id,{resolve,reject});
           window.boardInvoke(JSON.stringify({id,name,args}));
@@ -144,7 +146,7 @@ export async function openBrowser(t,{mode,width,height,invoke,snapshot,pickPath=
       input.dispatchEvent(new Event("change",{bubbles:true}));
     };
   };
-  await command("Page.addScriptToEvaluateOnNewDocument",{source:"("+bootstrap.toString()+")("+JSON.stringify(mode)+","+JSON.stringify(snapshot)+","+JSON.stringify(pickPath)+")"});
+  await command("Page.addScriptToEvaluateOnNewDocument",{source:"("+bootstrap.toString()+")("+JSON.stringify(mode)+","+JSON.stringify(snapshot)+","+JSON.stringify(pickPath)+","+JSON.stringify(center)+")"});
   await command("Page.navigate",{url:pathToFileURL(path.resolve("dist/monitor.html")).href});
   const wait=async expr=>{
     try {await until(()=>evaluate("!!("+expr+")"));}

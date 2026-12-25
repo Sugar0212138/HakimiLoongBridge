@@ -1,0 +1,92 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import {randomUUID} from "node:crypto";
+import {setTimeout as wait} from "node:timers/promises";
+import {objectives} from "../fixtures/objectives.mjs";
+import {registerNode} from "../fixtures/workspace-node.mjs";
+import {startWorkspaceNode} from "../../src/backend/workspace-service.mjs";
+import {createProjectCenter} from "../../src/backend/project-center.mjs";
+import {localContext} from "../../src/backend/harness-admin.mjs";
+import {readLedger} from "../../src/backend/harness-budget.mjs";
+import {atomicJSON,readJSON} from "../../src/backend/storage.mjs";
+import {stateFile} from "../../src/backend/workspace-node.mjs";
+import {createDesktopPlugins} from "../../src/desktop/desktop-plugins.mjs";
+
+test("N07 compare two isolated nodes, pin, revalidate and execute exactly one real diff, then read that receipt", {timeout:360000},async t=>{
+  const f=await objectives(t);
+  const {host,card,attach,act}=f;
+  await host.write("move",{card:card.id,version:1,action:"claim"});
+  await host.bind();
+  const call=createProjectCenter(host.dir);
+  const setup=async name=>{
+    const n=await registerNode(f,host);
+    const grant=n.config.grants[0];
+    n.config.directory={host:randomUUID(),registration:randomUUID(),project:name};
+    grant.rights.push("metrics");
+    grant.directory=true;
+    await n.write();
+    await n.a.request(n.create);
+    const server=await startWorkspaceNode(n.dir);
+    t.after(()=>server.close());
+    const id=randomUUID();
+    await atomicJSON(path.join(host.dir,"device-links",id+".json"),{key:n.a.key,node:n.config.node,device:n.a.id,port:server.port});
+    const {ticket}=await call({op:"previewDevice",slot:"link-"+id});
+    const {id:position}=await call({op:"pairDevice",ticket,name,kind:"server"});
+    const source=await attach(host.id,name,{location:"server",paths:[],board:{binding:host.binding,card:card.id,position}});
+    const read=()=>readJSON(stateFile(n.dir));
+    const history=async duration=>{
+      const state=await read();
+      state.jobs.push({id:randomUUID(),space:n.space,request:randomUUID(),device:n.a.id,check:"diff",epoch:1,
+        commit:n.create.commit,status:"passed",at:1000,started:1200,ended:1200+duration,heartbeat:1200});
+      await atomicJSON(stateFile(n.dir),state);
+    };
+    return {n,source,read,history};
+  };
+  const slow=await setup("slow"),fast=await setup("fast");
+  const limits={limitSeconds:60,limitTokens:0};
+  const needs={cores:1,memoryMiB:1,gpu:false,tool:""};
+  const input={...limits,needs,source:slow.source.id,action:"diff",seconds:25,tokens:0};
+  const first=await act("recommend",input);
+  assert.equal(first.chosen,undefined);
+  assert.ok(first.rows.every(r=>!r.blocked),JSON.stringify(first.rows));
+  await slow.history(2400);await fast.history(400);
+  const answer=await act("recommend",input);
+  assert.equal(answer.chosen,fast.source.id);
+  const match=answer.rows.find(r=>r.source===answer.chosen);
+  assert.equal(match.estimate,600);
+  assert.equal((await act("recommend",{...input,pinned:slow.source.id})).chosen,slow.source.id);
+  const menu=createDesktopPlugins(host.dir);
+  t.after(()=>menu.close());
+  const set=async enabled=>menu.manage({op:"set",id:"bridge.placement",enabled,expected:(await menu.manage({op:"list"})).revision});
+  await set(false);
+  await assert.rejects(act("recommend",input),/扩展已关闭/);
+  const task={id:"test",source:match.source,action:"diff",task:"read only",criteria:"clean diff",seconds:25,space:match.space,
+    placement:{anchor:input.source,instance:match.instance,needs}};
+  const plan=randomUUID(),request={tasks:[task],...limits};
+  const {confirm}=await act("propose",request);
+  await assert.rejects(act("arm",{...request,confirm,plan,tasks:[{...task,placement:{...task.placement,instance:randomUUID()}}]}));
+  assert.equal((await fast.read()).jobs.length,1);
+  const armed=await act("arm",{...request,confirm,plan});
+  assert.ok(armed.tasks[0].job,JSON.stringify(armed.tasks[0]));
+  const repeat=await act("arm",{...request,confirm,plan});
+  assert.equal(repeat.tasks[0].request,armed.tasks[0].request);
+  let out=armed;
+  for(let i=0;i<50&&out.status!=="complete";i++) {
+    await wait(200);
+    out=await act("tick",{plan});
+  }
+  assert.equal(out.status,"complete");
+  assert.equal((await slow.read()).jobs.length,1);
+  const state=await fast.read();
+  assert.equal(state.jobs.length,2);
+  assert.equal(state.jobs.at(-1).id,armed.tasks[0].job);
+  assert.equal(state.jobs.at(-1).commit,match.commit);
+  const ledger=await readLedger(await localContext(host.service,host.id));
+  assert.equal(ledger.jobs,1);
+  assert.equal(out.usage.reserved,0);
+  await set(true);
+  const denied=await act("recommend",{...input,needs:{...needs,gpu:true}});
+  assert.equal(denied.chosen,undefined);
+  assert.ok(denied.rows.every(r=>r.blocked));
+});

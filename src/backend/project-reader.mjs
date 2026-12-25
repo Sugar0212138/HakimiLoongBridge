@@ -130,8 +130,9 @@ export async function readProjectFile(ctx,a) {
   if (/\.pdf$/i.test(info.rel)) {
     if (!(a.page || a.section) || a.start_line || a.end_line) throw Error("请按物理页码或章节读取 PDF");
     const env = ctx.service.options?.env || process.env;
-    const index = await indexPaper(ctx.service.dir,ctx.root,info.rel,env);
-    const page = await readIndexedPage(ctx.service.dir,index,a,env);
+    const access={registration:ctx.project.registrationId,recheck:ctx.recheck};
+    const index = await indexPaper(ctx.service.dir,ctx.root,info.rel,env,access);
+    const page = await readIndexedPage(ctx.service.dir,index,a,env,access);
     const raw = page.content.text;
     const meta = {...page.meta, paper_version:index.version, ...src, truncated:!!raw && raw.length>maxChars};
     result = raw === undefined ? {meta, image:page.content} : {...meta,text:sanitize(ctx,raw)};

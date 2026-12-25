@@ -16,6 +16,8 @@ import { readProjectFile } from "../../src/backend/project-reader.mjs";
 import { createWebMcpServer } from "../../src/backend/http-mcp.mjs";
 import { compareLiterature } from "../../scripts/compare-literature.mjs";
 import { indexPaper, prepareEvidence, parseEvidencePacket, readEvidencePage } from "../../src/backend/literature-evidence.mjs";
+import {createDesktopPlugins} from "../../src/desktop/desktop-plugins.mjs";
+import {samplePdf} from "../fixtures/sample-pdf.mjs";
 import { finishManualTurn, geminiPrompt, insertGeminiMention, manualTurn, prepareGeminiMessage } from "../../src/ui/gemini-turn.mjs";
 import { geminiHandoffPrompt } from "../../src/shared/gemini-prompt.mjs";
 import { objectives } from "../fixtures/objectives.mjs";
@@ -162,28 +164,6 @@ async function optionalReader(err) {
   return source==="system" || source==="codex";
 }
 
-function samplePdf(outline=false) {
-  // Minimal printable PDF with a real cross-reference table.
-  const pageText = "BT /F1 12 Tf 10 80 Td (Original evidence) Tj ET";
-  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${pageText.length} >>\nstream\n${pageText}\nendstream`];
-  if(outline) {
-    objects[0]="<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>";
-    objects[1]="<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>";
-    objects.push(objects[2],"<< /Type /Outlines /First 8 0 R /Last 9 0 R /Count 2 >>",
-      "<< /Title (Overview) /Parent 7 0 R /Next 9 0 R /Dest [3 0 R /Fit] >>",
-      "<< /Title (Details) /Parent 7 0 R /Prev 8 0 R /Dest [6 0 R /Fit] >>");
-  }
-  let pdf = "%PDF-1.4\n";
-  const offsets = [0];
-  for (const [i, obj] of objects.entries()) { offsets.push(pdf.length); pdf += `${i+1} 0 obj\n${obj}\nendobj\n`; }
-  const start = pdf.length;
-  pdf += "xref\n0 "+offsets.length+"\n0000000000 65535 f \n" + offsets.slice(1).map(n => String(n).padStart(10,"0")+" 00000 n \n").join("") +
-    `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`;
-  return pdf;
-}
-
 test("streamed PDF pages and multiple bookmarks preserve the v1 index and physical page mapping",async t=>{
   const root=await temp(t),store=await temp(t);
   await fs.writeFile(path.join(root,"sections.pdf"),samplePdf(true));
@@ -266,6 +246,64 @@ test("PDF indexing bounds source reads, rejects a changed copy and reuses the or
   assert.ok(reads>before+2);
   await fs.writeFile(source,"invalid");
   await assert.rejects(indexPaper(store,root,name,disabled),/Invalid PDF/);
+});
+
+test("PDF and evidence switches cover cache hits, preserve accepted versions and idempotent receipts",async t=>{
+  const root=await temp(t),store=await temp(t),name="sample.pdf";
+  const bytes=Buffer.from(samplePdf()),version=createHash("sha256").update(bytes).digest("hex");
+  const cache=path.join(store,"literature-cache","v1",version);
+  await fs.mkdir(cache,{recursive:true});
+  await fs.writeFile(path.join(root,name),bytes);
+  await fs.writeFile(path.join(root,"readme.txt"),"example");
+  await fs.writeFile(path.join(cache,"index.json"),JSON.stringify({pages:["Original evidence"],sections:[]}));
+  await fs.writeFile(path.join(cache,"page-1.png"),Buffer.from([137,80,78,71]));
+  const env={...process.env,BRIDGE_PDF_PYTHON:path.join(root,"unavailable")};
+  const svc=new JobService(store,{autoStart:false,env});
+  const manager=createDesktopPlugins(store);
+  t.after(async()=>{await manager.close();await svc.dispose();});
+  const list=()=>manager.manage({op:"list"});
+  const set=async(id,enabled)=>manager.manage({op:"set",id:"bridge."+id,enabled,expected:(await list()).revision});
+  await svc.projects.register({id:"papers",rootDir:root});
+  await configureHarness(store,"papers",{enabled:true,callers:["reader"],read:[name,"readme.txt"]});
+  const ctx=await accessProject(svc,{id:"reader",allowedProjects:["papers"]},"papers");
+  const task={project_id:"papers",callerId:"reader",goal:"check",request_id:"paper",dispatch_key:"paper-one",
+    literature:{pdf:name,pages:[1]}};
+  const {job}=await svc.submitTask(task);
+  assert.deepEqual(job.evidenceProviders,{"bridge.pdf":"1.0.0","bridge.evidence":"1.0.0"});
+  const [project]=await manager.manage({op:"projects"});
+  assert.deepEqual(project,{id:"papers",registration:ctx.project.registrationId});
+  const forProject=await manager.manage({op:"list",project,details:true});
+  assert.equal(forProject.items.find(item=>item.id==="bridge.pdf").evidenceJobs,1);
+  const restrict=async(enabled,id="bridge.pdf")=>manager.manage({op:"set",project,id,enabled,expected:(await list()).revision});
+  await assert.rejects(restrict(false,"bridge.feedback"));
+  await assert.rejects(manager.manage({op:"list",project:{...project,id:"old"}}),/登记已变化/);
+  const original=await readProjectFile(ctx,{path:name,page:1});
+  await restrict(false);
+  await assert.rejects(readProjectFile(ctx,{path:name,page:1}),/扩展已关闭/);
+  await assert.rejects(prepareEvidence(store,job,env),/扩展已关闭/);
+  assert.equal((await list()).items.find(i=>i.id==="bridge.pdf").enabled,true);
+  await restrict(true);
+  await set("evidence",false);
+  assert.equal((await svc.submitTask(task)).job.jobId,job.jobId);
+  await assert.rejects(svc.submitTask({...task,goal:"changed"}),{code:"DISPATCH_KEY_CONFLICT"});
+  await assert.rejects(svc.submitTask({...task,dispatch_key:"paper-two",request_id:"second"}),/扩展已关闭/);
+  assert.deepEqual(await readProjectFile(ctx,{path:name,page:1}),original);
+  await set("evidence",true);
+  await set("pdf",false);
+  assert.equal((await list()).items.find(i=>i.id==="bridge.evidence").status,"dependency");
+  await assert.rejects(readProjectFile(ctx,{path:name,page:1}),/扩展已关闭/);
+  await assert.rejects(readEvidencePage(store,version,{page:1},env),/扩展已关闭/);
+  await assert.rejects(prepareEvidence(store,{...job,evidenceProviders:undefined},env),/扩展已关闭/);
+  const packet=await prepareEvidence(store,job,env);
+  assert.equal(packet.version,version);
+  assert.deepEqual(packet.pages,[1]);
+  await assert.rejects(prepareEvidence(store,{...job,evidenceProviders:{...job.evidenceProviders,"bridge.pdf":"9.0.0"}},env),/扩展已关闭/);
+  await assert.rejects(prepareEvidence(store,job,env,{recheck:async()=>{throw Error("withdrawn");}}),/withdrawn/);
+  assert.equal((await readProjectFile(ctx,{path:"readme.txt",start_line:1})).text,"example");
+  assert.equal((await svc.readJobs()).length,1);
+  await set("pdf",true);
+  assert.deepEqual(await readProjectFile(ctx,{path:name,page:1}),original);
+  assert.deepEqual(await prepareEvidence(store,job,env),packet);
 });
 
 test("versioned evidence cache supplies scoped text and original pages and rejects uninspected citations", async t => {

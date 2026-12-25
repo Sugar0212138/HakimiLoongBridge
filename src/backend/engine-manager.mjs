@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { enforceSandbox, HOP_ENV_VAR, BRIDGE_CALLER_ENV_VAR, LIMITS, JobDetailSchema } from "../shared/schemas.mjs";
 import { applyProxyEnv, probe, childEnvironment } from "./capabilities.mjs";
 import { now, findJob, assertThreadFree } from "./storage.mjs";
+import {adapter} from "./adapter-access.mjs";
 import { resolveSession } from "./board-store.mjs";
 import { createWorktree } from "./worktree.mjs";
 import { AppServer } from "./engine-appserver.mjs";
@@ -102,6 +103,7 @@ export class EngineManager {
     await this.stopTurns("Bridge transport closed");
   }
   async control(action) {
+    if(action!=="stop")await adapter(this.store.dir,"codex");
     if (action === "stop") {
       await this.stopTurns("Engine stopped by overseer");
     } else if (this.live.size && action !== "connect") throw new Error("Wait for or abort active turns before switching engines");
@@ -135,7 +137,8 @@ export class EngineManager {
   async dispatch(args) {
     childEnvironment("antigravity", this.options.env);
     const settings = await this.store.settings();
-    const mode = args.engine || settings.engineMode;
+    const {plan,version:adapterVersion}=await adapter(this.store.dir,"codex",{mode:args.engine||settings.engineMode});
+    const {mode}=plan;
     const grant = enforceSandbox(args.sandbox, settings.sandbox);
     const stamp = now(), threadId = args.resume_local_thread_id;
     const lifecycle = args.lifecycle;
@@ -145,7 +148,7 @@ export class EngineManager {
     }
     const job = { jobId: randomUUID(), ...(args.work_order_id && { workOrderId: args.work_order_id }), sessionId: args.session_id && resolveSession(args.session_id), agentName: args.agent_name || "codex",
       title: args.title || args.prompt.slice(0, 100), cwd: path.resolve(args.cwd || process.cwd()), mode,
-      driver: mode === "exec" ? "exec" : "app-server", model: args.model ?? settings.model,
+      driver:plan.driver,adapterVersion,model: args.model ?? settings.model,
       sandbox: grant.sandbox, sandboxDowngraded: grant.downgraded, reasoningEffort: args.reasoning_effort || settings.reasoningEffort,
       threadId, resumedFromLocalThreadId: threadId, updatedAt: stamp, startedAt: stamp,
       events: [], prompts: [], turns: [], whipCount: 0, eventCount: 0, status: "running", ownerPid: process.pid, ownerInstanceId: this.ownerInstanceId,
@@ -237,6 +240,9 @@ export class EngineManager {
       if (j.changeRequest) throw Error("修改申请需按原任务证据提交返工");
       if (j.status === "running") throw new Error("Job already has a running turn");
       if (!j.threadId) throw new Error("No resumable thread");
+      const prepared=await adapter(this.store.dir,"codex",{mode:j.mode||settings.engineMode});
+      j.adapterVersion=prepared.version;
+      j.mode=prepared.plan.mode;
       assertThreadFree(jobs, j.threadId, j.jobId);
       await this.threadLeases.acquire({
         threadId: j.threadId,
@@ -451,6 +457,7 @@ export class EngineManager {
     if (!this.live.has(jobId) || job.driver !== "app-server" || typeof this.app?.steer !== "function") {
       return { steered: false, reason: "Native turn/steer is only available on a local app-server turn" };
     }
+    await adapter(this.store.dir,"codex");
     const res = await this.app.steer(jobId, prompt);
     if (res.steered) {
       const event = { ts: now(), type: "system", text: `已通过 Codex 原生 turn/steer 无中断注入引导：${String(prompt).trim().slice(0, 140)}` };
@@ -467,6 +474,7 @@ export class EngineManager {
     return res;
   }
   async compactThread({ threadId, cwd, sandbox = "read-only", jobId } = {}) {
+    await adapter(this.store.dir,"codex");
     if (!threadId) throw new Error("缺少可压缩的 Codex threadId");
     const jobs = await this.store.jobs();
     const busy = jobs.find((j) => j.threadId === threadId && j.status === "running");
@@ -500,6 +508,7 @@ export class EngineManager {
     return res;
   }
   async askBtw({ threadId, prompt, cwd, model, effort, exploration } = {}) {
+    await adapter(this.store.dir,"codex");
     const cap = await this.cap();
     const liveSettings = await this.store.settings().catch(() => null);
     const baseEnv = applyProxyEnv(this.options.env || process.env, liveSettings?.proxyUrl);
@@ -780,6 +789,7 @@ export class EngineManager {
       try {
         const { engineMode, proxyUrl } = await this.store.settings();
         if (this.disposed || engineMode === "exec") return null;
+        await adapter(this.store.dir,"codex");
         const cap = await this.cap(false);
         if (this.disposed || !cap?.found || !cap.flags?.["app-server"]) return null;
         const liveEnv = applyProxyEnv(this.options.env || process.env, proxyUrl);

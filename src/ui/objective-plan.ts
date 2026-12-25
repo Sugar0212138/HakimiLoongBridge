@@ -67,8 +67,37 @@ export function objectivePlan(g:Goal,api:ObjectiveCall,button:Button,planner?:((
     const space=entry("已创建的节点副本编号",36);
     const block=pane(id+" · "+source.alias,action,task,criteria,after);
     if(source.node) block.append(space,row(field("秒",seconds),field("重试上限",retry),field("token",tokens)));
+    let selected=source.id,placement:unknown;
+    if(source.node) {
+      const choices=element("details"),advice=element("div"),cores=num(1),memory=num(256);
+      const gpu=select("GPU",{"no":"无要求","yes":"需要 GPU"}),tool=entry("需要的工具（可选）",60);
+      const clear=()=>{if(placement)space.value="";placement=undefined;selected=source.id;advice.replaceChildren();};
+      for(const input of [cores,memory,gpu,tool,action,seconds,tokens,space])input.addEventListener("input",clear);
+      type Option={source:string;alias:string;space:string;instance:string;reason:string;blocked?:boolean;cores:number;
+        memoryMiB:number;duration:number|null;queue:number|null};
+      const compare=button("核对候选节点",async()=>{
+        clear();preview.replaceChildren();
+        if(["inspect","human","gemini"].includes(action.value))throw Error("请选择 Git 空白检查、测试、构建或已授权的节点模型");
+        const needs={cores:Number(cores.value),memoryMiB:Number(memory.value),gpu:gpu.value==="yes",tool:tool.value};
+        const result=await api<{rows:Option[];chosen?:string}>("recommend",{source:source.id,action:action.value,needs,
+          seconds:Number(seconds.value),tokens:Number(tokens.value),limitSeconds:Number(maxTime.value),limitTokens:Number(maxTokens.value)});
+        advice.replaceChildren(hint("仅比较已有同版本副本，数据移动 0 B。按历史排队加执行耗时排序，同分优先可用算力。"));
+        for(const r of result.rows) {
+          const choice=pane(r.alias+(r.source===result.chosen?" · 推荐":""),hint(r.reason));
+          if(!r.blocked)choice.append(hint(r.cores+" 核 · 可用内存 "+r.memoryMiB+" MiB · 排队 "+(r.queue??"未知")+" ms · 耗时 "+(r.duration??"未知")+" ms"),
+            button("固定到此副本",()=>{
+              selected=r.source;space.value=r.space;placement={anchor:source.id,instance:r.instance,needs};
+              preview.replaceChildren();advice.replaceChildren(hint("已固定 "+r.alias+" · "+r.space+"，批准前再次核对。"));
+            }));
+          advice.append(choice);
+        }
+      });
+      choices.append(element("summary","可选 · 比较执行节点"),row(field("最少核数",cores),field("最少内存 MiB",memory)),gpu,tool,
+        compare,button("恢复原来源手选",()=>{clear();preview.replaceChildren();}),advice);
+      block.append(choices);
+    }
     block.append(button("移除此步骤",()=>{items.delete(id);block.remove();preview.replaceChildren();}));
-    items.set(id,{task,criteria,read:()=>({id,source:source.id,action:action.value,task:task.value,criteria:criteria.value,
+    items.set(id,{task,criteria,read:()=>({id,source:selected,placement,action:action.value,task:task.value,criteria:criteria.value,
       after:split(after.value),space:space.value||undefined,seconds:Number(seconds.value),retry:Number(retry.value),tokens:Number(tokens.value)})});
     rows.append(block);preview.replaceChildren();
   }

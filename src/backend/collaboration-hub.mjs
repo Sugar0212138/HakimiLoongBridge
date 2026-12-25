@@ -5,6 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import {boardCodeAction,codeWire,codePacket} from "./board-code-protocol.mjs";
 import {mailAction,mailWire,mailPacket} from "./board-mail.mjs";
+import {teamAction,teamWire,teamPacket} from "./center-team.mjs";
 import { RoomError, errors, credential, roomId, roomAction, roomView, pollReply,
   requireRoom, parseRoom, wireAction, checkSharedFields } from "./collaboration-room.mjs";
 
@@ -52,7 +53,8 @@ export async function startHub({dir,room,host="127.0.0.1",port=8796,tls}) {
     };
     const code=req.url===endpoint+"/code/v1";
     const mail=req.url===endpoint+"/private/v1";
-    if(req.method!=="POST" || (!code && !mail && req.url!==endpoint) || req.headers.origin!==undefined)
+    const team=req.url===endpoint+"/team/v1";
+    if(req.method!=="POST" || (!code && !mail && !team && req.url!==endpoint) || req.headers.origin!==undefined)
       return send(404,{error:"denied"});
     const auth=/^Bearer (brg_[\w-]{43})$/.exec(req.headers.authorization || "");
     if(!auth) return send(403,{error:"denied"});
@@ -63,7 +65,7 @@ export async function startHub({dir,room,host="127.0.0.1",port=8796,tls}) {
     pending++;
     try {
       const action=await readPacket(req,limit);
-      send(200,await (mail?mailAction:code?boardCodeAction:roomAction)(dir,room,auth[1],action));
+      send(200,await (team?teamAction:mail?mailAction:code?boardCodeAction:roomAction)(dir,room,auth[1],action));
     } catch(e) {
       const code=e instanceof RoomError ? e.code : "offline";
       send(["denied","forbidden"].includes(code)?403:code==="offline"?503:400,{error:code});
@@ -91,10 +93,11 @@ export async function contactHub({origin,room,key},action) {
 }
 export const contactCodeHub=(link,action)=>exchange(link,action,true);
 export const contactMail=(link,action)=>exchange(link,action,false,true);
-async function exchange({origin,room,key},action,code,mail=false) {
-  const url=new URL(route(room)+(mail?"/private/v1":code?"/code/v1":""),hubOrigin(origin));
+export const contactTeam=(link,action)=>exchange(link,action,false,false,true);
+async function exchange({origin,room,key},action,code,mail=false,team=false) {
+  const url=new URL(route(room)+(team?"/team/v1":mail?"/private/v1":code?"/code/v1":""),hubOrigin(origin));
   const token=parseRoom(credential,key);
-  const body=parseRoom(mail?mailWire:code?codeWire:wireAction,action);
+  const body=parseRoom(team?teamWire:mail?mailWire:code?codeWire:wireAction,action);
   checkSharedFields(body);
   const payload=Buffer.from(JSON.stringify(body));
   requireRoom(payload.length<=(mail?430000:maxRequest));
@@ -117,7 +120,11 @@ async function exchange({origin,room,key},action,code,mail=false) {
       if((mail || code) && res.statusCode===404) throw new RoomError("unsupported");
       throw new RoomError(typeof data?.error==="string" && Object.hasOwn(errors,data.error)?data.error:"offline");
     }
-    const result=parseRoom(mail?mailPacket:code?codePacket:packet,data);
+    const result=parseRoom(team?teamPacket:mail?mailPacket:code?codePacket:packet,data);
+    if(team) {
+      requireRoom(result.room===room);
+      return result;
+    }
     if(code || mail) {
       requireRoom(result.room===room && result.card===body.card);
       return result;

@@ -8,6 +8,7 @@ import { applyProxyEnv, collect, healthReport, probe } from "./capabilities.mjs"
 import { Storage, now, isMain } from "./storage.mjs";
 import { register } from "./board-mcp.mjs";
 import { FrictionStore } from "./friction-store.mjs";
+import { adapter } from "./adapter-access.mjs";
 
 export async function consult(args, { store = new Storage(), env = process.env, run = collect, probe: get = probe } = {}) {
   const start = Date.now();
@@ -19,6 +20,7 @@ export async function consult(args, { store = new Storage(), env = process.env, 
     record.status = "blocked_hop"; record.error = hop.error || "Blocked by 1-hop recursion guard";
   } else {
     try {
+      await adapter(store.dir,"agy");
       const cap = await get("agy", { env, caller: "codex" });
       if (!cap.found || !cap.flags["--mode"] || !cap.flags.plan || !cap.flags["--disable-slash-commands"] ||
           !cap.flags["--output-format"] || !cap.flags["--print"]) throw new Error("agy lacks required plan/print/JSON/slash-command capabilities");
@@ -78,6 +80,7 @@ export function createAgyServer(options = {}) {
     "Consult Antigravity in plan mode", a => consult(a, { ...options, store, env }));
   register(server, "agy_list_conversations", { limit: z.number().int().min(1).max(200).optional() },
     "List saved Antigravity conversations", async ({ limit = 20 }) => {
+      await adapter(store.dir,"agy");
       const cap = await (options.probe || probe)("agy", { env, caller: "codex" });
       if (!cap.found) throw new Error("agy executable not found");
       const out = await (options.run || collect)(cap, ["conversations", "list", "--limit", String(limit)], { env, caller: "codex" });

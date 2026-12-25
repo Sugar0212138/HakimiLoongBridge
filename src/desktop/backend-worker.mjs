@@ -89,9 +89,69 @@ export function createWorkerRuntime(options = {}) {
       service:service?.ok ? {pid:service.pid,rss:service.rss,webMcpEnabled:service.webMcpEnabled} : null};
   }
 
+  let plugins,profile;
+  async function desktopPlugins() {
+    const {createDesktopPlugins}=await import("./desktop-plugins.mjs");
+    return plugins??=createDesktopPlugins(store.dir,{coreOnly:options.coreOnly,activity:()=>({
+      "bridge.codex":engine.live.size,"bridge.agy":overseer.live.size,"bridge.gemini":gemini?.activeCount?.(),
+    })});
+  }
+  async function localProfile() {
+    if(profile) return profile;
+    const {createProfile}=await import("../backend/capability-profile.mjs");
+    const {JobService}=await import("../backend/job-service.mjs");
+    return profile??=createProfile({service:new JobService(store.dir,{store,autoStart:false}),workOrders,coreOnly:options.coreOnly});
+  }
+  async function observeDecision(name,args,result) {
+    const action=args?.collaboration?.action;
+    let event;
+    if(name==="app_update_work_order"&&args?.status==="approved")
+      event={kind:"order",id:args.work_order_id};
+    if(name==="app_project_relay"&&args?.context?.op==="writing"&&args.context.action?.kind==="complete"&&
+        result?.accepted&&!result.repeated)
+      event={kind:"writing",id:args.context.action.task,project:args.project_id};
+    if(name==="app_project_relay"&&args?.collaboration?.op==="objective"&&action?.kind==="linkDelivery"&&result?.delivery)
+      event={kind:"delivery",id:result.delivery,project:args.project_id};
+    if(event) {
+      const {existsSync}=await import("node:fs");
+      const {join}=await import("node:path");
+      if(profile||existsSync(join(store.dir,"capability-profile-v1.sqlite"))) await (await localProfile()).observe(event);
+    }
+  }
+  let center,lastCenterCheck=0;
+  async function projectCenter(payload) {
+    const {createProjectCenter}=await import("../backend/project-center.mjs");
+    center??=createProjectCenter(store.dir,{notify:options.onCenterAlert});
+    return center(payload);
+  }
+  async function checkSubscriptions() {
+    if(!options.desktop||!options.onCenterAlert||Date.now()-lastCenterCheck<30000)return;
+    lastCenterCheck=Date.now();
+    const {readJSON}=await import("../backend/storage.mjs");
+    if((await readJSON(store.file("center-devices-v1.json"),null))?.alerts?.enabled)
+      await projectCenter({op:"refreshLocations"});
+  }
   async function handleMessage(msg) {
     if (!msg || typeof msg !== "object") {
       throw new Error("Invalid worker IPC message");
+    }
+    if (msg.kind === "import_device_file" && options.desktop) {
+      const {importDeviceLink}=await import("../backend/center-devices.mjs");
+      return importDeviceLink(store.dir,msg.file);
+    }
+    if (msg.kind === "project_center" && options.desktop) {
+      if (!recovered) await jobsForDisplay();
+      return projectCenter(msg.payload);
+    }
+    if (msg.kind === "capability_profile" && options.desktop) return (await localProfile()).run(msg.payload);
+    if (options.desktop) {
+      if(msg.kind==="extensions")return (await desktopPlugins()).manage(msg.payload);
+      if(msg.kind==="product_feedback")return (await desktopPlugins()).feedback(msg.payload);
+      if(msg.kind==="feedback_share")return (await desktopPlugins()).share(msg.idToShare,msg.expected);
+      if(msg.kind==="feedback_history") {
+        const {feedbackStorage}=await import("./feedback-storage.mjs");
+        return feedbackStorage(store.dir,msg.payload);
+      }
     }
     if (msg.kind === "resource_mode" && options.desktop) { configure(msg.mode); return {mode}; }
     if (msg.kind === "resources" && options.desktop) return resources(msg.release===true);
@@ -105,7 +165,12 @@ export function createWorkerRuntime(options = {}) {
       }
       if (!recovered && msg.name!=="app_get_snapshot") await jobsForDisplay();
       usingEngine++;
-      try { return await appService.invokeAppTool(msg.name, msg.args || {}); }
+      try {
+        const result=await appService.invokeAppTool(msg.name, msg.args || {});
+        if(options.desktop&&(msg.name==="app_project_relay"||msg.name==="app_update_work_order"))
+          void observeDecision(msg.name,msg.args,result).catch(()=>{}); // Optional. Recover via explicit history import.
+        return result;
+      }
       finally { usingEngine--; }
     }
     if (!recovered && ["gemini_web","preview_removal","remove_conversation"].includes(msg.kind)) await jobsForDisplay();
@@ -113,6 +178,7 @@ export function createWorkerRuntime(options = {}) {
     if (msg.kind === "preview_removal" && removal) return removal.inspect(msg.target);
     if (msg.kind === "remove_conversation" && removal) return removal.execute(msg.target,msg.selection);
     if (msg.kind === "desktop_summary") {
+      void checkSubscriptions().catch(()=>{});
       return appService.getDesktopSummary();
     }
     if (msg.kind === "active_local_turns") {
@@ -127,6 +193,7 @@ export function createWorkerRuntime(options = {}) {
       clearInterval(timer);
       detailCache.clear();
       stream.clear();
+      await plugins?.close();
       gemini?.close();
       if (options.desktop) {
         const {closeBoardListeners}=await import("../backend/collaboration.mjs");
@@ -154,6 +221,7 @@ if (isMain(import.meta.url)) {
   const runtime = createWorkerRuntime({ desktop: true, resourceMode:process.env.ACBRIDGE_DESKTOP_MODE,
     onDesktopSummary:summary=>send({event:"desktop_summary",summary}),
     onLongTaskReminder:job=>send({event:"long_task_reminder",job}),
+    onCenterAlert:()=>send({event:"center_alert"}),
     onTurnSettled:()=>send({event:"turn_settled"}),
     notifyGemini: state => send({ event: "gemini_web", state }) });
 

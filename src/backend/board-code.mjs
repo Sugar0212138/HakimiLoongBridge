@@ -11,7 +11,7 @@ import {gitPlan,deliveryOperation} from "./board-delivery.mjs";
 const confirm=z.string().regex(/^[a-f0-9]{64}$/);
 const operations=z.discriminatedUnion("op",[
   z.object({op:z.literal("inspect")}).strict(),
-  z.object({op:z.literal("node"),expected:roomId.optional(),action:z.record(z.string(),z.unknown())}).strict(),
+  z.object({op:z.literal("node"),expected:roomId.optional(),position:roomId.optional(),action:z.record(z.string(),z.unknown())}).strict(),
   z.object({op:z.literal("private"),action:z.record(z.string(),z.unknown())}).strict(),
   z.object({op:z.literal("preview"),request:roomId,plan:gitPlan}).strict(),
   z.object({op:z.literal("apply"),request:roomId,plan:gitPlan,confirm}).strict(),
@@ -58,7 +58,7 @@ export async function desktopCode(ctx,link,card,input,guard) {
     if(p.kind==="create" && !(p.commit===view.code.baseline && p.branch===view.code.target ||
       view.code.deliveries.some(d=>d.branch===p.branch && d.commit===p.commit))) throw Error("仅可同步已关联的分支与提交");
     const {contactWorkspace}=await import("./workspace-service.mjs");
-    try {return await contactWorkspace(ctx.service.dir,view,p,a.expected);}
+    try {return await contactWorkspace(ctx.service.dir,view,p,a.expected,a.position);}
     finally {await guard();}
   }
   return withLock(file,async()=>{
